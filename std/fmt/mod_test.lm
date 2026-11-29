@@ -1,0 +1,156 @@
+// Exhaustive unit tests for std.fmt.
+// Note: defining a local `Writer` impl inside `std.fmt` itself collides with
+// `pub func writeStr!(W: Writer)(w: inout W, s: in str)` because Lumen forbids
+// non-`self` function overloading within the same module; `writeStr`/`writeI64`/
+// `writeU64`/`writeF64`/`writeLine` and `fmt.fprintf`/`fmt.sprintf`/`fmt.bprintf`
+// are also exercised from external callers.
+
+import std.testing.assert;
+
+func isBufTooSmall(e: Error) -> bool {
+    return match e {
+        Error.BufferTooSmall => true,
+        _ => false,
+    };
+}
+
+@test
+func testBoolAndIntegers() {
+    assert.eqStr(boolStr(true), "true", "boolStr true");
+    assert.eqStr(boolStr(false), "false", "boolStr false");
+
+    // u64Str & u64Into
+    assert.eqStr(u64Str(0u64), "0", "u64Str 0");
+    assert.eqStr(u64Str(1u64), "1", "u64Str 1");
+    assert.eqStr(u64Str(42u64), "42", "u64Str 42");
+    assert.eqStr(u64Str(18446744073709551615u64), "18446744073709551615", "u64Str MAX");
+
+    var b0: [0]u8 = [];
+    let e0 = assert.isErr!(usize, Error)(u64Into(0u64, b0), "u64Into 0-len");
+    assert.isTrue(isBufTooSmall(e0), "u64Into BufferTooSmall");
+
+    var b1: [1]u8 = [0u8; 1];
+    let n1 = assert.isOk!(usize, Error)(u64Into(0u64, b1), "u64Into exact 0");
+    assert.eqUsize(n1, 1usize, "u64Into 0 len");
+    assert.eqBytes(b1[0usize..n1], "0".bytes(), "u64Into 0 bytes");
+
+    let e1 = assert.isErr!(usize, Error)(u64Into(10u64, b1), "u64Into 10 in 1 byte");
+    assert.isTrue(isBufTooSmall(e1), "u64Into 10 BufferTooSmall");
+
+    var b19: [19]u8 = [0u8; 19];
+    let emax = assert.isErr!(usize, Error)(u64Into(18446744073709551615u64, b19), "u64 MAX in 19 bytes");
+    assert.isTrue(isBufTooSmall(emax), "u64 MAX BufferTooSmall");
+
+    var b20: [20]u8 = [0u8; 20];
+    let nmax = assert.isOk!(usize, Error)(u64Into(18446744073709551615u64, b20), "u64 MAX exact 20");
+    assert.eqUsize(nmax, 20usize, "u64 MAX len");
+    assert.eqBytes(b20[0usize..nmax], "18446744073709551615".bytes(), "u64 MAX bytes");
+
+    // i64Str & i64Into including MIN and MAX
+    let i64_min = -9223372036854775807i64 - 1i64;
+    let i64_max = 9223372036854775807i64;
+    assert.eqStr(i64Str(0i64), "0", "i64Str 0");
+    assert.eqStr(i64Str(1i64), "1", "i64Str 1");
+    assert.eqStr(i64Str(-1i64), "-1", "i64Str -1");
+    assert.eqStr(i64Str(-42i64), "-42", "i64Str -42");
+    assert.eqStr(i64Str(i64_max), "9223372036854775807", "i64Str MAX");
+    assert.eqStr(i64Str(i64_min), "-9223372036854775808", "i64Str MIN");
+
+    let ei0 = assert.isErr!(usize, Error)(i64Into(-1i64, b0), "i64Into -1 in 0 bytes");
+    assert.isTrue(isBufTooSmall(ei0), "i64Into 0 bytes");
+    let ei1 = assert.isErr!(usize, Error)(i64Into(-1i64, b1), "i64Into -1 in 1 byte");
+    assert.isTrue(isBufTooSmall(ei1), "i64Into 1 byte");
+    let eimin = assert.isErr!(usize, Error)(i64Into(i64_min, b19), "i64Into MIN in 19 bytes");
+    assert.isTrue(isBufTooSmall(eimin), "i64Into MIN 19 bytes");
+
+    let nimin = assert.isOk!(usize, Error)(i64Into(i64_min, b20), "i64Into MIN exact 20");
+    assert.eqUsize(nimin, 20usize, "i64 MIN len");
+    assert.eqBytes(b20[0usize..nimin], "-9223372036854775808".bytes(), "i64 MIN bytes");
+
+    let nimax = assert.isOk!(usize, Error)(i64Into(i64_max, b19), "i64Into MAX exact 19");
+    assert.eqUsize(nimax, 19usize, "i64 MAX len");
+    assert.eqBytes(b19[0usize..nimax], "9223372036854775807".bytes(), "i64 MAX bytes");
+}
+
+@test
+func testFloatFormatting() {
+    let s0 = f64Str(0.0);
+    assert.notEmpty(s0, "f64Str 0 non-empty");
+    let s1 = f64Str(3.5);
+    assert.contains(s1, "3.5", "f64Str 3.5");
+    let s2 = f64Str(-12.25);
+    assert.contains(s2, "-12.25", "f64Str -12.25");
+
+    var small: [2]u8 = [0u8; 2];
+    let ef = assert.isErr!(usize, Error)(f64Into(-12.25, small), "f64Into too small");
+    assert.isTrue(isBufTooSmall(ef), "f64Into BufferTooSmall");
+
+    var buf: [64]u8 = [0u8; 64];
+    let nf = assert.isOk!(usize, Error)(f64Into(-12.25, buf), "f64Into ok");
+    assert.eqBytes(buf[0usize..nf], s2.bytes(), "f64Into matches f64Str");
+}
+
+@test
+func testQuoteAndQuoteInto() {
+    assert.eqStr(quote(""), "\"\"", "quote empty");
+    assert.eqStr(quote("hello"), "\"hello\"", "quote ascii");
+    assert.eqStr(quote("a\"b\\c\nd\re\tf\0g"), "\"a\\\"b\\\\c\\nd\\re\\tf\\0g\"", "quote all escapes");
+    assert.eqStr(quote("café 🌍"), "\"café 🌍\"", "quote preserves utf8");
+
+    var buf: [64]u8 = [0u8; 64];
+    let n1 = assert.isOk!(usize, Error)(quoteInto("a\n\"é", buf), "quoteInto ok");
+    let expected = quote("a\n\"é");
+    assert.eqBytes(buf[0usize..n1], expected.bytes(), "quoteInto matches quote");
+
+    // BufferTooSmall at every stage: opening quote, escaped char, normal char, closing quote
+    var b0: [0]u8 = [];
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(quoteInto("", b0), "0 bytes")), "open quote");
+
+    var b1: [1]u8 = [0u8; 1];
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(quoteInto("", b1), "1 byte for empty")), "close quote");
+
+    var b2: [2]u8 = [0u8; 2];
+    let ne = assert.isOk!(usize, Error)(quoteInto("", b2), "exact empty");
+    assert.eqUsize(ne, 2usize, "exact empty len");
+    assert.eqBytes(b2[0usize..ne], "\"\"".bytes(), "exact empty bytes");
+
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(quoteInto("\n", b2), "escape no room")), "escape too small");
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(quoteInto("a", b2), "char no room for closing")), "close too small");
+
+    var b3: [3]u8 = [0u8; 3];
+    let na = assert.isOk!(usize, Error)(quoteInto("a", b3), "exact single char");
+    assert.eqUsize(na, 3usize, "exact single char len");
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(quoteInto("\n", b3), "escape no closing")), "escape closing");
+
+    var b4: [4]u8 = [0u8; 4];
+    let nn = assert.isOk!(usize, Error)(quoteInto("\n", b4), "exact escaped char");
+    assert.eqUsize(nn, 4usize, "exact escaped len");
+    assert.eqBytes(b4[0usize..nn], "\"\\n\"".bytes(), "exact escaped bytes");
+}
+
+@test
+func testIntegerBoundariesAndMultipleValues() {
+    // Powers of 10 and edge values for u64 and i64
+    assert.eqStr(u64Str(9u64), "9", "u64 9");
+    assert.eqStr(u64Str(10u64), "10", "u64 10");
+    assert.eqStr(u64Str(999999999999u64), "999999999999", "u64 1e12-1");
+    assert.eqStr(u64Str(1000000000000u64), "1000000000000", "u64 1e12");
+
+    assert.eqStr(i64Str(-9i64), "-9", "i64 -9");
+    assert.eqStr(i64Str(-10i64), "-10", "i64 -10");
+    assert.eqStr(i64Str(-9223372036854775807i64), "-9223372036854775807", "i64 MIN+1");
+
+    // Verify exact buffer lengths for positive and negative numbers
+    var b2: [2]u8 = [0u8; 2];
+    let n_neg1 = assert.isOk!(usize, Error)(i64Into(-1i64, b2), "i64Into -1 exact 2");
+    assert.eqUsize(n_neg1, 2usize, "-1 len 2");
+    assert.eqBytes(b2[0usize..n_neg1], "-1".bytes(), "-1 bytes");
+
+    let e_neg10 = assert.isErr!(usize, Error)(i64Into(-10i64, b2), "i64Into -10 in 2 bytes");
+    assert.isTrue(isBufTooSmall(e_neg10), "-10 BufferTooSmall");
+
+    var b3: [3]u8 = [0u8; 3];
+    let n_neg10 = assert.isOk!(usize, Error)(i64Into(-10i64, b3), "i64Into -10 exact 3");
+    assert.eqUsize(n_neg10, 3usize, "-10 len 3");
+    assert.eqBytes(b3[0usize..n_neg10], "-10".bytes(), "-10 bytes");
+}

@@ -1,0 +1,152 @@
+// Unit tests for std.crypto.x509 (self-signed Ed25519 cert, DER/PEM parsing, SAN/CN/wildcard host matching, error paths).
+
+import std.testing.assert;
+import std.encoding.pem;
+import std.encoding.asn1;
+import std.crypto.ed25519;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidDer => 1,
+        Error.InvalidPem => 2,
+        Error.UnsupportedAlgorithm => 3,
+        Error.InvalidSignature => 4,
+    };
+}
+
+@test
+func test_match_dns_pattern() {
+    // Exact and case-insensitive matches
+    assert.isTrue(matchDnsPattern("example.com", "example.com"), "exact match");
+    assert.isTrue(matchDnsPattern("Example.COM", "example.com"), "case-insensitive match");
+    assert.isTrue(matchDnsPattern("example.com", "EXAMPLE.COM"), "case-insensitive host");
+
+    // Wildcard single-label matches
+    assert.isTrue(matchDnsPattern("*.example.com", "api.example.com"), "wildcard matches single subdomain");
+    assert.isTrue(matchDnsPattern("*.Example.COM", "API.example.com"), "wildcard case-insensitive");
+    assert.isTrue(matchDnsPattern("*.a.b.com", "x.a.b.com"), "wildcard on deeper domain");
+
+    // Wildcard rejections
+    assert.isFalse(matchDnsPattern("*.example.com", "example.com"), "wildcard does not match apex");
+    assert.isFalse(matchDnsPattern("*.example.com", ".example.com"), "wildcard does not match empty label");
+    assert.isFalse(matchDnsPattern("*.example.com", "a.b.example.com"), "wildcard does not cross dots");
+    assert.isFalse(matchDnsPattern("*.example.com", "api.notexample.com"), "suffix mismatch");
+    assert.isFalse(matchDnsPattern("*.", "a."), "bare '*.' rejected");
+    assert.isFalse(matchDnsPattern("a.*.example.com", "a.b.example.com"), "non-leftmost wildcard rejected");
+
+    // Empty inputs
+    assert.isFalse(matchDnsPattern("", "example.com"), "empty pattern");
+    assert.isFalse(matchDnsPattern("example.com", ""), "empty host");
+    assert.isFalse(matchDnsPattern("", ""), "both empty");
+}
+
+@test
+func test_self_signed_ed25519_san_der_pem_and_verify() {
+    var seed: [32]u8 = [0u8; 32];
+    for i in 0usize..32usize { seed[i] = cast!(u8)(0x20usize + i); }
+    let expected_pk = ed25519.publicKeyFromSeed(seed);
+
+    var sans = List.new!(String)();
+    sans.push(String.from("example.com"));
+    sans.push(String.from("*.api.example.com"));
+
+    let cert = assert.isOk(createSelfSignedEd25519(seed, "internal-cn.local", sans), "createSelfSignedEd25519");
+    assert.eqStr(cert.subject_cn, "internal-cn.local", "subject_cn");
+    assert.eqStr(cert.issuer_cn, "internal-cn.local", "issuer_cn");
+    assert.eqUsize(cert.dns_names.len(), 2usize, "2 SAN dns_names");
+    assert.eqBytes(cert.public_key, expected_pk, "public_key matches Ed25519 seed");
+    assert.eqUsize(cert.signature.len(), 64usize, "64-byte Ed25519 signature");
+    assert.gt(cast!(i64)(cert.tbs_der.len()), 0i64, "non-empty tbs_der");
+    assert.gt(cast!(i64)(cert.der.len()), cast!(i64)(cert.tbs_der.len()), "der larger than tbs_der");
+
+    // Host matching uses SANs when present (CN ignored per RFC 6125)
+    assert.isTrue(cert.matchesHost("example.com"), "matches exact SAN");
+    assert.isTrue(cert.matchesHost("v1.api.example.com"), "matches wildcard SAN");
+    assert.isFalse(cert.matchesHost("v1.v2.api.example.com"), "rejects multi-label wildcard");
+    assert.isFalse(cert.matchesHost("internal-cn.local"), "CN ignored when SAN present");
+
+    // Signature verification
+    assert.isTrue(verifyEd25519(cert, cert.public_key), "self-signed cert verifies");
+
+    // Wrong issuer key fails verification
+    var wrong_pk = expected_pk;
+    wrong_pk[0usize] = wrong_pk[0usize] ^ 0x01u8;
+    assert.isFalse(verifyEd25519(cert, wrong_pk), "wrong issuer key fails verifyEd25519");
+
+    // DER round-trip
+    let reparsed_der = assert.isOk(parseDer(cert.der), "parseDer round-trip");
+    assert.eqStr(reparsed_der.subject_cn, "internal-cn.local", "DER round-trip subject_cn");
+    assert.eqUsize(reparsed_der.dns_names.len(), 2usize, "DER round-trip SAN count");
+    assert.isTrue(verifyEd25519(reparsed_der, expected_pk), "DER round-trip verifies");
+
+    // PEM round-trip
+    let pem_text = pem.encode("CERTIFICATE", cert.der);
+    let reparsed_pem = assert.isOk(parsePem(pem_text), "parsePem round-trip");
+    assert.eqStr(reparsed_pem.subject_cn, "internal-cn.local", "PEM round-trip subject_cn");
+    assert.eqStr(reparsed_pem.issuer_cn, "internal-cn.local", "PEM round-trip issuer_cn");
+    assert.isTrue(reparsed_pem.matchesHost("v2.api.example.com"), "PEM round-trip matchesHost");
+    assert.isTrue(verifyEd25519(reparsed_pem, expected_pk), "PEM round-trip verifies");
+
+    // Tampered signature in Certificate fails verifyEd25519
+    var tampered = reparsed_der;
+    tampered.signature[10usize] = tampered.signature[10usize] ^ 0x01u8;
+    assert.isFalse(verifyEd25519(tampered, expected_pk), "tampered signature rejected");
+}
+
+@test
+func test_self_signed_without_san_falls_back_to_cn() {
+    let seed: [32]u8 = [0x99u8; 32];
+    let no_sans = List.new!(String)();
+    let cert = assert.isOk(createSelfSignedEd25519(seed, "*.svc.local", no_sans), "create without SAN");
+    assert.eqUsize(cert.dns_names.len(), 0usize, "no SAN entries");
+    assert.isTrue(cert.matchesHost("auth.svc.local"), "falls back to wildcard subject_cn");
+    assert.isFalse(cert.matchesHost("a.b.svc.local"), "multi-label rejected against CN");
+    assert.isFalse(cert.matchesHost("other.local"), "unrelated host rejected");
+    assert.isTrue(verifyEd25519(cert, cert.public_key), "verifies cleanly");
+}
+
+@test
+func test_x509_error_paths() {
+    // Invalid seed length for createSelfSignedEd25519
+    let short_seed: [16]u8 = [0u8; 16];
+    let empty_sans = List.new!(String)();
+    assert.eqI64(
+        cast!(i64)(errTag(assert.isErr(createSelfSignedEd25519(short_seed, "cn", empty_sans), "short seed"))),
+        1i64,
+        "short seed returns InvalidDer"
+    );
+
+    // parseDer on empty, non-SEQUENCE, truncated DER
+    let empty: [0]u8 = [];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(empty), "empty der"))), 1i64, "empty der -> InvalidDer");
+
+    let wrong_tag: [4]u8 = [0x04u8, 0x02u8, 0x01u8, 0x02u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(wrong_tag), "wrong tag"))), 1i64, "non-SEQUENCE -> InvalidDer");
+
+    // Truncated valid cert DER
+    let seed: [32]u8 = [0x11u8; 32];
+    let cert = assert.isOk(createSelfSignedEd25519(seed, "a.test", empty_sans), "cert");
+    let half = cert.der.len() / 2usize;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(cert.der[0usize..half]), "truncated der"))), 1i64, "truncated -> InvalidDer");
+
+    // Outer SEQUENCE with empty signatureValue BIT STRING (value_len == 0)
+    var bad_cert_body = List.new!(u8)();
+    let empty_seq: [0]u8 = [];
+    asn1.appendTlv(bad_cert_body, 0x30u8, empty_seq); // tbs
+    asn1.appendTlv(bad_cert_body, 0x30u8, empty_seq); // alg
+    asn1.appendTlv(bad_cert_body, 0x03u8, empty_seq); // empty BIT STRING
+    var bad_cert = List.new!(u8)();
+    asn1.appendTlv(bad_cert, 0x30u8, bad_cert_body);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(bad_cert), "empty sig bitstring"))), 1i64, "empty sig bitstring -> InvalidDer");
+
+    // parsePem on invalid PEM text -> InvalidPem
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parsePem("not a pem block at all"), "invalid pem"))), 2i64, "garbage -> InvalidPem");
+
+    // Valid PEM wrapping invalid DER -> InvalidDer
+    let bad_pem = pem.encode("CERTIFICATE", wrong_tag);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parsePem(bad_pem), "pem with bad der"))), 1i64, "valid pem bad der -> InvalidDer");
+
+    // Touch all Error variants for coverage
+    assert.eqI64(cast!(i64)(errTag(Error.UnsupportedAlgorithm)), 3i64, "UnsupportedAlgorithm variant");
+    assert.eqI64(cast!(i64)(errTag(Error.InvalidSignature)), 4i64, "InvalidSignature variant");
+}

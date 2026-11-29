@@ -1,0 +1,84 @@
+// 16_cli_and_filesystem.lm — CLI argument parsing, path utilities, and in-memory filesystem.
+//
+// Run with default sample arguments:
+//   ./lumen run examples/16_cli_and_filesystem.lm
+// Or forward your own arguments after `--`:
+//   ./lumen run examples/16_cli_and_filesystem.lm -- --verbose --format=short notes/todo.txt
+
+import std.cli;
+import std.cli.{addFlag, addOption, getOptionOr, hasFlag, helpText, parse, positional, positionalCount};
+import std.fs;
+import std.fs.{pathExists, readFile, writeText};
+import std.io;
+import std.os;
+import std.path;
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func main() -> i32 {
+    // 1. Define a CLI parser with flags and options (`std.cli`).
+    var parser = cli.cliParserNew("note-tool", "Inspect virtual project files");
+    parser.addFlag("verbose", "v", "Enable verbose output");
+    parser.addOption("format", "f", "Output format (short|full)");
+
+    // Read real process arguments (`os.args()`), skipping argv[0] (the executable path).
+    // When invoked with no user arguments, fall back to a demonstration argument list.
+    let raw_args = os.args();
+    var argv = List.new!(String)();
+    if raw_args.len() > 1usize {
+        for i in 1usize..raw_args.len() {
+            argv.push(String.from(raw_args[i]));
+        }
+    }else {
+        argv.push(String.from("--verbose"));
+        argv.push(String.from("--format=full"));
+        argv.push(String.from("docs/guide.md"));
+    }
+
+    let parse_res = parser.parse(argv);
+    if parse_res.isErr() {
+        match parse_res {
+            Ok(_) => {}
+            Err(msg) => {
+                io.eprintf("CLI error: %s\n\n%s\n", msg, parser.helpText());
+            }
+        }
+        return 1;
+    }
+    let parsed = parse_res.orPanic("parsed cli");
+
+    let verbose = parsed.hasFlag("verbose");
+    let format = parsed.getOptionOr("format", "short");
+    var target = String.from("docs/guide.md");
+    if parsed.positionalCount() > 0usize {
+        target = parsed.positional(0usize).orPanic("positional 0");
+    }
+
+    // 2. Path manipulation (`std.path`).
+    let normalized = path.normalize(target);
+    let stem = path.fileStem(normalized);
+    let dir = path.parent(normalized);
+
+    // 3. Sandboxed in-memory filesystem (`std.fs.MemFs`) — great for tests and demos.
+    var mfs = fs.memFsNew();
+    mfs.writeText("docs/guide.md", "# Lumen Guide\nMemory-safe systems programming.\n").orPanic("write");
+    let exists = mfs.pathExists(normalized);
+
+    if raw_args.len() <= 1usize {
+        if !verbose || !strEq(format, "full") || !strEq(stem, "guide") || !strEq(dir, "docs") || !exists {
+            return 1;
+        }
+    }
+
+    io.printf("Args: verbose=%b format=%s target=%s\n", verbose, format, normalized);
+    io.printf("Path parts: dir=%s stem=%s\n", dir, stem);
+    if exists {
+        let content = mfs.readFile(normalized).orPanic("read");
+        io.printf("Virtual file contents (%u bytes):\n%s", content.len(), content);
+    }else {
+        io.printf("Virtual file '%s' does not exist in MemFs.\n", normalized);
+    }
+    return 0;
+}

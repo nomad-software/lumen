@@ -1,0 +1,45 @@
+// RFC 5869 HKDF-SHA256 key derivation (freestanding).
+
+import std.crypto.hmac;
+
+// Performs the RFC 5869 HKDF-Extract step using HMAC-SHA256, returning a 32-byte pseudorandom key (PRK).
+// If `salt` is empty, a 32-byte all-zero salt is used as specified by RFC 5869 §2.2.
+pub func extract(salt: in [u8], ikm: in [u8]) -> [32]u8 {
+    if salt.len() == 0usize {
+        let zero_salt: [32]u8 = [0u8; 32];
+        return hmac.sha256Tag(zero_salt, ikm);
+    }
+    return hmac.sha256Tag(salt, ikm);
+}
+
+// Performs the RFC 5869 HKDF-Expand step using `prk` and context `info`, filling `dst` with output keying material.
+// Returns `false` without writing if `dst.len() > 255 * 32` (8160 bytes), and `true` on success.
+pub func expand(prk: in [u8], info: in [u8], dst: inout [u8]) -> bool {
+    if dst.len() > 255usize * 32usize { return false; }
+    var t: [32]u8 = [0u8; 32];
+    var t_len: usize = 0usize;
+    var pos: usize = 0usize;
+    var ctr: u8 = 1u8;
+    while pos < dst.len() {
+        var h = hmac.hmacSha256New(prk);
+        if t_len > 0usize { hmac.write(h, t[0usize..t_len]); }
+        hmac.write(h, info);
+        let c: [1]u8 = [ctr];
+        hmac.write(h, c);
+        t = hmac.finish(h);
+        t_len = 32usize;
+        var take = dst.len() - pos;
+        if take > 32usize { take = 32usize; }
+        for i in 0usize..take { dst[pos + i] = t[i]; }
+        pos += take;
+        ctr = ctr +% 1u8;
+    }
+    return true;
+}
+
+// Runs HKDF-Extract followed by HKDF-Expand in one call, writing derived key material into `dst`.
+// Returns `false` if `dst.len() > 255 * 32`, and `true` on success.
+pub func deriveKey(salt: in [u8], ikm: in [u8], info: in [u8], dst: inout [u8]) -> bool {
+    let prk = extract(salt, ikm);
+    return expand(prk, info, dst);
+}

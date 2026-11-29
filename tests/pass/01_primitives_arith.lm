@@ -1,0 +1,53 @@
+// EXPECT_STDOUT: ok 42 255 0 -128 2147483647 100 123
+import std.io;
+
+const BASE: i32 = 40;
+const EXTRA: i32 = BASE + 2;
+
+func sideEffect(log: inout i32, val: i32) -> i32 {
+    log = log * 10 + val;
+    return val;
+}
+
+func combine(a: i32, b: i32, c: i32) -> i32 {
+    return a + b + c;
+}
+
+func main() -> i32 {
+    let a: i32 = EXTRA;
+    let hex: u8 = 0xFFu8;
+    let wrap: u8 = hex +% 1u8;
+    let min8: i8 = -128i8;
+    let neg_wrap: i8 = 0i8 -% min8;
+
+    let sat_max: i32 = cast!(i32)(1e30);
+    let sat_nan: i32 = cast!(i32)(0.0 / 0.0);
+    let c_opt = char.fromU32(65u32);
+    var ch_ok: i32 = 0;
+    match c_opt {
+        Some(c) => {
+            if cast!(u32)(c) == 65u32 {
+                ch_ok = 100;
+            }
+        }
+        None => {}
+    }
+
+    // Short-circuit && and || must not evaluate RHS when determined
+    var sc_count: i32 = 0;
+    let b1 = false && (sideEffect(sc_count, 9) == 9);
+    let b2 = true || (sideEffect(sc_count, 8) == 8);
+    if b1 || !b2 || sc_count != 0 || sat_nan != 0 {
+        return 1;
+    }
+
+    // Strict left-to-right evaluation of call arguments
+    var order: i32 = 0;
+    let sum = combine(sideEffect(order, 1), sideEffect(order, 2), sideEffect(order, 3));
+    if sum != 6 {
+        return 2;
+    }
+
+    io.printf("ok %d %u %u %d %d %d %d\n", a, hex, wrap, neg_wrap, sat_max, ch_ok, order);
+    return 0;
+}

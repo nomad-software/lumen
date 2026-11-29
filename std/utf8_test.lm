@@ -1,0 +1,242 @@
+// Unit tests for std.utf8 (scalar validation, encoding, checked/lossy decoding, decodeLastChar, isValid, charCount).
+
+import std.testing.assert;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidByte => 1,
+        Error.UnexpectedEof => 2,
+        Error.Overlong => 3,
+        Error.Surrogate => 4,
+        Error.OutOfRange => 5,
+    };
+}
+
+@test
+func test_is_valid_scalar_boundaries() {
+    assert.isTrue(isValidScalar(0x0000u32), "U+0000 valid");
+    assert.isTrue(isValidScalar(0x007Fu32), "U+007F valid");
+    assert.isTrue(isValidScalar(0xD7FFu32), "U+D7FF valid");
+    assert.isFalse(isValidScalar(0xD800u32), "U+D800 high surrogate start invalid");
+    assert.isFalse(isValidScalar(0xDBFFu32), "U+DBFF high surrogate end invalid");
+    assert.isFalse(isValidScalar(0xDC00u32), "U+DC00 low surrogate start invalid");
+    assert.isFalse(isValidScalar(0xDFFFu32), "U+DFFF low surrogate end invalid");
+    assert.isTrue(isValidScalar(0xE000u32), "U+E000 valid");
+    assert.isTrue(isValidScalar(0xFFFFu32), "U+FFFF valid");
+    assert.isTrue(isValidScalar(0x10000u32), "U+10000 valid");
+    assert.isTrue(isValidScalar(0x10FFFFu32), "U+10FFFF max valid");
+    assert.isFalse(isValidScalar(0x110000u32), "U+110000 out of range");
+    assert.isFalse(isValidScalar(0xFFFFFFFFu32), "u32 max out of range");
+}
+
+@test
+func test_encoded_len_and_encode_decode_roundtrip() {
+    let cps: [11]u32 = [
+        0x0000u32, 0x007Fu32,
+        0x0080u32, 0x07FFu32,
+        0x0800u32, 0xD7FFu32, 0xE000u32, 0xFFFFu32,
+        0x10000u32, 0x1F600u32, 0x10FFFFu32,
+    ];
+    let lens: [11]usize = [
+        1usize, 1usize,
+        2usize, 2usize,
+        3usize, 3usize, 3usize, 3usize,
+        4usize, 4usize, 4usize,
+    ];
+    for i in 0usize..11usize {
+        let c = char.fromU32(cps[i]).orPanic("valid scalar");
+        assert.eqUsize(encodedLen(c), lens[i], "encodedLen matches");
+        var buf: [4]u8 = [0u8; 4];
+        let written = encodeChar(c, buf);
+        assert.eqUsize(written, lens[i], "encodeChar written count");
+        assert.isTrue(isValid(buf[0usize..written]), "encoded bytes are valid UTF-8");
+        let pair = assert.isOk(decodeCharChecked(buf[0usize..written]), "decodeCharChecked roundtrip");
+        let (dc, step) = pair;
+        assert.eqI64(cast!(i64)(cast!(u32)(dc)), cast!(i64)(cps[i]), "decoded scalar matches");
+        assert.eqUsize(step, lens[i], "decoded step matches");
+    }
+}
+
+@test
+func test_encode_char_buffer_too_small() {
+    var empty: [0]u8 = [];
+    let ascii = char.fromU32(0x41u32).orPanic("A");
+    assert.eqUsize(encodeChar(ascii, empty), 0usize, "0-byte buf for 1-byte char");
+
+    var b1: [1]u8 = [0xAAu8];
+    let c2 = char.fromU32(0x00E9u32).orPanic("é");
+    assert.eqUsize(encodeChar(c2, b1), 0usize, "1-byte buf for 2-byte char");
+    assert.eqI64(cast!(i64)(b1[0usize]), 0xAAi64, "buffer untouched on failure");
+
+    var b2: [2]u8 = [0xAAu8, 0xBBu8];
+    let c3 = char.fromU32(0x20ACu32).orPanic("€");
+    assert.eqUsize(encodeChar(c3, b2), 0usize, "2-byte buf for 3-byte char");
+
+    var b3: [3]u8 = [0xAAu8, 0xBBu8, 0xCCu8];
+    let c4 = char.fromU32(0x1F600u32).orPanic("emoji");
+    assert.eqUsize(encodeChar(c4, b3), 0usize, "3-byte buf for 4-byte char");
+}
+
+@test
+func test_decode_char_checked_unexpected_eof() {
+    let empty: [0]u8 = [];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(empty), "empty"))), 2i64, "empty -> UnexpectedEof");
+
+    let t2: [1]u8 = [0xC2u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t2), "trunc 2"))), 2i64, "trunc 2 -> UnexpectedEof");
+
+    let t3a: [1]u8 = [0xE2u8];
+    let t3b: [2]u8 = [0xE2u8, 0x82u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t3a), "trunc 3a"))), 2i64, "trunc 3a -> UnexpectedEof");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t3b), "trunc 3b"))), 2i64, "trunc 3b -> UnexpectedEof");
+
+    let t4a: [1]u8 = [0xF0u8];
+    let t4b: [2]u8 = [0xF0u8, 0x9Fu8];
+    let t4c: [3]u8 = [0xF0u8, 0x9Fu8, 0x98u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t4a), "trunc 4a"))), 2i64, "trunc 4a -> UnexpectedEof");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t4b), "trunc 4b"))), 2i64, "trunc 4b -> UnexpectedEof");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(t4c), "trunc 4c"))), 2i64, "trunc 4c -> UnexpectedEof");
+}
+
+@test
+func test_decode_char_checked_invalid_byte() {
+    let cont1: [1]u8 = [0x80u8];
+    let cont2: [1]u8 = [0xBFu8];
+    let hi1: [1]u8 = [0xF8u8];
+    let hi2: [1]u8 = [0xFEu8];
+    let hi3: [1]u8 = [0xFFu8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(cont1), "0x80"))), 1i64, "0x80 -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(cont2), "0xBF"))), 1i64, "0xBF -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(hi1), "0xF8"))), 1i64, "0xF8 -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(hi2), "0xFE"))), 1i64, "0xFE -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(hi3), "0xFF"))), 1i64, "0xFF -> InvalidByte");
+
+    // Non-continuation trailing bytes in 2-, 3-, and 4-byte sequences
+    let bad2: [2]u8 = [0xC2u8, 0x20u8];
+    let bad3a: [3]u8 = [0xE2u8, 0x20u8, 0xACu8];
+    let bad3b: [3]u8 = [0xE2u8, 0x82u8, 0xC0u8];
+    let bad4a: [4]u8 = [0xF0u8, 0x20u8, 0x98u8, 0x80u8];
+    let bad4b: [4]u8 = [0xF0u8, 0x9Fu8, 0x20u8, 0x80u8];
+    let bad4c: [4]u8 = [0xF0u8, 0x9Fu8, 0x98u8, 0xFFu8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad2), "bad2"))), 1i64, "bad2 -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad3a), "bad3a"))), 1i64, "bad3a -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad3b), "bad3b"))), 1i64, "bad3b -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4a), "bad4a"))), 1i64, "bad4a -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4b), "bad4b"))), 1i64, "bad4b -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4c), "bad4c"))), 1i64, "bad4c -> InvalidByte");
+}
+
+@test
+func test_decode_char_checked_overlong_surrogate_out_of_range() {
+    // Overlong 2-byte, 3-byte, 4-byte
+    let ov2a: [2]u8 = [0xC0u8, 0x80u8]; // NUL overlong
+    let ov2b: [2]u8 = [0xC1u8, 0xBFu8]; // U+007F overlong
+    let ov3a: [3]u8 = [0xE0u8, 0x80u8, 0x80u8];
+    let ov3b: [3]u8 = [0xE0u8, 0x9Fu8, 0xBFu8]; // U+07FF overlong
+    let ov4a: [4]u8 = [0xF0u8, 0x80u8, 0x80u8, 0x80u8];
+    let ov4b: [4]u8 = [0xF0u8, 0x8Fu8, 0xBFu8, 0xBFu8]; // U+FFFF overlong
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov2a), "ov2a"))), 3i64, "ov2a -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov2b), "ov2b"))), 3i64, "ov2b -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov3a), "ov3a"))), 3i64, "ov3a -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov3b), "ov3b"))), 3i64, "ov3b -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov4a), "ov4a"))), 3i64, "ov4a -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(ov4b), "ov4b"))), 3i64, "ov4b -> Overlong");
+
+    // Surrogates U+D800 and U+DFFF
+    let sur1: [3]u8 = [0xEDu8, 0xA0u8, 0x80u8];
+    let sur2: [3]u8 = [0xEDu8, 0xBFu8, 0xBFu8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(sur1), "sur1"))), 4i64, "U+D800 -> Surrogate");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(sur2), "sur2"))), 4i64, "U+DFFF -> Surrogate");
+
+    // OutOfRange > U+10FFFF
+    let oor1: [4]u8 = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]; // U+110000
+    let oor2: [4]u8 = [0xF7u8, 0xBFu8, 0xBFu8, 0xBFu8]; // U+1FFFFF
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(oor1), "oor1"))), 5i64, "U+110000 -> OutOfRange");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(oor2), "oor2"))), 5i64, "U+1FFFFF -> OutOfRange");
+}
+
+func verifyMixedForwardAndReverse(bs: in [u8]) {
+    let (c1, n1) = decodeChar(bs);
+    assert.eqI64(cast!(i64)(cast!(u32)(c1)), 0x41i64, "first char A");
+    assert.eqUsize(n1, 1usize, "A len 1");
+
+    let (last4, l4) = decodeLastChar(bs);
+    assert.eqI64(cast!(i64)(cast!(u32)(last4)), 0x1F600i64, "last char emoji");
+    assert.eqUsize(l4, 4usize, "emoji len 4");
+
+    let (last3, l3) = decodeLastChar(bs[0usize..(bs.len() - 4usize)]);
+    assert.eqI64(cast!(i64)(cast!(u32)(last3)), 0x20ACi64, "second-to-last €");
+    assert.eqUsize(l3, 3usize, "€ len 3");
+
+    let (last2, l2) = decodeLastChar(bs[0usize..3usize]);
+    assert.eqI64(cast!(i64)(cast!(u32)(last2)), 0x00E9i64, "é");
+    assert.eqUsize(l2, 2usize, "é len 2");
+
+    let (last1, l1) = decodeLastChar(bs[0usize..1usize]);
+    assert.eqI64(cast!(i64)(cast!(u32)(last1)), 0x41i64, "A");
+    assert.eqUsize(l1, 1usize, "A len 1");
+}
+
+@test
+func test_decode_char_and_decode_last_char() {
+    let empty: [0]u8 = [];
+    let (ec, en) = decodeChar(empty);
+    assert.eqI64(cast!(i64)(cast!(u32)(ec)), 0xFFFDi64, "decodeChar empty -> U+FFFD");
+    assert.eqUsize(en, 0usize, "decodeChar empty step 0");
+
+    let (elc, eln) = decodeLastChar(empty);
+    assert.eqI64(cast!(i64)(cast!(u32)(elc)), 0xFFFDi64, "decodeLastChar empty -> U+FFFD");
+    assert.eqUsize(eln, 0usize, "decodeLastChar empty step 0");
+
+    // Lossy decodeChar on invalid leading byte
+    let bad: [2]u8 = [0xFFu8, 0x41u8];
+    let (bc, bn) = decodeChar(bad);
+    assert.eqI64(cast!(i64)(cast!(u32)(bc)), 0xFFFDi64, "decodeChar invalid -> U+FFFD");
+    assert.eqUsize(bn, 1usize, "decodeChar invalid advances 1");
+
+    // Forward and reverse decoding across mixed 1/2/3/4-byte string
+    let s = "Aé€😀";
+    verifyMixedForwardAndReverse(s.bytes());
+
+    // decodeLastChar on invalid trailing bytes
+    let trunc_end: [3]u8 = [0x41u8, 0xE2u8, 0x82u8];
+    let (tc, tn) = decodeLastChar(trunc_end);
+    assert.eqI64(cast!(i64)(cast!(u32)(tc)), 0xFFFDi64, "decodeLastChar truncated -> U+FFFD");
+    assert.eqUsize(tn, 1usize, "decodeLastChar truncated step 1");
+
+    // decodeLastChar when valid short char is followed by stray continuation byte
+    let extra_cont: [2]u8 = [0x41u8, 0x80u8];
+    let (xc, xn) = decodeLastChar(extra_cont);
+    assert.eqI64(cast!(i64)(cast!(u32)(xc)), 0xFFFDi64, "decodeLastChar stray continuation -> U+FFFD");
+    assert.eqUsize(xn, 1usize, "decodeLastChar stray continuation step 1");
+
+    // Four continuation bytes at end
+    let four_cont: [4]u8 = [0x80u8, 0x80u8, 0x80u8, 0x80u8];
+    let (fc, fn_) = decodeLastChar(four_cont);
+    assert.eqI64(cast!(i64)(cast!(u32)(fc)), 0xFFFDi64, "decodeLastChar 4 cont -> U+FFFD");
+    assert.eqUsize(fn_, 1usize, "decodeLastChar 4 cont step 1");
+}
+
+@test
+func test_is_valid_and_char_count() {
+    let empty: [0]u8 = [];
+    assert.isTrue(isValid(empty), "empty slice is valid UTF-8");
+    assert.isTrue(isValid("hello, 世界! 🚀".bytes()), "valid multi-byte UTF-8");
+
+    let bad_mid: [5]u8 = [0x61u8, 0x62u8, 0xEDu8, 0xA0u8, 0x80u8];
+    assert.isFalse(isValid(bad_mid), "surrogate in middle invalid");
+
+    let bad_ov: [3]u8 = [0x41u8, 0xC0u8, 0x80u8];
+    assert.isFalse(isValid(bad_ov), "overlong in middle invalid");
+
+    let bad_trunc: [2]u8 = [0x41u8, 0xC2u8];
+    assert.isFalse(isValid(bad_trunc), "truncated end invalid");
+
+    let bad_oor: [4]u8 = [0xF4u8, 0x90u8, 0x80u8, 0x80u8];
+    assert.isFalse(isValid(bad_oor), "out of range invalid");
+
+    assert.eqUsize(charCount(""), 0usize, "charCount empty");
+    assert.eqUsize(charCount("hello"), 5usize, "charCount ASCII");
+    assert.eqUsize(charCount("Aé€😀"), 4usize, "charCount mixed 1/2/3/4 byte");
+    assert.eqUsize(charCount("日本語"), 3usize, "charCount CJK");
+}

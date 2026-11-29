@@ -1,0 +1,9 @@
+// EXPECT_ERROR: cannot mutate or move
+func bump(xs: inout [i32]) -> i32 {
+    xs[0] = 99;
+    return 1;
+}
+func main() {
+    var a: [2]i32 = [1, 2];
+    a[0] = bump(a);
+}

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: layout
+@layout(Packed)
+struct S { x: i32 }
+func main() {}

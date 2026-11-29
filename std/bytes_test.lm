@@ -1,0 +1,289 @@
+// Exhaustive unit tests for std.bytes.
+
+import std.testing.assert;
+import std.cmp.{Ordering};
+
+func isLess(o: Ordering) -> bool {
+    return match o { Ordering.Less => true, _ => false };
+}
+
+func isEq(o: Ordering) -> bool {
+    return match o { Ordering.Equal => true, _ => false };
+}
+
+func isGreater(o: Ordering) -> bool {
+    return match o { Ordering.Greater => true, _ => false };
+}
+
+@test
+func testEqualAndCompare() {
+    let empty: [0]u8 = [];
+    let a: [3]u8 = [1u8, 2u8, 3u8];
+    let b: [3]u8 = [1u8, 2u8, 3u8];
+    let c: [3]u8 = [1u8, 2u8, 4u8];
+    let d: [2]u8 = [1u8, 2u8];
+    let hi: [1]u8 = [255u8];
+    let lo: [1]u8 = [127u8];
+
+    assert.isTrue(equal(empty, empty), "equal empty");
+    assert.isTrue(equal(a, b), "equal same");
+    assert.isFalse(equal(a, c), "not equal diff byte");
+    assert.isFalse(equal(a, d), "not equal diff len");
+    assert.isFalse(equal(empty, lo), "not equal empty vs non-empty");
+
+    assert.isTrue(isEq(compare(empty, empty)), "compare empty eq");
+    assert.isTrue(isEq(compare(a, b)), "compare eq");
+    assert.isTrue(isLess(compare(a, c)), "compare less");
+    assert.isTrue(isGreater(compare(c, a)), "compare greater");
+    assert.isTrue(isLess(compare(d, a)), "compare prefix less");
+    assert.isTrue(isGreater(compare(a, d)), "compare longer greater");
+    assert.isTrue(isGreater(compare(hi, lo)), "compare unsigned high byte");
+}
+
+@test
+func testSearchCountPrefixSuffix() {
+    let empty: [0]u8 = [];
+    let hay: [6]u8 = [1u8, 2u8, 3u8, 2u8, 3u8, 4u8];
+    let pat: [2]u8 = [2u8, 3u8];
+    let miss: [2]u8 = [9u8, 9u8];
+    let ones: [4]u8 = [1u8, 1u8, 1u8, 1u8];
+    let two_ones: [2]u8 = [1u8, 1u8];
+
+    assert.eqUsize(assert.isSome!(usize)(findByte(hay, 2u8), "findByte 2"), 1usize, "findByte first");
+    assert.eqUsize(assert.isSome!(usize)(findByte(hay, 4u8), "findByte 4"), 5usize, "findByte last");
+    assert.isNone!(usize)(findByte(hay, 0u8), "findByte miss");
+    assert.isNone!(usize)(findByte(empty, 1u8), "findByte empty");
+
+    assert.eqUsize(assert.isSome!(usize)(find(hay, pat), "find pat"), 1usize, "find first");
+    assert.eqUsize(assert.isSome!(usize)(find(hay, empty), "find empty"), 0usize, "find empty");
+    assert.eqUsize(assert.isSome!(usize)(find(empty, empty), "find empty in empty"), 0usize, "find empty in empty");
+    assert.isNone!(usize)(find(hay, miss), "find miss");
+    assert.isNone!(usize)(find(pat, hay), "find needle longer");
+
+    assert.eqUsize(assert.isSome!(usize)(findLast(hay, pat), "findLast pat"), 3usize, "findLast");
+    assert.eqUsize(assert.isSome!(usize)(findLast(hay, empty), "findLast empty"), 6usize, "findLast empty");
+    assert.eqUsize(assert.isSome!(usize)(findLast(empty, empty), "findLast empty in empty"), 0usize, "findLast empty empty");
+    assert.isNone!(usize)(findLast(hay, miss), "findLast miss");
+    assert.isNone!(usize)(findLast(pat, hay), "findLast longer");
+
+    assert.isTrue(contains(hay, pat), "contains true");
+    assert.isTrue(contains(hay, empty), "contains empty");
+    assert.isFalse(contains(hay, miss), "contains false");
+
+    assert.eqUsize(count(hay, pat), 2usize, "count pat");
+    assert.eqUsize(count(ones, two_ones), 2usize, "count non-overlapping 4");
+    assert.eqUsize(count(ones[0usize..3usize], two_ones), 1usize, "count non-overlapping 3");
+    assert.eqUsize(count(hay, miss), 0usize, "count miss");
+    assert.eqUsize(count(hay, empty), 7usize, "count empty needle");
+    assert.eqUsize(count(empty, empty), 1usize, "count empty in empty");
+
+    assert.isTrue(startsWith(hay, hay[0usize..2usize]), "startsWith true");
+    assert.isTrue(startsWith(hay, empty), "startsWith empty");
+    assert.isTrue(startsWith(hay, hay), "startsWith exact");
+    assert.isFalse(startsWith(pat, hay), "startsWith longer");
+    assert.isFalse(startsWith(hay, pat), "startsWith false");
+
+    assert.isTrue(endsWith(hay, hay[4usize..6usize]), "endsWith true");
+    assert.isTrue(endsWith(hay, empty), "endsWith empty");
+    assert.isTrue(endsWith(hay, hay), "endsWith exact");
+    assert.isFalse(endsWith(pat, hay), "endsWith longer");
+    assert.isFalse(endsWith(hay, pat), "endsWith false");
+}
+
+@test
+func testSplitTrimRepeatReplace() {
+    var lhs = List.new!(u8)();
+    var rhs = List.new!(u8)();
+    var called = false;
+
+    let ok = splitOnce("k=v=2".bytes(), "=".bytes(), func(a: in [u8], b: in [u8]) {
+        called = true;
+        lhs.clear();
+        rhs.clear();
+        for i in 0usize..a.len() { lhs.push(a[i]); }
+        for i in 0usize..b.len() { rhs.push(b[i]); }
+    });
+    assert.isTrue(ok && called, "splitOnce found");
+    assert.eqBytes(lhs, "k".bytes(), "splitOnce lhs");
+    assert.eqBytes(rhs, "v=2".bytes(), "splitOnce rhs");
+
+    called = false;
+    assert.isFalse(splitOnce("k=v=2".bytes(), ":".bytes(), func(a: in [u8], b: in [u8]) {
+        let _ = a.len();
+        let _ = b.len();
+        called = true;
+    }), "splitOnce miss");
+    assert.isFalse(called, "splitOnce miss no callback");
+
+    let empty: [0]u8 = [];
+    assert.isTrue(splitOnce(empty, empty, func(a: in [u8], b: in [u8]) {
+        assert.eqUsize(a.len(), 0usize, "empty lhs");
+        assert.eqUsize(b.len(), 0usize, "empty rhs");
+    }), "splitOnce empty empty");
+
+    // trimSpaceBounds
+    let (lo1, hi1) = trimSpaceBounds(" \t\r\nabc \n ".bytes());
+    assert.eqUsize(lo1, 4usize, "trim lo");
+    assert.eqUsize(hi1, 7usize, "trim hi");
+
+    let (lo2, hi2) = trimSpaceBounds("   \t\n".bytes());
+    assert.eqUsize(lo2, hi2, "trim all space");
+
+    let (lo3, hi3) = trimSpaceBounds(empty);
+    assert.eqUsize(lo3, 0usize, "trim empty lo");
+    assert.eqUsize(hi3, 0usize, "trim empty hi");
+
+    let non_ascii: [3]u8 = [0xA0u8, 65u8, 0xFFu8];
+    let (lo4, hi4) = trimSpaceBounds(non_ascii);
+    assert.eqUsize(lo4, 0usize, "trim non-ascii lo");
+    assert.eqUsize(hi4, 3usize, "trim non-ascii hi");
+
+    // repeat
+    let rep0 = repeat("ab".bytes(), 0usize);
+    assert.eqUsize(rep0.len(), 0usize, "repeat 0");
+    let rep3 = repeat("ab".bytes(), 3usize);
+    assert.eqBytes(rep3, "ababab".bytes(), "repeat 3");
+    let rep_empty = repeat(empty, 5usize);
+    assert.eqUsize(rep_empty.len(), 0usize, "repeat empty");
+
+    // replaceAll
+    let r1 = replaceAll("foo bar foo".bytes(), "foo".bytes(), "quux".bytes());
+    assert.eqBytes(r1, "quux bar quux".bytes(), "replaceAll grow");
+    let r2 = replaceAll("aaa".bytes(), "aa".bytes(), "b".bytes());
+    assert.eqBytes(r2, "ba".bytes(), "replaceAll non-overlapping");
+    let r3 = replaceAll("abc".bytes(), empty, "x".bytes());
+    assert.eqBytes(r3, "abc".bytes(), "replaceAll empty from");
+    let r4 = replaceAll("a-b-c".bytes(), "-".bytes(), empty);
+    assert.eqBytes(r4, "abc".bytes(), "replaceAll delete");
+    let r5 = replaceAll("abc".bytes(), "z".bytes(), "y".bytes());
+    assert.eqBytes(r5, "abc".bytes(), "replaceAll no match");
+}
+
+@test
+func testByteBuffer() {
+    var bb = byteBufferNew();
+    assert.eqUsize(bb.len(), 0usize, "new len 0");
+    assert.eqUsize(bb.remaining(), 0usize, "new remaining 0");
+    assert.isNone!(u8)(bb.readByte(), "readByte on empty");
+
+    var dst: [4]u8 = [0u8; 4];
+    assert.eqUsize(bb.readBytes(dst), 0usize, "readBytes on empty");
+
+    bb.writeByte(10u8);
+    let more: [2]u8 = [20u8, 30u8];
+    bb.writeBytes(more);
+    bb.writeStr("AB");
+    assert.eqUsize(bb.len(), 5usize, "len 5");
+    assert.eqUsize(bb.remaining(), 5usize, "remaining 5");
+
+    // Partial readBytes
+    var small: [2]u8 = [0u8; 2];
+    assert.eqUsize(bb.readBytes(small), 2usize, "readBytes 2");
+    assert.eqUsize(cast!(usize)(small[0usize]), 10usize, "b0");
+    assert.eqUsize(cast!(usize)(small[1usize]), 20usize, "b1");
+    assert.eqUsize(bb.len(), 5usize, "len unchanged after read");
+    assert.eqUsize(bb.remaining(), 3usize, "remaining 3");
+
+    // Zero-len dst readBytes
+    var zero: [0]u8 = [];
+    assert.eqUsize(bb.readBytes(zero), 0usize, "readBytes 0-len dst");
+    assert.eqUsize(bb.remaining(), 3usize, "remaining unchanged");
+
+    // readByte
+    assert.eqUsize(cast!(usize)(assert.isSome!(u8)(bb.readByte(), "readByte 30")), 30usize, "b2");
+    assert.eqUsize(bb.remaining(), 2usize, "remaining 2");
+
+    // readBytes larger than remaining reaches EOF
+    assert.eqUsize(bb.readBytes(dst), 2usize, "readBytes to EOF");
+    assert.eqUsize(cast!(usize)(dst[0usize]), 65usize, "A");
+    assert.eqUsize(cast!(usize)(dst[1usize]), 66usize, "B");
+    assert.eqUsize(bb.remaining(), 0usize, "remaining 0 at EOF");
+    assert.isNone!(u8)(bb.readByte(), "readByte EOF");
+    assert.eqUsize(bb.readBytes(dst), 0usize, "readBytes EOF");
+
+    // truncate larger than len is a no-op
+    bb.truncate(100usize);
+    assert.eqUsize(bb.len(), 5usize, "truncate larger no-op");
+
+    // truncate smaller clamps rpos as well
+    bb.truncate(3usize);
+    assert.eqUsize(bb.len(), 3usize, "truncate to 3");
+    assert.eqUsize(bb.remaining(), 0usize, "rpos clamped to 3");
+
+    // writing after truncate increases remaining from clamped rpos
+    bb.writeByte(99u8);
+    assert.eqUsize(bb.len(), 4usize, "len 4");
+    assert.eqUsize(bb.remaining(), 1usize, "remaining 1");
+    assert.eqUsize(cast!(usize)(assert.isSome!(u8)(bb.readByte(), "read 99")), 99usize, "read 99");
+
+    // reset clears data and rpos
+    bb.reset();
+    assert.eqUsize(bb.len(), 0usize, "reset len 0");
+    assert.eqUsize(bb.remaining(), 0usize, "reset remaining 0");
+    bb.writeStr("hi");
+    assert.eqUsize(bb.remaining(), 2usize, "reuse after reset");
+
+    // byteBufferWithCap and byteBufferFromSlice and intoList
+    var cap_bb = byteBufferWithCap(64usize);
+    assert.eqUsize(cap_bb.len(), 0usize, "withCap len 0");
+    cap_bb.writeStr("xyz");
+    let _ = cap_bb.readByte();
+    // intoList returns all written bytes from 0 even after reading 1 byte
+    let list1 = cap_bb.intoList();
+    assert.eqBytes(list1, "xyz".bytes(), "intoList full");
+
+    var from_bb = byteBufferFromSlice("hello".bytes());
+    assert.eqUsize(from_bb.len(), 5usize, "fromSlice len");
+    assert.eqUsize(from_bb.remaining(), 5usize, "fromSlice remaining");
+    from_bb.truncate(2usize);
+    assert.eqUsize(from_bb.remaining(), 2usize, "fromSlice truncate while rpos=0");
+    let list2 = from_bb.intoList();
+    assert.eqBytes(list2, "he".bytes(), "fromSlice truncated intoList");
+}
+
+@test
+func testFastPathEdgeCasesAndNullSlices() {
+    // Empty List has a NULL backing pointer — verifies C11 nonnull-UB safety.
+    let null_a = List.new!(u8)();
+    let null_b = List.new!(u8)();
+    let non_empty: [4]u8 = [0u8, 128u8, 255u8, 0u8];
+
+    assert.isTrue(equal(null_a, null_b), "equal two null slices");
+    assert.isFalse(equal(null_a, non_empty), "equal null vs non-empty");
+    assert.isTrue(isEq(compare(null_a, null_b)), "compare two null slices");
+    assert.isTrue(isLess(compare(null_a, non_empty)), "compare null < non-empty");
+    assert.isNone!(usize)(findByte(null_a, 0u8), "findByte null");
+    assert.eqUsize(assert.isSome!(usize)(find(null_a, null_b), "find null in null"), 0usize, "find null in null");
+    assert.isNone!(usize)(find(null_a, non_empty), "find non-empty in null");
+    assert.eqUsize(assert.isSome!(usize)(find(non_empty, null_a), "find null in non-empty"), 0usize, "find null in non-empty");
+    assert.eqUsize(assert.isSome!(usize)(findLast(null_a, null_b), "findLast null in null"), 0usize, "findLast null in null");
+    assert.isNone!(usize)(findLast(null_a, non_empty), "findLast non-empty in null");
+    assert.isTrue(startsWith(null_a, null_b), "startsWith null/null");
+    assert.isFalse(startsWith(null_a, non_empty), "startsWith null/non-empty");
+    assert.isTrue(startsWith(non_empty, null_a), "startsWith non-empty/null");
+    assert.isTrue(endsWith(null_a, null_b), "endsWith null/null");
+    assert.isFalse(endsWith(null_a, non_empty), "endsWith null/non-empty");
+    assert.isTrue(endsWith(non_empty, null_a), "endsWith non-empty/null");
+
+    // Embedded NUL bytes and high bytes (0x80..0xFF) with 1-, 2-, 3-, and 4-byte needles
+    let bin: [8]u8 = [0u8, 255u8, 0u8, 1u8, 255u8, 2u8, 0u8, 255u8];
+    let n1: [1]u8 = [255u8];
+    let n2: [2]u8 = [0u8, 255u8];
+    let n3_miss: [3]u8 = [0u8, 99u8, 255u8]; // first & last match, middle differs
+    let n3_hit: [3]u8 = [255u8, 2u8, 0u8];
+    let n4_end: [4]u8 = [255u8, 2u8, 0u8, 255u8];
+
+    assert.eqUsize(assert.isSome!(usize)(find(bin, n1), "find 1-byte high"), 1usize, "find 1-byte");
+    assert.eqUsize(assert.isSome!(usize)(findLast(bin, n1), "findLast 1-byte high"), 7usize, "findLast 1-byte");
+    assert.eqUsize(assert.isSome!(usize)(find(bin, n2), "find 2-byte nul+high"), 0usize, "find 2-byte start");
+    assert.eqUsize(assert.isSome!(usize)(findLast(bin, n2), "findLast 2-byte nul+high"), 6usize, "findLast 2-byte end");
+    assert.isNone!(usize)(find(bin, n3_miss), "find 3-byte middle mismatch");
+    assert.isNone!(usize)(findLast(bin, n3_miss), "findLast 3-byte middle mismatch");
+    assert.eqUsize(assert.isSome!(usize)(find(bin, n3_hit), "find 3-byte hit"), 4usize, "find 3-byte hit");
+    assert.eqUsize(assert.isSome!(usize)(findLast(bin, n3_hit), "findLast 3-byte hit"), 4usize, "findLast 3-byte hit");
+    assert.eqUsize(assert.isSome!(usize)(find(bin, n4_end), "find 4-byte at very end"), 4usize, "find 4-byte end");
+    assert.eqUsize(assert.isSome!(usize)(findLast(bin, n4_end), "findLast 4-byte at very end"), 4usize, "findLast 4-byte end");
+    assert.eqUsize(assert.isSome!(usize)(find(bin, bin), "find exact self"), 0usize, "find exact self");
+    assert.eqUsize(assert.isSome!(usize)(findLast(bin, bin), "findLast exact self"), 0usize, "findLast exact self");
+    assert.eqUsize(count(bin, n2), 2usize, "count 2-byte across embedded NUL");
+}

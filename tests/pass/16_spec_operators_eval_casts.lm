@@ -1,0 +1,180 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-ops-eval-casts
+// Spec conformance: §3.1 (Arithmetic, wrapping, shifts), §6.2 (All 12 precedence levels,
+// strict left-to-right evaluation, short-circuiting, compound assignments, casts & saturation).
+
+import std.io;
+import std.fmt;
+
+struct Log {
+    steps: List!(i32),
+}
+
+func rec(self: inout Log, id: i32, val: i32) -> i32 {
+    self.steps.push(id);
+    return val;
+}
+
+func bump(x: inout i32) -> i32 {
+    x += 10;
+    return x;
+}
+
+func pair(a: i32, b: i32) -> (i32, i32) {
+    return (a, b);
+}
+
+func takeThree(a: i32, b: i32, c: i32) -> i32 {
+    return a * 100 + b * 10 + c;
+}
+
+struct Fields {
+    a: i32,
+    b: i32,
+}
+
+enum Two {
+    Both(i32, i32),
+}
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func sliceLen(xs: in [i32]) -> usize {
+    return xs.len();
+}
+
+func makeArr(log: inout Log) -> [3]i32 {
+    log.steps.push(10);
+    return [1, 2, 3];
+}
+
+func main() -> i32 {
+    // 1. Operator precedence across all 12 levels (§6.2)
+    if 1 + 2 * 3 != 7 { return 1; }
+    if (1 + 2) * 3 != 9 { return 2; }
+    if (1 << 2 + 1) != 8 { return 3; }         // + binds tighter than <<
+    if (0xFF & 1 << 3) != 8 { return 4; }      // << binds tighter than &
+    if (0b1100 ^ 0b1010 & 0b0110) != 0b1110 { return 5; } // & tighter than ^
+    if (0b0001 | 0b0010 ^ 0b0011) != 0b0001 { return 6; } // ^ tighter than |
+    if ((1 | 2) == 3) != true { return 7; }
+    if (false && true || true) != true { return 8; }      // && tighter than ||
+    if (true || false && false) != true { return 9; }
+    if (-5 + 3) != -2 { return 10; }
+    if (~0u8) != 255u8 { return 11; }
+    if (!false) != true { return 12; }
+
+    // 2. Explicit wrapping arithmetic (+%, -%, *%, +%=, -%=, *%=) in both debug & release
+    let wu8: u8 = 250u8 +% 10u8;
+    if wu8 != 4u8 { return 13; }
+    let wu8_sub: u8 = 2u8 -% 5u8;
+    if wu8_sub != 253u8 { return 14; }
+    let wi8: i8 = 100i8 +% 50i8;
+    if wi8 != -106i8 { return 15; }
+    let wi8_mul: i8 = 16i8 *% 16i8;
+    if wi8_mul != 0i8 { return 16; }
+    var wv: u8 = 255u8;
+    wv +%= 1u8;
+    if wv != 0u8 { return 17; }
+    wv -%= 1u8;
+    if wv != 255u8 { return 18; }
+    wv *%= 2u8;
+    if wv != 254u8 { return 19; }
+
+    // 3. Arithmetic vs logical right shift
+    let neg: i32 = -16;
+    if (neg >> 2) != -4 { return 20; }
+    let uval: u8 = 0x80u8;
+    if (uval >> 1u8) != 0x40u8 { return 21; }
+
+    // 4. All compound assignments on int & float
+    var iv = 10;
+    iv += 5; iv -= 3; iv *= 2; iv /= 4; iv %= 4; // 10->15->12->24->6->2
+    if iv != 2 { return 22; }
+    iv <<= 3; iv >>= 1; iv |= 1; iv &= 7; iv ^= 2; // 2->16->8->9->1->3
+    if iv != 3 { return 23; }
+    var fv = 10.0;
+    fv += 2.0; fv -= 4.0; fv *= 3.0; fv /= 4.0; // 10->12->8->24->6
+    if fv != 6.0 { return 24; }
+
+    // 5. Strict left-to-right evaluation order (§6.2)
+    var x = 1;
+    let (p1a, p1b) = pair(x, bump(x)); // x must be snapshotted as 1 BEFORE bump(x) sets x=11!
+    if p1a != 1 || p1b != 11 { return 25; }
+    x = 2;
+    let (t0, t1) = (x, bump(x));
+    if t0 != 2 || t1 != 12 { return 26; }
+    x = 3;
+    let arr = [x, bump(x)];
+    if arr[0usize] != 3 || arr[1usize] != 13 { return 27; }
+    x = 4;
+    let fl = Fields { b: x, a: bump(x) };
+    if fl.b != 4 || fl.a != 14 { return 28; }
+    x = 5;
+    let ev = Two.Both(x, bump(x));
+    match ev {
+        Two.Both(a, b) => { if a != 5 || b != 15 { return 29; } }
+    }
+    x = 6;
+    let fms = fmt.sprintf("%d %d", x, bump(x));
+    if !strEq(fms, "6 16") { return 30; }
+
+    // Assignment target index BEFORE RHS, slice base -> start -> end, for range start -> end
+    var log = Log { steps: List.new!(i32)() };
+    var a2: [3]i32 = [10, 20, 30];
+    a2[cast!(usize)(log.rec(1, 1))] = log.rec(2, 99);
+    a2[cast!(usize)(log.rec(3, 2))] += log.rec(4, 5);
+    if a2[1usize] != 99 || a2[2usize] != 35 { return 31; }
+    if sliceLen(a2[cast!(usize)(log.rec(5, 0))..cast!(usize)(log.rec(6, 2))]) != 2usize { return 32; }
+    let _ = takeThree(log.rec(7, 1), log.rec(8, 2), log.rec(9, 3));
+    let _ = makeArr(log).len(); // rvalue array .len() MUST evaluate side effects!
+    var for_sum = 0;
+    for i in log.rec(11, 0)..log.rec(12, 3) { for_sum += i; }
+    if for_sum != 3 { return 33; }
+    if log.steps.len() != 12usize { return 34; }
+    for i in 0usize..12usize {
+        if log.steps[i] != cast!(i32)(i) + 1 { return 35; }
+    }
+
+    // Short-circuit && and ||
+    var sc = 0;
+    let b_and = false && (bump(sc) > 0);
+    if b_and || sc != 0 { return 36; }
+    let b_or = true || (bump(sc) > 0);
+    if !b_or || sc != 0 { return 37; }
+
+    // 6. Safe casts & float -> int saturation (§6.2)
+    let nan = 0.0 / 0.0;
+    let pos_inf = 1.0 / 0.0;
+    let neg_inf = -1.0 / 0.0;
+    if cast!(i32)(nan) != 0 { return 38; }
+    if cast!(u64)(nan) != 0u64 { return 39; }
+    if cast!(i8)(pos_inf) != 127i8 { return 40; }
+    if cast!(i8)(neg_inf) != -128i8 { return 41; }
+    if cast!(u8)(pos_inf) != 255u8 { return 42; }
+    if cast!(u8)(neg_inf) != 0u8 { return 43; }
+    if cast!(u8)(-1.5) != 0u8 { return 44; }
+    if cast!(u8)(300.0) != 255u8 { return 45; }
+    if cast!(i32)(1e30) != 2147483647 { return 46; }
+    if cast!(i32)(-1e30) != -2147483648 { return 47; }
+    if cast!(i64)(pos_inf) != 9223372036854775807i64 { return 48; }
+    if cast!(i64)(neg_inf) != -9223372036854775808i64 { return 49; }
+    if cast!(u64)(pos_inf) != 18446744073709551615u64 { return 50; }
+    if cast!(u64)(neg_inf) != 0u64 { return 51; }
+
+    // bool -> int, char -> int, u8 -> char, char -> char, char.fromU32
+    if cast!(i32)(true) != 1 || cast!(i32)(false) != 0 { return 52; }
+    if cast!(u32)('Z') != 90u32 { return 53; }
+    if cast!(char)(65u8) != 'A' { return 54; }
+    if cast!(char)('é') != 'é' { return 55; }
+    match char.fromU32(0x1F600u32) {
+        Some(c) => { if cast!(u32)(c) != 0x1F600u32 { return 56; } }
+        None => { return 56; }
+    }
+    if char.fromU32(0xD800u32).isSome() { return 57; }
+    if char.fromU32(0x110000u32).isSome() { return 58; }
+
+    io.printf("ok-ops-eval-casts\n");
+    return 0;
+}

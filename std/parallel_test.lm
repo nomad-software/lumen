@@ -1,0 +1,244 @@
+// Exhaustive unit tests for std.parallel (forRange, forRangeCtx, map, reduce).
+
+import std.fmt;
+import std.testing.assert;
+
+func mustNotRun(idx: usize) {
+    let _ = idx;
+    panic("callback must not execute on empty/reversed range");
+}
+
+func assertIsSeven(idx: usize) {
+    if idx != 7usize {
+        panic("expected idx == 7");
+    }
+}
+
+func checkRange0To500(idx: usize) {
+    if idx >= 500usize {
+        panic("index out of [0, 500)");
+    }
+}
+
+func checkRange100To600(idx: usize) {
+    if idx < 100usize || idx >= 600usize {
+        panic("index out of [100, 600)");
+    }
+}
+
+@test
+func test_for_range_empty_single_and_large() {
+    // Empty and reversed ranges must never invoke callback
+    forRange(0usize, 0usize, mustNotRun);
+    forRange(42usize, 42usize, mustNotRun);
+    forRange(10usize, 5usize, mustNotRun);
+    forRange(1000usize, 0usize, mustNotRun);
+
+    // Single-element range
+    forRange(7usize, 8usize, assertIsSeven);
+
+    // Small and large ranges
+    forRange(0usize, 2usize, checkRange0To500);
+    forRange(0usize, 5usize, checkRange0To500);
+    forRange(0usize, 500usize, checkRange0To500);
+    forRange(100usize, 600usize, checkRange100To600);
+}
+
+struct VisitTracker {
+    offset: usize,
+    counts: Mutex!(List!(u8)),
+    sum: Atomic!(i64),
+}
+
+func recordVisit(tr: in VisitTracker, idx: usize) {
+    let _ = tr.sum.fetchAdd(cast!(i64)(idx));
+    let rel = idx - tr.offset;
+    tr.counts.lock(func(xs: inout List!(u8)) {
+        xs[rel] = xs[rel] + 1u8;
+    });
+}
+
+func makeTracker(start: usize, len: usize) -> VisitTracker {
+    var xs = List.withCap!(u8)(len);
+    for _ in 0usize..len {
+        xs.push(0u8);
+    }
+    return VisitTracker {
+        offset: start,
+        counts: Mutex.new!(List!(u8))(xs),
+        sum: Atomic.new!(i64)(0i64),
+    };
+}
+
+func assertAllVisitedOnce(tr: in VisitTracker, expected_len: usize, expected_sum: i64, label: in str) {
+    assert.eqI64(tr.sum.load(), expected_sum, label);
+    var bad: usize = 0usize;
+    tr.counts.lock(func(xs: inout List!(u8)) {
+        if xs.len() != expected_len {
+            bad += 1usize;
+        } else {
+            for i in 0usize..expected_len {
+                if xs[i] != 1u8 { bad += 1usize; }
+            }
+        }
+    });
+    assert.eqUsize(bad, 0usize, label);
+}
+
+@test
+func test_for_range_ctx_empty_single_small_and_large() {
+    // Empty and reversed ranges
+    let t_empty = makeTracker(0usize, 0usize);
+    forRangeCtx!(VisitTracker)(0usize, 0usize, t_empty, recordVisit);
+    forRangeCtx!(VisitTracker)(10usize, 3usize, t_empty, recordVisit);
+    assert.eqI64(t_empty.sum.load(), 0i64, "empty/reversed ranges do nothing");
+
+    // Single-element range [42, 43)
+    let t_one = makeTracker(42usize, 1usize);
+    forRangeCtx!(VisitTracker)(42usize, 43usize, t_one, recordVisit);
+    assertAllVisitedOnce(t_one, 1usize, 42i64, "single element [42, 43)");
+
+    // Small non-divisible range [5, 14) -> 9 elements, sum = 5+6+...+13 = 81
+    let t_small = makeTracker(5usize, 9usize);
+    forRangeCtx!(VisitTracker)(5usize, 14usize, t_small, recordVisit);
+    assertAllVisitedOnce(t_small, 9usize, 81i64, "small range [5, 14)");
+
+    // Large range [100, 600) -> 500 elements, sum = 500 * (100 + 599) / 2 = 174750
+    let t_large = makeTracker(100usize, 500usize);
+    forRangeCtx!(VisitTracker)(100usize, 600usize, t_large, recordVisit);
+    assertAllVisitedOnce(t_large, 500usize, 174750i64, "large range [100, 600) every index visited exactly once");
+}
+
+func triplePlusOne(x: in i64) -> i64 {
+    return x * 3i64 + 1i64;
+}
+
+func formatIdx(x: in i64) -> String {
+    return fmt.sprintf("v=%d", x);
+}
+
+func strByteLen(s: in String) -> usize {
+    return s.len();
+}
+
+@test
+func test_map_empty_single_large_and_move_types() {
+    // Empty input
+    let empty_in = List.new!(i64)();
+    let empty_out = map!(i64, i64)(empty_in, triplePlusOne);
+    assert.eqUsize(empty_out.len(), 0usize, "map on empty slice returns empty list");
+
+    // Single element
+    var one_in = List.new!(i64)();
+    one_in.push(11i64);
+    let one_out = map!(i64, i64)(one_in, triplePlusOne);
+    assert.eqUsize(one_out.len(), 1usize, "map single len");
+    assert.eqI64(one_out[0usize], 34i64, "map single value");
+
+    // Large input: verify exact order preservation against sequential computation
+    var large_in = List.withCap!(i64)(400usize);
+    for i in 0i64..400i64 {
+        large_in.push(i - 200i64);
+    }
+    let large_out = map!(i64, i64)(large_in, triplePlusOne);
+    assert.eqUsize(large_out.len(), 400usize, "map large len");
+    for i in 0usize..400usize {
+        let expected = triplePlusOne(large_in[i]);
+        assert.eqI64(large_out[i], expected, "map preserves exact index order");
+    }
+
+    // Heterogeneous / Move types: i64 -> String
+    var nums = List.new!(i64)();
+    nums.push(-5i64);
+    nums.push(0i64);
+    nums.push(42i64);
+    let formatted = map!(i64, String)(nums, formatIdx);
+    assert.eqUsize(formatted.len(), 3usize, "formatted len");
+    assert.eqStr(formatted[0usize], "v=-5", "formatted[0]");
+    assert.eqStr(formatted[1usize], "v=0", "formatted[1]");
+    assert.eqStr(formatted[2usize], "v=42", "formatted[2]");
+
+    // String (including multi-byte UTF-8) -> usize
+    var words = List.new!(String)();
+    words.push(String.from(""));
+    words.push(String.from("abc"));
+    words.push(String.from("λ"));
+    words.push(String.from("hello world"));
+    let lens = map!(String, usize)(words, strByteLen);
+    assert.eqUsize(lens.len(), 4usize, "lens len");
+    assert.eqUsize(lens[0usize], 0usize, "empty string len");
+    assert.eqUsize(lens[1usize], 3usize, "ascii len");
+    assert.eqUsize(lens[2usize], 2usize, "UTF-8 lambda byte len");
+    assert.eqUsize(lens[3usize], 11usize, "hello world len");
+}
+
+func addI64(acc: own i64, x: in i64) -> i64 {
+    return acc + x;
+}
+
+func polyFold(acc: own i64, x: in i64) -> i64 {
+    return acc * 10i64 + x;
+}
+
+func concatStr(acc: own String, s: in String) -> String {
+    var out = acc;
+    out.pushStr(s);
+    return out;
+}
+
+@test
+func test_reduce_empty_single_large_and_non_commutative() {
+    // Empty input returns init unchanged
+    let empty = List.new!(i64)();
+    assert.eqI64(reduce!(i64)(empty, 77i64, addI64), 77i64, "reduce empty returns init");
+
+    // Single element
+    var one = List.new!(i64)();
+    one.push(5i64);
+    assert.eqI64(reduce!(i64)(one, 10i64, addI64), 15i64, "reduce single element");
+
+    // Large input sum matches sequential loop
+    var xs = List.withCap!(i64)(500usize);
+    var seq_sum: i64 = 0i64;
+    for i in 1i64..501i64 {
+        xs.push(i);
+        seq_sum += i;
+    }
+    assert.eqI64(reduce!(i64)(xs, 0i64, addI64), seq_sum, "reduce 1..=500 matches sequential sum");
+    assert.eqI64(seq_sum, 125250i64, "analytical sum 125250");
+
+    // Non-commutative fold confirms strict left-to-right order
+    var digits = List.new!(i64)();
+    digits.push(1i64);
+    digits.push(2i64);
+    digits.push(3i64);
+    digits.push(4i64);
+    assert.eqI64(reduce!(i64)(digits, 0i64, polyFold), 1234i64, "left-to-right fold produces 1234");
+
+    // Move type (String) concatenation
+    var parts = List.new!(String)();
+    parts.push(String.from("a"));
+    parts.push(String.from("b"));
+    parts.push(String.from("c"));
+    parts.push(String.from("λ"));
+    let joined = reduce!(String)(parts, String.from("start:"), concatStr);
+    assert.eqStr(joined, "start:abcλ", "reduce on String move type");
+}
+
+func squareI64(x: in i64) -> i64 {
+    return x * x;
+}
+
+@test
+func test_map_reduce_pipeline_consistency() {
+    var xs = List.withCap!(i64)(100usize);
+    var seq_total: i64 = 0i64;
+    for i in 1i64..101i64 {
+        xs.push(i);
+        seq_total += i * i;
+    }
+    let squares = map!(i64, i64)(xs, squareI64);
+    let par_total = reduce!(i64)(squares, 0i64, addI64);
+    assert.eqI64(par_total, seq_total, "map + reduce matches sequential sum of squares");
+    assert.eqI64(par_total, 338350i64, "sum of squares 1..=100 == 338350");
+}

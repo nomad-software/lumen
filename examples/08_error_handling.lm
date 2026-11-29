@@ -1,0 +1,84 @@
+// 08_error_handling.lm — Result!(T, E), the `?` propagation operator, and std.errors.
+//
+// Lumen has no exceptions. Recoverable failures use `Result!(T, E)`,
+// while unrecoverable bugs abort immediately via `panic(...)`.
+//
+// Run with:
+//   ./lumen run examples/08_error_handling.lm
+
+import std.errors;
+import std.errors.{message};
+import std.fmt;
+import std.io;
+import std.parse;
+
+enum MathError {
+    DivisionByZero,
+    NegativeInput(i64),
+    ParseFailed(String),
+}
+
+func describeError(err: in MathError) -> String {
+    return match err {
+        MathError.DivisionByZero => String.from("division by zero"),
+        MathError.NegativeInput(v) => errors.wrap("negative input", fmt.sprintf("%d", v)).message(),
+        MathError.ParseFailed(msg) => errors.wrap("parse error", msg).message(),
+    };
+}
+
+func parsePositive(s: in str) -> Result!(i64, MathError) {
+    var val: i64 = 0i64;
+    match parse.toI64(s) {
+        Ok(v) => {
+            val = v;
+        }
+        Err(_) => {
+            return Err(MathError.ParseFailed(String.from(s)));
+        }
+    }
+    if val < 0i64 {
+        return Err(MathError.NegativeInput(val));
+    }
+    return Ok(val);
+}
+
+func safeDiv(a: i64, b: i64) -> Result!(i64, MathError) {
+    if b == 0i64 {
+        return Err(MathError.DivisionByZero);
+    }
+    return Ok(a / b);
+}
+
+// `?` unwraps `Ok(v)` or returns `Err(e)` early from the enclosing function.
+func parseAndDivide(num_str: in str, den_str: in str) -> Result!(i64, MathError) {
+    let a = parsePositive(num_str)?;
+    let b = parsePositive(den_str)?;
+    return safeDiv(a, b);
+}
+
+func runCase(num_str: in str, den_str: in str) -> bool {
+    match parseAndDivide(num_str, den_str) {
+        Ok(q) => {
+            io.printf("  %s / %s = %d\n", num_str, den_str, q);
+            return true;
+        }
+        Err(e) => {
+            let desc = describeError(e);
+            io.printf("  %s / %s -> Error: %s\n", num_str, den_str, desc);
+            return false;
+        }
+    }
+}
+
+func main() -> i32 {
+    io.printf("Error handling with Result!(T, E) and `?`:\n");
+    let ok1 = runCase("84", "2");
+    let ok2 = runCase("10", "0");
+    let ok3 = runCase("-5", "2");
+    let ok4 = runCase("abc", "2");
+
+    if !ok1 || ok2 || ok3 || ok4 {
+        return 1;
+    }
+    return 0;
+}

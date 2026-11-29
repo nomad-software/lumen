@@ -1,0 +1,8 @@
+// EXPECT_ERROR: borrowed 'str'
+func dangling() -> str {
+    return String.from("hello")[0usize..5usize];
+}
+
+func main() {
+    let _ = dangling();
+}

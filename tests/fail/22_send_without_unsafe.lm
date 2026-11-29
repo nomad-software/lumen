@@ -1,0 +1,4 @@
+// EXPECT_ERROR: unsafe impl Send
+struct PtrWrap { p: *const i32 }
+impl Send for PtrWrap;
+func main() {}

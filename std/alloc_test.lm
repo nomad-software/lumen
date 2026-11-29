@@ -1,0 +1,207 @@
+// Unit tests for std.alloc (Arena, FixedBufferAllocator, AlignedAllocator, FreeListAllocator, FallbackAllocator, TrackingAllocator).
+
+import std.testing.assert;
+
+@test
+func test_arena_alloc_and_reset() {
+    var arena = Arena.new();
+    var list = List.newIn!(i32)(arena.allocator());
+    for i in 0..100 {
+        list.push(i * 3);
+    }
+    assert.eqUsize(list.len(), 100usize, "arena list len");
+    assert.eqI64(cast!(i64)(list[0usize]), 0i64, "arena list[0]");
+    assert.eqI64(cast!(i64)(list[99usize]), 297i64, "arena list[99]");
+    dispose(list);
+    arena.reset();
+
+    // Reuse arena after reset
+    var list2 = List.newIn!(u64)(arena.allocator());
+    list2.push(11u64);
+    list2.push(22u64);
+    list2.push(33u64);
+    assert.eqUsize(list2.len(), 3usize, "arena reused list len");
+    assert.eqI64(cast!(i64)(list2[2usize]), 33i64, "arena reused list[2]");
+    dispose(list2);
+    arena.reset();
+}
+
+@test
+func test_fixed_buffer_allocator_happy_oom_and_reset() {
+    var buf: [256]u8 = [0u8; 256];
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+        assert.eqUsize(fba.used(), 0usize, "initial fixed buffer used is 0");
+
+        var list = List.newIn!(u64)(fba.allocator());
+        let r1 = list.tryPush(42u64);
+        assert.isTrue(r1.isOk(), "first push fits in 256-byte buffer");
+        assert.isTrue(fba.used() > 0usize, "used increases after allocation");
+        assert.eqI64(cast!(i64)(list[0usize]), 42i64, "stored value intact");
+
+        // Exhaust the fixed buffer
+        var exhausted = false;
+        for i in 0u64..128u64 {
+            if list.tryPush(i).isErr() {
+                exhausted = true;
+                break;
+            }
+        }
+        assert.isTrue(exhausted, "fixed buffer eventually returns OOM error");
+        let peak_used = fba.used();
+        assert.isTrue(peak_used <= 256usize, "used never exceeds buffer capacity");
+        dispose(list);
+
+        fba.reset();
+        assert.eqUsize(fba.used(), 0usize, "used returns to 0 after reset");
+
+        // Allocate again after reset
+        var list2 = List.newIn!(u8)(fba.allocator());
+        let r2 = list2.tryPush(99u8);
+        assert.isTrue(r2.isOk(), "allocation succeeds after reset");
+        assert.eqI64(cast!(i64)(list2[0usize]), 99i64, "post-reset stored value");
+        assert.isTrue(fba.used() > 0usize, "used grows again after reset");
+        dispose(list2);
+    });
+}
+
+@test
+func test_fixed_buffer_allocator_tiny_buffer_fails() {
+    var fba = fixedBufferOwned(16usize);
+    var flist = List.newIn!(i64)(fba.allocator());
+    // Default List initial growth requests > 16 bytes for i64
+    let res = flist.tryPush(1i64);
+    assert.isTrue(res.isErr(), "tiny fixed buffer rejects larger allocation");
+    dispose(flist);
+    fba.reset();
+    assert.eqUsize(fba.used(), 0usize, "tiny buffer used is 0 after reset");
+}
+
+@test
+func test_aligned_allocator_enforces_alignment() {
+    let tr = trackingGlobal();
+    let aligned64 = alignedNew(tr.allocator(), 64usize);
+    var list = List.newIn!(u64)(aligned64.allocator());
+    for i in 0u64..20u64 {
+        list.push(i + 100u64);
+    }
+    let addr = unsafe(cast!(usize)(__slicePtr!(u64)(list)));
+    assert.eqUsize(addr % 64usize, 0usize, "64-byte aligned pointer");
+    assert.eqI64(cast!(i64)(list[0usize]), 100i64, "aligned list[0]");
+    assert.eqI64(cast!(i64)(list[19usize]), 119i64, "aligned list[19]");
+    assert.isTrue(tr.stats().live_bytes > 0u64, "aligned allocator delegates to parent");
+    dispose(list);
+    assert.eqI64(cast!(i64)(tr.stats().live_bytes), 0i64, "aligned allocator frees parent memory");
+
+    let aligned128 = alignedNew(Allocator.global(), 128usize);
+    var b = List.newIn!(u8)(aligned128.allocator());
+    b.push(7u8);
+    let addr128 = unsafe(cast!(usize)(__slicePtr!(u8)(b)));
+    assert.eqUsize(addr128 % 128usize, 0usize, "128-byte aligned pointer");
+    dispose(b);
+}
+
+@test
+func test_freelist_allocator_reuse_and_growth() {
+    let fl = freeListNew(256usize);
+    var a = List.newIn!(u64)(fl.allocator());
+    var b = List.newIn!(u64)(fl.allocator());
+    for i in 0u64..16u64 {
+        a.push(i);
+        b.push(i * 10u64);
+    }
+    assert.eqUsize(a.len(), 16usize, "freelist a len");
+    assert.eqUsize(b.len(), 16usize, "freelist b len");
+    assert.eqI64(cast!(i64)(b[15usize]), 150i64, "freelist b[15]");
+    dispose(a);
+
+    // Allocate again to exercise recycled free-list blocks
+    var c = List.newIn!(u64)(fl.allocator());
+    for i in 0u64..32u64 {
+        c.push(i + 500u64);
+    }
+    assert.eqI64(cast!(i64)(c[0usize]), 500i64, "freelist c[0]");
+    assert.eqI64(cast!(i64)(c[31usize]), 531i64, "freelist c[31]");
+    assert.eqI64(cast!(i64)(b[10usize]), 100i64, "freelist b untouched");
+    dispose(b);
+    dispose(c);
+
+    // Zero initial capacity still works
+    let fl0 = freeListNew(0usize);
+    var d = List.newIn!(i32)(fl0.allocator());
+    d.push(77);
+    assert.eqI64(cast!(i64)(d[0usize]), 77i64, "freelist(0) value");
+    dispose(d);
+}
+
+@test
+func test_fallback_allocator_primary_and_secondary() {
+    var primary_buf: [64]u8 = [0u8; 64];
+    withFixedBuffer(primary_buf, func(primary: inout FixedBufferAllocator) {
+        let secondary = trackingGlobal();
+        let fb = fallbackNew(primary.allocator(), secondary.allocator());
+
+        // Small allocation fits in primary
+        var small = List.newIn!(u8)(fb.allocator());
+        small.push(1u8);
+        assert.isTrue(primary.used() > 0usize, "small allocation served from primary");
+        assert.eqI64(cast!(i64)(secondary.stats().alloc_count), 0i64, "secondary untouched while primary fits");
+
+        // Large allocation overflows primary and falls back to secondary
+        var big = List.newIn!(i64)(fb.allocator());
+        for i in 0i64..64i64 {
+            big.push(i * 2i64);
+        }
+        assert.isTrue(secondary.stats().alloc_count > 0u64, "secondary used on primary OOM");
+        assert.isTrue(secondary.stats().live_bytes > 0u64, "secondary tracks live bytes");
+        assert.eqI64(big[63usize], 126i64, "fallback big[63] intact");
+        assert.eqI64(cast!(i64)(small[0usize]), 1i64, "primary small[0] intact");
+
+        dispose(big);
+        dispose(small);
+        assert.eqI64(cast!(i64)(secondary.stats().live_bytes), 0i64, "secondary live_bytes returns to 0 after dispose");
+    });
+}
+
+@test
+func test_tracking_allocator_stats_and_wrapping() {
+    let tr = trackingGlobal();
+    let s0 = tr.stats();
+    assert.eqI64(cast!(i64)(s0.alloc_count), 0i64, "initial alloc_count");
+    assert.eqI64(cast!(i64)(s0.free_count), 0i64, "initial free_count");
+    assert.eqI64(cast!(i64)(s0.bytes_allocated), 0i64, "initial bytes_allocated");
+    assert.eqI64(cast!(i64)(s0.bytes_freed), 0i64, "initial bytes_freed");
+    assert.eqI64(cast!(i64)(s0.live_bytes), 0i64, "initial live_bytes");
+    assert.eqI64(cast!(i64)(s0.peak_bytes), 0i64, "initial peak_bytes");
+
+    var l1 = List.newIn!(u64)(tr.allocator());
+    for i in 0u64..16u64 { l1.push(i); }
+    let s1 = tr.stats();
+    assert.isTrue(s1.alloc_count >= 1u64, "alloc_count >= 1");
+    assert.isTrue(s1.bytes_allocated >= 128u64, "bytes_allocated >= 128");
+    assert.isTrue(s1.live_bytes >= 128u64, "live_bytes >= 128");
+    assert.isTrue(s1.peak_bytes >= s1.live_bytes, "peak_bytes >= live_bytes");
+
+    var l2 = List.newIn!(u64)(tr.allocator());
+    for i in 0u64..64u64 { l2.push(i); }
+    let s2 = tr.stats();
+    assert.isTrue(s2.peak_bytes > s1.peak_bytes, "peak_bytes increases with second allocation");
+    let peak = s2.peak_bytes;
+
+    dispose(l1);
+    dispose(l2);
+    let s3 = tr.stats();
+    assert.eqI64(cast!(i64)(s3.live_bytes), 0i64, "all bytes freed -> live_bytes == 0");
+    assert.isTrue(s3.free_count >= 2u64, "free_count reflects frees");
+    assert.eqI64(cast!(i64)(s3.bytes_freed), cast!(i64)(s3.bytes_allocated), "bytes_freed == bytes_allocated");
+    assert.eqI64(cast!(i64)(s3.peak_bytes), cast!(i64)(peak), "peak_bytes preserved after frees");
+
+    // trackingNew wrapping a custom FreeListAllocator
+    let fl = freeListNew(512usize);
+    let tr_fl = trackingNew(fl.allocator());
+    var l3 = List.newIn!(i32)(tr_fl.allocator());
+    l3.push(1);
+    l3.push(2);
+    assert.isTrue(tr_fl.stats().live_bytes > 0u64, "trackingNew tracks custom parent");
+    dispose(l3);
+    assert.eqI64(cast!(i64)(tr_fl.stats().live_bytes), 0i64, "trackingNew returns to 0 after dispose");
+}

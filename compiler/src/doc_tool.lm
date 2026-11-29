@@ -1,0 +1,955 @@
+// Documentation generator (`lumen doc`) reusing the shared trivia-preserving frontend.
+
+import common.{
+    Span, StrId, StrPool, DiagList, SliceRange,
+    strPoolNew, diagListNew, strEq, strClone, strPushTo
+};
+import token.{Comment};
+import lexer.{lexFileWithComments};
+import ast.{
+    AstStore, AstMod, Decl, FieldDecl, VariantDecl, FnSig, Param, GenericParam, TypeExpr,
+    astStoreNew,
+    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    TYEXPR_PATH, TYEXPR_ARRAY, TYEXPR_SLICE, TYEXPR_PTR, TYEXPR_FUNC, TYEXPR_TUPLE,
+    DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN
+};
+import parser.{parseModule};
+import std.io;
+import std.fs;
+import std.path;
+import std.strings;
+import std.html;
+import std.cmp.{ofStr, isLess};
+
+// =========================================================================
+// Shared Comment Attachment Pass (reused by `lumen doc` and `lumen lsp`)
+// =========================================================================
+
+func stripCommentLine(raw: in str) -> String {
+    let bs_len = raw.len();
+    if bs_len < 2usize { return String.new(); }
+    return stripCommentBytes(raw.bytes());
+}
+
+func stripCommentBytes(bs: in [u8]) -> String {
+    var start: usize = 0usize;
+    if bs.len() >= 2usize && bs[0usize] == 47u8 && bs[1usize] == 47u8 {
+        start = 2usize;
+        if start < bs.len() && bs[start] == 32u8 {
+            start += 1usize;
+        }
+    }
+    if start >= bs.len() { return String.new(); }
+    return String.fromUtf8(bs[start..bs.len()]).orPanic("doc comment utf8");
+}
+
+pub func extractDocForLine(comments: in [Comment], c_range: SliceRange, pool: in StrPool,
+                           target_line: i32, allow_trailing: bool) -> String {
+    if target_line <= 0 || c_range.count <= 0 { return String.new(); }
+    let c_start = cast!(usize)(c_range.start);
+    let c_end = c_start + cast!(usize)(c_range.count);
+
+    // Collect contiguous leading non-trailing comments immediately above target_line
+    var lines = List.new!(String)();
+    var expected_line = target_line - 1;
+    var i = c_end;
+    while i > c_start {
+        i -= 1usize;
+        let cm = comments[i];
+        if cm.span.line > expected_line { continue; }
+        if cm.span.line == expected_line && !cm.is_trailing {
+            lines.push(stripCommentLine(strClone(pool, cm.text_id)));
+            expected_line -= 1;
+        } else if cm.span.line < expected_line {
+            break;
+        }
+    }
+    var out = String.new();
+    var k = lines.len();
+    while k > 0usize {
+        k -= 1usize;
+        if out.len() > 0usize { out.push('\n'); }
+        out.pushStr(lines[k]);
+    }
+
+    // Optionally attach trailing same-line comment (struct fields / enum variants)
+    if allow_trailing {
+        for j in c_start..c_end {
+            let cm = comments[j];
+            if cm.span.line == target_line && cm.is_trailing {
+                if out.len() > 0usize { out.push('\n'); }
+                out.pushStr(stripCommentLine(strClone(pool, cm.text_id)));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+pub func extractModuleDoc(ast: in AstStore, mod_id: i32, pool: in StrPool) -> String {
+    let m = ast.mods[cast!(usize)(mod_id)];
+    if m.comments.count <= 0 { return String.new(); }
+    let c_start = cast!(usize)(m.comments.start);
+    let c_end = c_start + cast!(usize)(m.comments.count);
+
+    // Determine first code line (first import or first declaration)
+    var first_item_line: i32 = 2147483647;
+    if m.imports.count > 0 {
+        let il = ast.imports[cast!(usize)(m.imports.start)].span.line;
+        if il < first_item_line { first_item_line = il; }
+    }
+    if m.decls.count > 0 {
+        let did = ast.ints[cast!(usize)(m.decls.start)];
+        let dl = ast.decls[cast!(usize)(did)].span.line;
+        if dl < first_item_line { first_item_line = dl; }
+    }
+
+    // Top contiguous comment block must start before first code item AND be separated by at least 1 blank line
+    let first_cm = ast.comments[c_start];
+    if first_cm.span.line >= first_item_line || first_cm.is_trailing { return String.new(); }
+
+    var out = String.new();
+    var cur_line = first_cm.span.line;
+    var i = c_start;
+    while i < c_end {
+        let cm = ast.comments[i];
+        if cm.is_trailing || cm.span.line >= first_item_line { break; }
+        if i > c_start && cm.span.line > cur_line + 1 { break; }
+        if out.len() > 0usize { out.push('\n'); }
+        out.pushStr(stripCommentLine(strClone(pool, cm.text_id)));
+        cur_line = cm.span.line;
+        i += 1usize;
+    }
+    // Must be separated from first import/decl by a blank line (cur_line + 1 < first_item_line)
+    if first_item_line < 2147483647 && cur_line + 1 >= first_item_line {
+        return String.new();
+    }
+    return out;
+}
+
+// =========================================================================
+// Shared AST Type & Signature Formatter (reused by `lumen doc` and `lumen lsp`)
+// =========================================================================
+
+pub func formatTypeExpr(ast: in AstStore, pool: in StrPool, te_id: i32) -> String {
+    if te_id < 0 || cast!(usize)(te_id) >= ast.texprs.len() { return String.from("void"); }
+    let te = ast.texprs[cast!(usize)(te_id)];
+    var out = String.new();
+    if te.kind == TYEXPR_PATH {
+        if te.is_flag {
+            out.pushStr("Self");
+        } else {
+            for i in 0..te.segs.count {
+                if i > 0 { out.push('.'); }
+                strPushTo(pool, ast.ints[cast!(usize)(te.segs.start + i)], out);
+            }
+        }
+        if te.targs.count > 0 {
+            out.pushStr("!(");
+            for i in 0..te.targs.count {
+                if i > 0 { out.pushStr(", "); }
+                let a_id = ast.ints[cast!(usize)(te.targs.start + i)];
+                out.pushStr(formatTypeExpr(ast, pool, a_id));
+            }
+            out.push(')');
+        }
+    } else if te.kind == TYEXPR_ARRAY {
+        out.pushStr("[_]");
+        out.pushStr(formatTypeExpr(ast, pool, te.child));
+    } else if te.kind == TYEXPR_SLICE {
+        out.push('[');
+        out.pushStr(formatTypeExpr(ast, pool, te.child));
+        out.push(']');
+    } else if te.kind == TYEXPR_PTR {
+        if te.is_flag { out.pushStr("*inout "); }
+        else { out.pushStr("*const "); }
+        out.pushStr(formatTypeExpr(ast, pool, te.child));
+    } else if te.kind == TYEXPR_FUNC {
+        if te.is_flag { out.pushStr("inout func("); }
+        else { out.pushStr("func("); }
+        for i in 0..te.targs.count {
+            if i > 0 { out.pushStr(", "); }
+            let p = ast.params[cast!(usize)(te.targs.start + i)];
+            if p.mode == MODE_IN { out.pushStr("in "); }
+            else if p.mode == MODE_INOUT { out.pushStr("inout "); }
+            else if p.mode == MODE_OWN { out.pushStr("own "); }
+            out.pushStr(formatTypeExpr(ast, pool, p.type_expr));
+        }
+        out.push(')');
+        if te.child >= 0 {
+            out.pushStr(" -> ");
+            out.pushStr(formatTypeExpr(ast, pool, te.child));
+        }
+    } else if te.kind == TYEXPR_TUPLE {
+        out.push('(');
+        for i in 0..te.targs.count {
+            if i > 0 { out.pushStr(", "); }
+            out.pushStr(formatTypeExpr(ast, pool, ast.ints[cast!(usize)(te.targs.start + i)]));
+        }
+        out.push(')');
+    }
+    return out;
+}
+
+pub func formatGenerics(ast: in AstStore, pool: in StrPool, gr: SliceRange) -> String {
+    if gr.count <= 0 { return String.new(); }
+    var out = String.from("!(");
+    for i in 0..gr.count {
+        if i > 0 { out.pushStr(", "); }
+        let gp = ast.gparams[cast!(usize)(gr.start + i)];
+        strPushTo(pool, gp.name_id, out);
+        if gp.bounds.count > 0 {
+            out.pushStr(": ");
+            for b in 0..gp.bounds.count {
+                if b > 0 { out.pushStr(" + "); }
+                let b_te = ast.ints[cast!(usize)(gp.bounds.start + b)];
+                out.pushStr(formatTypeExpr(ast, pool, b_te));
+            }
+        }
+    }
+    out.push(')');
+    return out;
+}
+
+pub func formatFnSig(ast: in AstStore, pool: in StrPool, sig_id: i32, is_pub: bool) -> String {
+    let sig = ast.fn_sigs[cast!(usize)(sig_id)];
+    var out = String.new();
+    if is_pub { out.pushStr("pub "); }
+    out.pushStr("func ");
+    strPushTo(pool, sig.name_id, out);
+    out.pushStr(formatGenerics(ast, pool, sig.generics));
+    out.push('(');
+    for i in 0..sig.params.count {
+        if i > 0 { out.pushStr(", "); }
+        let p = ast.params[cast!(usize)(sig.params.start + i)];
+        strPushTo(pool, p.name_id, out);
+        out.pushStr(": ");
+        if p.mode == MODE_IN { out.pushStr("in "); }
+        else if p.mode == MODE_INOUT { out.pushStr("inout "); }
+        else if p.mode == MODE_OWN { out.pushStr("own "); }
+        out.pushStr(formatTypeExpr(ast, pool, p.type_expr));
+    }
+    out.push(')');
+    if sig.ret_type >= 0 {
+        out.pushStr(" -> ");
+        out.pushStr(formatTypeExpr(ast, pool, sig.ret_type));
+    }
+    return out;
+}
+
+pub func formatDeclHeader(ast: in AstStore, pool: in StrPool, decl_id: i32) -> String {
+    let d = ast.decls[cast!(usize)(decl_id)];
+    var out = String.new();
+    if d.kind == DECL_FUNC {
+        return formatFnSig(ast, pool, d.a, d.is_pub);
+    } else if d.kind == DECL_STRUCT {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("struct ");
+        strPushTo(pool, d.name_id, out);
+        out.pushStr(formatGenerics(ast, pool, d.generics));
+    } else if d.kind == DECL_ENUM {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("enum ");
+        strPushTo(pool, d.name_id, out);
+        out.pushStr(formatGenerics(ast, pool, d.generics));
+    } else if d.kind == DECL_INTERFACE {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("interface ");
+        strPushTo(pool, d.name_id, out);
+        out.pushStr(formatGenerics(ast, pool, d.generics));
+    } else if d.kind == DECL_TYPE_ALIAS {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("type ");
+        strPushTo(pool, d.name_id, out);
+        out.pushStr(formatGenerics(ast, pool, d.generics));
+        out.pushStr(" = ");
+        out.pushStr(formatTypeExpr(ast, pool, d.a));
+    } else if d.kind == DECL_CONST {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("const ");
+        strPushTo(pool, d.name_id, out);
+        if d.a >= 0 {
+            out.pushStr(": ");
+            out.pushStr(formatTypeExpr(ast, pool, d.a));
+        }
+    } else if d.kind == DECL_IMPL {
+        if d.is_flag { out.pushStr("unsafe "); }
+        out.pushStr("impl");
+        out.pushStr(formatGenerics(ast, pool, d.generics));
+        out.push(' ');
+        out.pushStr(formatTypeExpr(ast, pool, d.a));
+        out.pushStr(" for ");
+        out.pushStr(formatTypeExpr(ast, pool, d.b));
+    }
+    return out;
+}
+
+func baseTypeNameOfExpr(ast: in AstStore, pool: in StrPool, te_id: i32) -> String {
+    if te_id < 0 || cast!(usize)(te_id) >= ast.texprs.len() { return String.new(); }
+    let te = ast.texprs[cast!(usize)(te_id)];
+    if te.kind == TYEXPR_PATH && te.segs.count > 0 {
+        let last_seg = ast.ints[cast!(usize)(te.segs.start + te.segs.count - 1)];
+        return strClone(pool, last_seg);
+    }
+    return String.new();
+}
+
+// =========================================================================
+// Structured Doc Model
+// =========================================================================
+
+struct DocMember {
+    sig: String,
+    doc: String,
+}
+
+struct DocType {
+    kind_label: String, // "struct" or "enum"
+    name: String,
+    sig: String,
+    doc: String,
+    members: List!(DocMember),
+    impls: List!(String),
+    methods: List!(DocMember),
+}
+
+struct DocIface {
+    name: String,
+    sig: String,
+    doc: String,
+    methods: List!(DocMember),
+}
+
+struct DocModule {
+    mod_name: String,
+    file_path: String,
+    doc: String,
+    types: List!(DocType),
+    interfaces: List!(DocIface),
+    functions: List!(DocMember),
+    aliases: List!(DocMember),
+    consts: List!(DocMember),
+}
+
+func findDocType(types: in List!(DocType), name: in str) -> Option!(usize) {
+    for i in 0usize..types.len() {
+        var hit = false;
+        types.withRef(i, func(dt: in DocType) {
+            if strEq(dt.name, name) { hit = true; }
+        });
+        if hit { return Some(i); }
+    }
+    return None;
+}
+
+func extractModuleDocs(file_path: in str, mod_name: in str, include_private: bool) -> Result!(DocModule, String) {
+    var src = String.new();
+    match fs.readToString(file_path) {
+        Ok(s) => { src = s; }
+        Err(_) => { return Err(String.from("cannot read file")); }
+    }
+    var pool = strPoolNew();
+    var diags = diagListNew();
+    var ast = astStoreNew();
+    let c_start = cast!(i32)(ast.comments.len());
+    let toks = lexFileWithComments(0, src, pool, diags, ast.comments);
+    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
+    if diags.error_count > 0 {
+        return Err(String.from("lex error while generating docs"));
+    }
+    let mid = parseModule(0, mod_name, toks, ast, pool, diags);
+    if diags.error_count > 0 {
+        return Err(String.from("parse error while generating docs"));
+    }
+    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
+        m.comments = SliceRange { start: c_start, count: c_cnt };
+    });
+
+    let m = ast.mods[cast!(usize)(mid)];
+    let mod_doc = extractModuleDoc(ast, mid, pool);
+
+    var doc_mod = DocModule {
+        mod_name: String.from(mod_name),
+        file_path: String.from(file_path),
+        doc: mod_doc,
+        types: List.new!(DocType)(),
+        interfaces: List.new!(DocIface)(),
+        functions: List.new!(DocMember)(),
+        aliases: List.new!(DocMember)(),
+        consts: List.new!(DocMember)(),
+    };
+
+    // Pass 1: Structs, Enums, Interfaces, Type Aliases, Constants
+    for i in 0..m.decls.count {
+        let did = ast.ints[cast!(usize)(m.decls.start + i)];
+        let d = ast.decls[cast!(usize)(did)];
+        if !d.is_pub && !include_private && d.kind != DECL_IMPL { continue; }
+        let d_doc = extractDocForLine(ast.comments, m.comments, pool, d.span.line, false);
+
+        if d.kind == DECL_STRUCT {
+            var members = List.new!(DocMember)();
+            for fi in 0..d.list1.count {
+                let f = ast.fields[cast!(usize)(d.list1.start + fi)];
+                if !f.is_pub && !include_private { continue; }
+                var fsig = String.new();
+                if f.is_pub { fsig.pushStr("pub "); }
+                strPushTo(pool, f.name_id, fsig);
+                fsig.pushStr(": ");
+                fsig.pushStr(formatTypeExpr(ast, pool, f.type_expr));
+                let fdoc = extractDocForLine(ast.comments, m.comments, pool, f.span.line, true);
+                members.push(DocMember { sig: fsig, doc: fdoc });
+            }
+            var impls = List.new!(String)();
+            for ii in 0..d.list2.count {
+                let ite = ast.ints[cast!(usize)(d.list2.start + ii)];
+                impls.push(formatTypeExpr(ast, pool, ite));
+            }
+            doc_mod.types.push(DocType {
+                kind_label: String.from("struct"),
+                name: strClone(pool, d.name_id),
+                sig: formatDeclHeader(ast, pool, did),
+                doc: d_doc,
+                members: members,
+                impls: impls,
+                methods: List.new!(DocMember)(),
+            });
+        } else if d.kind == DECL_ENUM {
+            var members = List.new!(DocMember)();
+            for vi in 0..d.list1.count {
+                let v = ast.variants[cast!(usize)(d.list1.start + vi)];
+                var vsig = strClone(pool, v.name_id);
+                if v.payloads.count > 0 {
+                    vsig.push('(');
+                    for pi in 0..v.payloads.count {
+                        if pi > 0 { vsig.pushStr(", "); }
+                        vsig.pushStr(formatTypeExpr(ast, pool, ast.ints[cast!(usize)(v.payloads.start + pi)]));
+                    }
+                    vsig.push(')');
+                }
+                let vdoc = extractDocForLine(ast.comments, m.comments, pool, v.span.line, true);
+                members.push(DocMember { sig: vsig, doc: vdoc });
+            }
+            doc_mod.types.push(DocType {
+                kind_label: String.from("enum"),
+                name: strClone(pool, d.name_id),
+                sig: formatDeclHeader(ast, pool, did),
+                doc: d_doc,
+                members: members,
+                impls: List.new!(String)(),
+                methods: List.new!(DocMember)(),
+            });
+        } else if d.kind == DECL_INTERFACE {
+            var methods = List.new!(DocMember)();
+            for mi in 0..d.list1.count {
+                let sid = ast.ints[cast!(usize)(d.list1.start + mi)];
+                let sig = ast.fn_sigs[cast!(usize)(sid)];
+                let mdoc = extractDocForLine(ast.comments, m.comments, pool, sig.span.line, true);
+                methods.push(DocMember { sig: formatFnSig(ast, pool, sid, false), doc: mdoc });
+            }
+            doc_mod.interfaces.push(DocIface {
+                name: strClone(pool, d.name_id),
+                sig: formatDeclHeader(ast, pool, did),
+                doc: d_doc,
+                methods: methods,
+            });
+        } else if d.kind == DECL_TYPE_ALIAS {
+            doc_mod.aliases.push(DocMember { sig: formatDeclHeader(ast, pool, did), doc: d_doc });
+        } else if d.kind == DECL_CONST {
+            doc_mod.consts.push(DocMember { sig: formatDeclHeader(ast, pool, did), doc: d_doc });
+        }
+    }
+
+    // Pass 2: Attach `impl` conformances and UFCS methods (`self` first param) to their receiver types
+    for i in 0..m.decls.count {
+        let did = ast.ints[cast!(usize)(m.decls.start + i)];
+        let d = ast.decls[cast!(usize)(did)];
+        if d.kind == DECL_IMPL {
+            let target_name = baseTypeNameOfExpr(ast, pool, d.b);
+            let iface_str = formatTypeExpr(ast, pool, d.a);
+            match findDocType(doc_mod.types, target_name) {
+                Some(idx) => {
+                    doc_mod.types.with(idx, func(dt: inout DocType) {
+                        dt.impls.push(String.from(iface_str));
+                    });
+                }
+                None => {}
+            }
+        } else if d.kind == DECL_FUNC {
+            if !d.is_pub && !include_private { continue; }
+            let d_doc = extractDocForLine(ast.comments, m.comments, pool, d.span.line, false);
+            let fn_sig = formatFnSig(ast, pool, d.a, d.is_pub);
+            let sig = ast.fn_sigs[cast!(usize)(d.a)];
+            var attached = false;
+            if sig.params.count > 0 {
+                let p0 = ast.params[cast!(usize)(sig.params.start)];
+                if p0.is_self {
+                    let recv_name = baseTypeNameOfExpr(ast, pool, p0.type_expr);
+                    match findDocType(doc_mod.types, recv_name) {
+                        Some(idx) => {
+                            let ms = String.from(fn_sig);
+                            let md = String.from(d_doc);
+                            doc_mod.types.with(idx, func(dt: inout DocType) {
+                                dt.methods.push(DocMember { sig: String.from(ms), doc: String.from(md) });
+                            });
+                            attached = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !attached {
+                doc_mod.functions.push(DocMember { sig: fn_sig, doc: d_doc });
+            }
+        }
+    }
+
+    return Ok(doc_mod);
+}
+
+// =========================================================================
+// Markdown & Static HTML Renderers
+// =========================================================================
+
+func renderMemberListMd(items: in List!(DocMember), out: inout String) {
+    for j in 0usize..items.len() {
+        items.withRef(j, func(mb: in DocMember) {
+            out.pushStr("- `");
+            out.pushStr(mb.sig);
+            out.push('`');
+            if mb.doc.len() > 0usize {
+                out.pushStr(" — ");
+                out.pushStr(strings.replaceAll(mb.doc, "\n", " "));
+            }
+            out.push('\n');
+        });
+    }
+    out.push('\n');
+}
+
+func renderMethodsMd(items: in List!(DocMember), out: inout String) {
+    for j in 0usize..items.len() {
+        items.withRef(j, func(mm: in DocMember) {
+            out.pushStr("```lumen\n");
+            out.pushStr(mm.sig);
+            out.pushStr("\n```\n\n");
+            if mm.doc.len() > 0usize {
+                out.pushStr(mm.doc);
+                out.pushStr("\n\n");
+            }
+        });
+    }
+}
+
+func renderMarkdown(m: in DocModule) -> String {
+    var out = String.from("# Module `");
+    out.pushStr(m.mod_name);
+    out.pushStr("`\n\n");
+    if m.doc.len() > 0usize {
+        out.pushStr(m.doc);
+        out.pushStr("\n\n");
+    }
+
+    if m.types.len() > 0usize {
+        out.pushStr("## Types\n\n");
+        for i in 0usize..m.types.len() {
+            m.types.withRef(i, func(dt: in DocType) {
+                out.pushStr("### `");
+                out.pushStr(dt.name);
+                out.pushStr("`\n\n```lumen\n");
+                out.pushStr(dt.sig);
+                out.pushStr("\n```\n\n");
+                if dt.doc.len() > 0usize {
+                    out.pushStr(dt.doc);
+                    out.pushStr("\n\n");
+                }
+                if dt.members.len() > 0usize {
+                    if strEq(dt.kind_label, "struct") { out.pushStr("**Fields:**\n\n"); }
+                    else { out.pushStr("**Variants:**\n\n"); }
+                    renderMemberListMd(dt.members, out);
+                }
+                if dt.impls.len() > 0usize {
+                    out.pushStr("**Implements:** ");
+                    for j in 0usize..dt.impls.len() {
+                        if j > 0usize { out.pushStr(", "); }
+                        out.push('`');
+                        out.pushStr(dt.impls[j]);
+                        out.push('`');
+                    }
+                    out.pushStr("\n\n");
+                }
+                if dt.methods.len() > 0usize {
+                    out.pushStr("**Methods:**\n\n");
+                    renderMethodsMd(dt.methods, out);
+                }
+            });
+        }
+    }
+
+    if m.interfaces.len() > 0usize {
+        out.pushStr("## Interfaces\n\n");
+        for i in 0usize..m.interfaces.len() {
+            m.interfaces.withRef(i, func(di: in DocIface) {
+                out.pushStr("### `");
+                out.pushStr(di.name);
+                out.pushStr("`\n\n```lumen\n");
+                out.pushStr(di.sig);
+                out.pushStr("\n```\n\n");
+                if di.doc.len() > 0usize {
+                    out.pushStr(di.doc);
+                    out.pushStr("\n\n");
+                }
+                if di.methods.len() > 0usize {
+                    renderMemberListMd(di.methods, out);
+                }
+            });
+        }
+    }
+
+    if m.functions.len() > 0usize {
+        out.pushStr("## Functions\n\n");
+        renderMethodsMd(m.functions, out);
+    }
+
+    if m.aliases.len() > 0usize {
+        out.pushStr("## Type Aliases\n\n");
+        renderMemberListMd(m.aliases, out);
+    }
+
+    if m.consts.len() > 0usize {
+        out.pushStr("## Constants\n\n");
+        renderMemberListMd(m.consts, out);
+    }
+
+    return out;
+}
+
+func renderInlineMd(s: in str) -> String {
+    // Render inline `code` spans and escape HTML
+    var out = String.new();
+    var in_code = false;
+    let parts = strings.split(s, "`");
+    for i in 0usize..parts.len() {
+        let esc = html.escape(parts[i]);
+        if in_code {
+            out.pushStr("<code>");
+            out.pushStr(esc);
+            out.pushStr("</code>");
+            in_code = false;
+        } else {
+            out.pushStr(esc);
+            if i + 1usize < parts.len() { in_code = true; }
+        }
+    }
+    return out;
+}
+
+func renderDocParagraphsHtml(doc: in str, out: inout String) {
+    if doc.len() == 0usize { return; }
+    let lines = strings.splitLines(doc);
+    var in_code = false;
+    var in_list = false;
+    var para = String.new();
+    for i in 0usize..lines.len() {
+        if strings.startsWith(strings.trim(lines[i]), "```") {
+            if para.len() > 0usize {
+                out.pushStr("<p>"); out.pushStr(renderInlineMd(para)); out.pushStr("</p>\n");
+                para.clear();
+            }
+            if in_list { out.pushStr("</ul>\n"); in_list = false; }
+            if !in_code { out.pushStr("<pre><code>"); in_code = true; }
+            else { out.pushStr("</code></pre>\n"); in_code = false; }
+            continue;
+        }
+        if in_code {
+            out.pushStr(html.escape(lines[i]));
+            out.push('\n');
+            continue;
+        }
+        let tr = strings.trim(lines[i]);
+        if tr.len() == 0usize {
+            if para.len() > 0usize {
+                out.pushStr("<p>"); out.pushStr(renderInlineMd(para)); out.pushStr("</p>\n");
+                para.clear();
+            }
+            if in_list { out.pushStr("</ul>\n"); in_list = false; }
+        } else if strings.startsWith(tr, "- ") {
+            if para.len() > 0usize {
+                out.pushStr("<p>"); out.pushStr(renderInlineMd(para)); out.pushStr("</p>\n");
+                para.clear();
+            }
+            if !in_list { out.pushStr("<ul>\n"); in_list = true; }
+            out.pushStr("<li>");
+            out.pushStr(renderInlineMd(sliceStr(tr.bytes(), 2usize, tr.len())));
+            out.pushStr("</li>\n");
+        } else {
+            if para.len() > 0usize { para.push(' '); }
+            para.pushStr(tr);
+        }
+    }
+    if in_code { out.pushStr("</code></pre>\n"); }
+    if in_list { out.pushStr("</ul>\n"); }
+    if para.len() > 0usize {
+        out.pushStr("<p>"); out.pushStr(renderInlineMd(para)); out.pushStr("</p>\n");
+    }
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    if lo >= hi || hi > bs.len() { return String.new(); }
+    return String.fromUtf8(bs[lo..hi]).orPanic("doc slice utf8");
+}
+
+func htmlHeader(title: in str) -> String {
+    var out = String.from("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>");
+    out.pushStr(html.escape(title));
+    out.pushStr("</title>\n<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.2rem;line-height:1.6;color:#1a1a1a}pre{background:#f5f6f8;padding:0.8rem 1rem;border-radius:6px;overflow-x:auto}code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:0.92em}h1,h2,h3{margin-top:1.6rem}a{color:#0b57d0;text-decoration:none}a:hover{text-decoration:underline}.card{border:1px solid #e2e5ea;border-radius:8px;padding:1rem;margin:1rem 0}</style>\n</head>\n<body>\n");
+    return out;
+}
+
+func renderMemberListHtml(items: in List!(DocMember), out: inout String) {
+    out.pushStr("<ul>\n");
+    for j in 0usize..items.len() {
+        items.withRef(j, func(mb: in DocMember) {
+            out.pushStr("<li><code>");
+            out.pushStr(html.escape(mb.sig));
+            out.pushStr("</code>");
+            if mb.doc.len() > 0usize {
+                out.pushStr(" &mdash; ");
+                out.pushStr(renderInlineMd(strings.replaceAll(mb.doc, "\n", " ")));
+            }
+            out.pushStr("</li>\n");
+        });
+    }
+    out.pushStr("</ul>\n");
+}
+
+func renderMethodsHtml(items: in List!(DocMember), out: inout String) {
+    for j in 0usize..items.len() {
+        items.withRef(j, func(mm: in DocMember) {
+            out.pushStr("<pre><code>");
+            out.pushStr(html.escape(mm.sig));
+            out.pushStr("</code></pre>\n");
+            renderDocParagraphsHtml(mm.doc, out);
+        });
+    }
+}
+
+func renderHtml(m: in DocModule) -> String {
+    var title = String.from("Module ");
+    title.pushStr(m.mod_name);
+    var out = htmlHeader(title);
+    out.pushStr("<p><a href=\"index.html\">&larr; All Modules</a></p>\n<h1>Module <code>");
+    out.pushStr(html.escape(m.mod_name));
+    out.pushStr("</code></h1>\n");
+    renderDocParagraphsHtml(m.doc, out);
+
+    if m.types.len() > 0usize {
+        out.pushStr("<h2>Types</h2>\n");
+        for i in 0usize..m.types.len() {
+            m.types.withRef(i, func(dt: in DocType) {
+                out.pushStr("<div class=\"card\"><h3><code>");
+                out.pushStr(html.escape(dt.name));
+                out.pushStr("</code></h3>\n<pre><code>");
+                out.pushStr(html.escape(dt.sig));
+                out.pushStr("</code></pre>\n");
+                renderDocParagraphsHtml(dt.doc, out);
+                if dt.members.len() > 0usize {
+                    if strEq(dt.kind_label, "struct") { out.pushStr("<h4>Fields</h4>\n"); }
+                    else { out.pushStr("<h4>Variants</h4>\n"); }
+                    renderMemberListHtml(dt.members, out);
+                }
+                if dt.impls.len() > 0usize {
+                    out.pushStr("<p><strong>Implements:</strong> ");
+                    for j in 0usize..dt.impls.len() {
+                        if j > 0usize { out.pushStr(", "); }
+                        out.pushStr("<code>");
+                        out.pushStr(html.escape(dt.impls[j]));
+                        out.pushStr("</code>");
+                    }
+                    out.pushStr("</p>\n");
+                }
+                if dt.methods.len() > 0usize {
+                    out.pushStr("<h4>Methods</h4>\n");
+                    renderMethodsHtml(dt.methods, out);
+                }
+                out.pushStr("</div>\n");
+            });
+        }
+    }
+
+    if m.interfaces.len() > 0usize {
+        out.pushStr("<h2>Interfaces</h2>\n");
+        for i in 0usize..m.interfaces.len() {
+            m.interfaces.withRef(i, func(di: in DocIface) {
+                out.pushStr("<div class=\"card\"><h3><code>");
+                out.pushStr(html.escape(di.name));
+                out.pushStr("</code></h3>\n<pre><code>");
+                out.pushStr(html.escape(di.sig));
+                out.pushStr("</code></pre>\n");
+                renderDocParagraphsHtml(di.doc, out);
+                if di.methods.len() > 0usize {
+                    renderMemberListHtml(di.methods, out);
+                }
+                out.pushStr("</div>\n");
+            });
+        }
+    }
+
+    if m.functions.len() > 0usize {
+        out.pushStr("<h2>Functions</h2>\n");
+        renderMethodsHtml(m.functions, out);
+    }
+    if m.aliases.len() > 0usize {
+        out.pushStr("<h2>Type Aliases</h2>\n");
+        renderMemberListHtml(m.aliases, out);
+    }
+    if m.consts.len() > 0usize {
+        out.pushStr("<h2>Constants</h2>\n");
+        renderMemberListHtml(m.consts, out);
+    }
+    out.pushStr("</body>\n</html>\n");
+    return out;
+}
+
+// =========================================================================
+// CLI entry point for `lumen doc [path] [-o <dir>] [--format html|markdown|all] [--private]`
+// =========================================================================
+
+func sortStrs(xs: inout List!(String)) {
+    for i in 1usize..xs.len() {
+        var j = i;
+        while j > 0usize && ofStr(xs[j], xs[j - 1usize]).isLess() {
+            xs.swap(j - 1usize, j);
+            j -= 1usize;
+        }
+    }
+}
+
+func deriveModName(root: in str, file_path: in str) -> String {
+    if fs.isFile(root) {
+        return path.fileStem(file_path);
+    }
+    var rel = path.relativeTo(file_path, root);
+    if strings.endsWith(rel, "/mod.lm") {
+        rel = sliceStr(rel.bytes(), 0usize, rel.len() - 7usize);
+    } else if strings.endsWith(rel, ".lm") {
+        rel = sliceStr(rel.bytes(), 0usize, rel.len() - 3usize);
+    }
+    let clean = strings.replaceAll(rel, "/", ".");
+    if clean.len() == 0usize { return path.fileStem(file_path); }
+    return clean;
+}
+
+pub func runDocCommand(target_path: in str, out_dir: in str, fmt_mode: in str, include_private: bool) -> i32 {
+    let want_md = strEq(fmt_mode, "all") || strEq(fmt_mode, "markdown") || strEq(fmt_mode, "md");
+    let want_html = strEq(fmt_mode, "all") || strEq(fmt_mode, "html");
+    if !want_md && !want_html {
+        io.eprintf("error: invalid --format '%s' (expected html, markdown, or all)\n", fmt_mode);
+        return 1;
+    }
+
+    var target = String.from(target_path);
+    if target.len() == 0usize { target = String.from("."); }
+    if !fs.exists(target) {
+        io.eprintf("error: doc target does not exist: '%s'\n", target);
+        return 1;
+    }
+
+    var files = List.new!(String)();
+    if fs.isFile(target) {
+        files.push(String.from(target));
+    } else {
+        match fs.walkDir(target) {
+            Ok(entries) => {
+                for i in 0usize..entries.len() {
+                    let p = String.from(entries[i]);
+                    if fs.isFile(p) && strings.endsWith(p, ".lm") && !strings.endsWith(p, "_test.lm") {
+                        files.push(p);
+                    }
+                }
+            }
+            Err(_) => {
+                io.eprintf("error: failed to walk directory '%s'\n", target);
+                return 1;
+            }
+        }
+    }
+    sortStrs(files);
+
+    if !ensureDir(out_dir) {
+        io.eprintf("error: cannot create output directory '%s'\n", out_dir);
+        return 1;
+    }
+
+    var idx_md = String.from("# Documentation Index\n\n");
+    var idx_html = htmlHeader("Documentation Index");
+    idx_html.pushStr("<h1>Modules</h1>\n<ul>\n");
+
+    var generated: usize = 0usize;
+    for i in 0usize..files.len() {
+        let fp = String.from(files[i]);
+        let mname = deriveModName(target, fp);
+        match extractModuleDocs(fp, mname, include_private) {
+            Err(e) => {
+                io.eprintf("error: %s: %s\n", fp, e);
+                return 1;
+            }
+            Ok(dm) => {
+                let safe_file = strings.replaceAll(mname, "/", ".");
+                if want_md {
+                    let md = renderMarkdown(dm);
+                    var md_name = String.from(safe_file);
+                    md_name.pushStr(".md");
+                    let out_p = path.join(out_dir, md_name);
+                    if fs.writeFile(out_p, md).isErr() {
+                        io.eprintf("error: cannot write '%s'\n", out_p);
+                        return 1;
+                    }
+                    idx_md.pushStr("- [`");
+                    idx_md.pushStr(mname);
+                    idx_md.pushStr("`](");
+                    idx_md.pushStr(md_name);
+                    idx_md.pushStr(")\n");
+                }
+                if want_html {
+                    let ht = renderHtml(dm);
+                    var ht_name = String.from(safe_file);
+                    ht_name.pushStr(".html");
+                    let out_p = path.join(out_dir, ht_name);
+                    if fs.writeFile(out_p, ht).isErr() {
+                        io.eprintf("error: cannot write '%s'\n", out_p);
+                        return 1;
+                    }
+                    idx_html.pushStr("<li><a href=\"");
+                    idx_html.pushStr(html.escape(ht_name));
+                    out_link_text(idx_html, mname);
+                }
+                generated += 1usize;
+            }
+        }
+    }
+
+    idx_html.pushStr("</ul>\n</body>\n</html>\n");
+    if want_md {
+        let _ = fs.writeFile(path.join(out_dir, "index.md"), idx_md);
+    }
+    if want_html {
+        let _ = fs.writeFile(path.join(out_dir, "index.html"), idx_html);
+    }
+    io.printf("Generated docs for %u module(s) in %s\n", cast!(u64)(generated), out_dir);
+    return 0;
+}
+
+func ensureDir(dir: in str) -> bool {
+    if dir.len() == 0usize || fs.isDir(dir) { return true; }
+    let par = path.parent(dir);
+    if par.len() > 0usize && !strEq(par, dir) && !fs.isDir(par) {
+        if !ensureDir(par) { return false; }
+    }
+    return fs.mkdir(dir).isOk() || fs.isDir(dir);
+}
+
+func out_link_text(dst: inout String, mname: in str) {
+    dst.pushStr("\"><code>");
+    dst.pushStr(html.escape(mname));
+    dst.pushStr("</code></a></li>\n");
+}

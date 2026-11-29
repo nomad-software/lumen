@@ -1,0 +1,90 @@
+// Benchmark: arena_parallel
+// 8-thread parallel per-request streaming event bucketing using structured
+// `scope`/`spawn` and per-thread stack-backed FixedBufferAllocators
+// (zero global allocator contention, zero heap allocations per request).
+
+import std.alloc;
+import std.alloc.{FixedBufferAllocator, allocator, reset, withFixedBuffer};
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func processRequest(fba: inout FixedBufferAllocator, req_id: usize) -> u64 {
+    var buckets = List.newIn!(List!(u64))(fba.allocator());
+    var labels = List.newIn!(String)(fba.allocator());
+
+    for b in 0usize..16usize {
+        var row = List.newIn!(u64)(fba.allocator());
+        buckets.push(row);
+
+        var lbl = String.newIn(fba.allocator());
+        lbl.pushStr("bucket:");
+        if(b & 3usize) == 0usize { lbl.pushStr("alpha"); }
+        else if(b & 3usize) == 1usize { lbl.pushStr("beta"); }
+        else if(b & 3usize) == 2usize { lbl.pushStr("gamma"); }
+        else { lbl.pushStr("delta"); }
+        labels.push(lbl);
+    }
+
+    var state: u64 = cast!(u64)(req_id) *% 0x9E3779B97F4A7C15u64 +% 0xBF58476D1CE4E5B9u64;
+    for _ in 0usize..2560usize {
+        state = state *% 6364136223846793005u64 +% 1442695040888963407u64;
+        if(state & 3u64) != 0u64 {
+            let b = cast!(usize)((state >> 8u64) & 15u64);
+            let val = state >> 16u64;
+            buckets.with(b, func(row: inout List!(u64)) {
+                    row.push(val);
+            });
+        }
+    }
+
+    var acc: u64 = 0u64;
+    for b in 0usize..16usize {
+        buckets.withRef(b, func(row: in List!(u64)) {
+                let n = row.len();
+                if n > 0usize {
+                    acc = acc +% row[0usize] +% row[n - 1usize] +% cast!(u64)(n);
+            }
+        });
+        labels.withRef(b, func(lbl: in String) {
+                acc = acc +% cast!(u64)(lbl.len());
+        });
+    }
+
+    dispose(labels);
+    dispose(buckets);
+    return acc;
+}
+
+func worker(tid: usize, rounds: usize) -> u64 {
+    var buf: [262144]u8 = [0u8; 262144];
+    var total: u64 = 0u64;
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+            for r in 0usize..rounds {
+                total = total +% processRequest(fba, tid * 1000000usize + r);
+                fba.reset();
+        }
+    });
+    return total;
+}
+
+func main() {
+    let rounds_per_thread: usize = 10000usize;
+    var r0: u64 = 0u64; var r1: u64 = 0u64; var r2: u64 = 0u64; var r3: u64 = 0u64;
+    var r4: u64 = 0u64; var r5: u64 = 0u64; var r6: u64 = 0u64; var r7: u64 = 0u64;
+
+    let t0 = time.now();
+    scope {
+        spawn { r0 = worker(0usize, rounds_per_thread); }
+        spawn { r1 = worker(1usize, rounds_per_thread); }
+        spawn { r2 = worker(2usize, rounds_per_thread); }
+        spawn { r3 = worker(3usize, rounds_per_thread); }
+        spawn { r4 = worker(4usize, rounds_per_thread); }
+        spawn { r5 = worker(5usize, rounds_per_thread); }
+        spawn { r6 = worker(6usize, rounds_per_thread); }
+        spawn { r7 = worker(7usize, rounds_per_thread); }
+    }
+    let total = r0 +% r1 +% r2 +% r3 +% r4 +% r5 +% r6 +% r7;
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH arena_parallel %f %u\n", elapsed_ms, total);
+}

@@ -1,0 +1,8 @@
+// EXPECT_ERROR: moved
+func take(s: own String) { let _ = s.len(); }
+func main() {
+    let s = String.from("hi");
+    let _ = false && panic("dead");
+    take(s);
+    let _ = s.len();
+}

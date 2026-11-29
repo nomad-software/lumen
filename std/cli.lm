@@ -1,0 +1,355 @@
+// Declarative CLI flag/option parsing with typo suggestions.
+
+import std.fmt;
+
+struct FlagSpec {
+    name: String,
+    short_name: String,
+    help: String,
+}
+
+struct OptSpec {
+    name: String,
+    short_name: String,
+    help: String,
+}
+
+struct OptVal {
+    name: String,
+    value: String,
+}
+
+// Result of parsing a command-line argument slice with `CliParser.parse`.
+pub struct ParsedArgs {
+    flags: List!(String),
+    options: List!(OptVal),
+    positionals: List!(String),
+}
+
+func strEqLocal(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+// Returns `true` if the boolean flag with long name `name` was supplied.
+pub func hasFlag(self: in ParsedArgs, name: in str) -> bool {
+    var found = false;
+    for i in 0usize..self.flags.len() {
+        self.flags.withRef(i, func(f: in String) {
+            if strEqLocal(f, name) { found = true; }
+        });
+        if found { return true; }
+    }
+    return false;
+}
+
+// Returns the last parsed value for option `name`, or `None` if it was not supplied.
+pub func getOption(self: in ParsedArgs, name: in str) -> Option!(String) {
+    var res: Option!(String) = None;
+    for i in 0usize..self.options.len() {
+        self.options.withRef(i, func(o: in OptVal) {
+            if strEqLocal(o.name, name) {
+                res = Some(o.value.clone());
+            }
+        });
+    }
+    return res;
+}
+
+// Returns the parsed value for option `name`, or `fallback` if it was not supplied.
+pub func getOptionOr(self: in ParsedArgs, name: in str, fallback: in str) -> String {
+    match self.getOption(name) {
+        Some(v) => { return v; }
+        None => { return String.from(fallback); }
+    }
+}
+
+// Returns the number of positional arguments parsed.
+pub func positionalCount(self: in ParsedArgs) -> usize {
+    return self.positionals.len();
+}
+
+// Returns the positional argument at index `idx`, or `None` if out of bounds.
+pub func positional(self: in ParsedArgs, idx: usize) -> Option!(String) {
+    if idx >= self.positionals.len() { return None; }
+    var res = String.new();
+    self.positionals.withRef(idx, func(s: in String) { res = s.clone(); });
+    return Some(res);
+}
+
+// Declarative command-line argument parser supporting flags, key-value options, positionals, and typo suggestions.
+pub struct CliParser {
+    prog: String,
+    desc: String,
+    flags: List!(FlagSpec),
+    options: List!(OptSpec),
+}
+
+// Creates a new `CliParser` for program name `prog` and optional description `desc`.
+pub func cliParserNew(prog: in str, desc: in str) -> CliParser {
+    return CliParser {
+        prog: String.from(prog),
+        desc: String.from(desc),
+        flags: List.new!(FlagSpec)(),
+        options: List.new!(OptSpec)(),
+    };
+}
+
+// Registers a boolean flag with long name `name`, optional short alias `short_flag`, and help text `help`.
+pub func addFlag(self: inout CliParser, name: in str, short_flag: in str, help: in str) {
+    self.flags.push(FlagSpec {
+        name: String.from(name),
+        short_name: String.from(short_flag),
+        help: String.from(help),
+    });
+}
+
+// Registers a value-taking option with long name `name`, optional short alias `short_opt`, and help text `help`.
+pub func addOption(self: inout CliParser, name: in str, short_opt: in str, help: in str) {
+    self.options.push(OptSpec {
+        name: String.from(name),
+        short_name: String.from(short_opt),
+        help: String.from(help),
+    });
+}
+
+// Formats a human-readable usage and options help message for this parser.
+pub func helpText(self: in CliParser) -> String {
+    var out = String.new();
+    out.pushStr("Usage: ");
+    out.pushStr(self.prog);
+    out.pushStr(" [options]\n");
+    if self.desc.len() > 0usize {
+        out.pushStr("\n");
+        out.pushStr(self.desc);
+        out.pushStr("\n");
+    }
+    out.pushStr("\nOptions:\n");
+    for i in 0usize..self.flags.len() {
+        self.flags.withRef(i, func(f: in FlagSpec) {
+            out.pushStr("  ");
+            if f.short_name.len() > 0usize {
+                out.pushStr("-");
+                out.pushStr(f.short_name);
+                out.pushStr(", ");
+            }
+            out.pushStr("--");
+            out.pushStr(f.name);
+            out.pushStr("    ");
+            out.pushStr(f.help);
+            out.push('\n');
+        });
+    }
+    for i in 0usize..self.options.len() {
+        self.options.withRef(i, func(o: in OptSpec) {
+            out.pushStr("  ");
+            if o.short_name.len() > 0usize {
+                out.pushStr("-");
+                out.pushStr(o.short_name);
+                out.pushStr(", ");
+            }
+            out.pushStr("--");
+            out.pushStr(o.name);
+            out.pushStr(" <val>    ");
+            out.pushStr(o.help);
+            out.push('\n');
+        });
+    }
+    return out;
+}
+
+func editDistBytes(a: in [u8], b: in [u8]) -> usize {
+    let m = a.len();
+    let n = b.len();
+    if m == 0usize { return n; }
+    if n == 0usize { return m; }
+    var prev = List.withCap!(usize)(n + 1usize);
+    var cur = List.withCap!(usize)(n + 1usize);
+    for j in 0usize..(n + 1usize) {
+        prev.push(j);
+        cur.push(0usize);
+    }
+    for i in 0usize..m {
+        cur[0usize] = i + 1usize;
+        for j in 0usize..n {
+            var cost: usize = 1usize;
+            if a[i] == b[j] { cost = 0usize; }
+            var best = prev[j + 1usize] + 1usize;
+            let ins = cur[j] + 1usize;
+            let sub = prev[j] + cost;
+            if ins < best { best = ins; }
+            if sub < best { best = sub; }
+            cur[j + 1usize] = best;
+        }
+        for j in 0usize..(n + 1usize) {
+            prev[j] = cur[j];
+        }
+    }
+    return prev[n];
+}
+
+func editDist(a: in str, b: in str) -> usize {
+    return editDistBytes(a.bytes(), b.bytes());
+}
+
+func suggestName(self: in CliParser, bad: in str) -> String {
+    var best = String.new();
+    var best_d: usize = 3usize;
+    for i in 0usize..self.flags.len() {
+        self.flags.withRef(i, func(f: in FlagSpec) {
+            let d = editDist(bad, f.name);
+            if d < best_d {
+                best_d = d;
+                best = f.name.clone();
+            }
+        });
+    }
+    for i in 0usize..self.options.len() {
+        self.options.withRef(i, func(o: in OptSpec) {
+            let d = editDist(bad, o.name);
+            if d < best_d {
+                best_d = d;
+                best = o.name.clone();
+            }
+        });
+    }
+    return best;
+}
+
+func startsWithBytes(bs: in [u8], pre: in [u8]) -> bool {
+    if bs.len() < pre.len() { return false; }
+    for i in 0usize..pre.len() {
+        if bs[i] != pre[i] { return false; }
+    }
+    return true;
+}
+
+func findEqIdx(bs: in [u8]) -> isize {
+    for i in 0usize..bs.len() {
+        if bs[i] == 61u8 { return cast!(isize)(i); }
+    }
+    return -1isize;
+}
+
+func matchFlag(self: in CliParser, key: in str, is_short: bool) -> Option!(String) {
+    var res: Option!(String) = None;
+    for i in 0usize..self.flags.len() {
+        self.flags.withRef(i, func(f: in FlagSpec) {
+            if is_short {
+                if f.short_name.len() > 0usize && strEqLocal(f.short_name, key) { res = Some(f.name.clone()); }
+            } else {
+                if strEqLocal(f.name, key) { res = Some(f.name.clone()); }
+            }
+        });
+        if res.isSome() { return res; }
+    }
+    return None;
+}
+
+func matchOpt(self: in CliParser, key: in str, is_short: bool) -> Option!(String) {
+    var res: Option!(String) = None;
+    for i in 0usize..self.options.len() {
+        self.options.withRef(i, func(o: in OptSpec) {
+            if is_short {
+                if o.short_name.len() > 0usize && strEqLocal(o.short_name, key) { res = Some(o.name.clone()); }
+            } else {
+                if strEqLocal(o.name, key) { res = Some(o.name.clone()); }
+            }
+        });
+        if res.isSome() { return res; }
+    }
+    return None;
+}
+
+// Parses `args` according to registered flags and options, supporting `--opt=val`, `--opt val`, `-o val`, and `--`.
+// Returns an error message (with typo suggestions when edit distance < 3) on unknown flags or missing option values.
+pub func parse(self: in CliParser, args: in [String]) -> Result!(ParsedArgs, String) {
+    var res = ParsedArgs {
+        flags: List.new!(String)(),
+        options: List.new!(OptVal)(),
+        positionals: List.new!(String)(),
+    };
+    var pos_only = false;
+    var i: usize = 0usize;
+    while i < args.len() {
+        let a = args[i].clone();
+        if pos_only {
+            res.positionals.push(a);
+            i += 1usize;
+            continue;
+        }
+        if strEqLocal(a, "--") {
+            pos_only = true;
+            i += 1usize;
+            continue;
+        }
+        if startsWithBytes(a.bytes(), "--".bytes()) && a.len() > 2usize {
+            let body = String.from(a[2usize..a.len()]);
+            let eq = findEqIdx(body.bytes());
+            if eq >= 0isize {
+                let k = String.from(body[0usize..cast!(usize)(eq)]);
+                let v = String.from(body[cast!(usize)(eq) + 1usize..body.len()]);
+                match matchOpt(self, k, false) {
+                    Some(oname) => {
+                        res.options.push(OptVal { name: oname, value: v });
+                    }
+                    None => {
+                        let sug = suggestName(self, k);
+                        if sug.len() > 0usize {
+                            return Err(fmt.sprintf("unknown option '--%s' (did you mean '--%s'?)", k, sug));
+                        }
+                        return Err(fmt.sprintf("unknown option '--%s'", k));
+                    }
+                }
+            } else {
+                match matchFlag(self, body, false) {
+                    Some(fname) => { res.flags.push(fname); }
+                    None => {
+                        match matchOpt(self, body, false) {
+                            Some(oname) => {
+                                if i + 1usize >= args.len() {
+                                    return Err(fmt.sprintf("option '--%s' requires a value", body));
+                                }
+                                i += 1usize;
+                                res.options.push(OptVal { name: oname, value: args[i].clone() });
+                            }
+                            None => {
+                                let sug = suggestName(self, body);
+                                if sug.len() > 0usize {
+                                    return Err(fmt.sprintf("unknown flag '--%s' (did you mean '--%s'?)", body, sug));
+                                }
+                                return Err(fmt.sprintf("unknown flag '--%s'", body));
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1usize;
+            continue;
+        }
+        if startsWithBytes(a.bytes(), "-".bytes()) && a.len() > 1usize {
+            let body = String.from(a[1usize..a.len()]);
+            match matchFlag(self, body, true) {
+                Some(fname) => { res.flags.push(fname); }
+                None => {
+                    match matchOpt(self, body, true) {
+                        Some(oname) => {
+                            if i + 1usize >= args.len() {
+                                return Err(fmt.sprintf("option '-%s' requires a value", body));
+                            }
+                            i += 1usize;
+                            res.options.push(OptVal { name: oname, value: args[i].clone() });
+                        }
+                        None => {
+                            return Err(fmt.sprintf("unknown flag '-%s'", body));
+                        }
+                    }
+                }
+            }
+            i += 1usize;
+            continue;
+        }
+        res.positionals.push(a);
+        i += 1usize;
+    }
+    return Ok(res);
+}

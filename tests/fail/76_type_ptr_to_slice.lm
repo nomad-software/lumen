@@ -1,0 +1,3 @@
+// EXPECT_ERROR: slice
+func f(p: *const [i32]) { let _ = p; }
+func main() {}

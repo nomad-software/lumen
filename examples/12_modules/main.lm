@@ -1,0 +1,29 @@
+// 12_modules/main.lm — Multi-file modules, directory modules, and `pub` visibility.
+//
+// Run the directory module with:
+//   ./lumen run examples/12_modules
+
+import std.io;
+
+import geometry.{Circle, Rect, area, makeRect};
+import stats;
+
+func main() -> i32 {
+    // `Circle` has public fields so it can be constructed with a struct literal here.
+    let c = Circle { radius: 3.0 };
+
+    // `Rect` has private fields so callers construct it via its `pub` constructor `makeRect`.
+    let r = makeRect(4.0, 5.0);
+
+    let areas: [2]f64 = [c.area(), r.area()];
+    let avg = stats.mean(areas);
+
+    if r.area() != 20.0 || avg < 24.0 {
+        return 1;
+    }
+
+    io.printf("Circle(r=3) area = %f\n", c.area());
+    io.printf("Rect(4x5) area   = %f\n", r.area());
+    io.printf("Mean area        = %f\n", avg);
+    return 0;
+}

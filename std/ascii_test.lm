@@ -1,0 +1,105 @@
+// Unit tests for std.ascii (all 256 byte values, predicates, case folding, and equalIgnoreCase).
+
+import std.testing.assert;
+
+@test
+func test_is_upper_and_is_lower_all_bytes() {
+    for i in 0u32..256u32 {
+        let b = cast!(u8)(i);
+        let exp_upper = b >= 65u8 && b <= 90u8;
+        let exp_lower = b >= 97u8 && b <= 122u8;
+        assert.isTrue(isUpper(b) == exp_upper, "isUpper exact across 0..255");
+        assert.isTrue(isLower(b) == exp_lower, "isLower exact across 0..255");
+        assert.isTrue(isAlpha(b) == (exp_upper || exp_lower), "isAlpha exact across 0..255");
+    }
+    // Explicit boundaries
+    assert.isFalse(isUpper(64u8), "@ before A");
+    assert.isTrue(isUpper(65u8), "A");
+    assert.isTrue(isUpper(90u8), "Z");
+    assert.isFalse(isUpper(91u8), "[ after Z");
+    assert.isFalse(isLower(96u8), "` before a");
+    assert.isTrue(isLower(97u8), "a");
+    assert.isTrue(isLower(122u8), "z");
+    assert.isFalse(isLower(123u8), "{ after z");
+}
+
+@test
+func test_digits_hex_alphanum_all_bytes() {
+    for i in 0u32..256u32 {
+        let b = cast!(u8)(i);
+        let exp_digit = b >= 48u8 && b <= 57u8;
+        let exp_hex = exp_digit || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8);
+        let exp_alnum = isAlpha(b) || exp_digit;
+        assert.isTrue(isDigit(b) == exp_digit, "isDigit exact across 0..255");
+        assert.isTrue(isHexDigit(b) == exp_hex, "isHexDigit exact across 0..255");
+        assert.isTrue(isAlphaNum(b) == exp_alnum, "isAlphaNum exact across 0..255");
+    }
+    // Explicit boundaries
+    assert.isFalse(isDigit(47u8), "/ before 0");
+    assert.isTrue(isDigit(48u8), "0");
+    assert.isTrue(isDigit(57u8), "9");
+    assert.isFalse(isDigit(58u8), ": after 9");
+    assert.isTrue(isHexDigit(70u8), "F");
+    assert.isFalse(isHexDigit(71u8), "G");
+    assert.isTrue(isHexDigit(102u8), "f");
+    assert.isFalse(isHexDigit(103u8), "g");
+}
+
+@test
+func test_space_control_printable_all_bytes() {
+    for i in 0u32..256u32 {
+        let b = cast!(u8)(i);
+        let exp_space = b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8;
+        let exp_ctrl = b < 32u8 || b == 127u8;
+        let exp_print = b >= 32u8 && b <= 126u8;
+        assert.isTrue(isSpace(b) == exp_space, "isSpace exact across 0..255");
+        assert.isTrue(isControl(b) == exp_ctrl, "isControl exact across 0..255");
+        assert.isTrue(isPrintable(b) == exp_print, "isPrintable exact across 0..255");
+        // Non-ASCII bytes (>= 128) are none of space, control, printable
+        if b >= 128u8 {
+            assert.isFalse(isSpace(b), "non-ASCII not space");
+            assert.isFalse(isControl(b), "non-ASCII not control");
+            assert.isFalse(isPrintable(b), "non-ASCII not printable");
+        }
+    }
+    // Control and printable partition 0..=127
+    for i in 0u32..128u32 {
+        let b = cast!(u8)(i);
+        assert.isTrue(isControl(b) != isPrintable(b), "0..127 partitioned into control and printable");
+    }
+}
+
+@test
+func test_to_lower_and_to_upper_all_bytes() {
+    for i in 0u32..256u32 {
+        let b = cast!(u8)(i);
+        if isUpper(b) {
+            assert.eqI64(cast!(i64)(toLower(b)), cast!(i64)(b + 32u8), "toLower upper");
+            assert.eqI64(cast!(i64)(toUpper(b)), cast!(i64)(b), "toUpper upper unchanged");
+            assert.eqI64(cast!(i64)(toUpper(toLower(b))), cast!(i64)(b), "round-trip upper->lower->upper");
+        } else if isLower(b) {
+            assert.eqI64(cast!(i64)(toUpper(b)), cast!(i64)(b - 32u8), "toUpper lower");
+            assert.eqI64(cast!(i64)(toLower(b)), cast!(i64)(b), "toLower lower unchanged");
+            assert.eqI64(cast!(i64)(toLower(toUpper(b))), cast!(i64)(b), "round-trip lower->upper->lower");
+        } else {
+            assert.eqI64(cast!(i64)(toLower(b)), cast!(i64)(b), "toLower non-letter unchanged");
+            assert.eqI64(cast!(i64)(toUpper(b)), cast!(i64)(b), "toUpper non-letter unchanged");
+        }
+    }
+}
+
+@test
+func test_equal_ignore_case() {
+    assert.isTrue(equalIgnoreCase("", ""), "empty strings equal");
+    assert.isTrue(equalIgnoreCase("hello", "hello"), "identical lowercase");
+    assert.isTrue(equalIgnoreCase("Hello, World! 123", "hELLO, wORLD! 123"), "mixed case with punctuation/digits");
+    assert.isTrue(equalIgnoreCase("Content-Type", "content-type"), "HTTP header name");
+    assert.isTrue(equalIgnoreCase("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "full alphabet");
+    assert.isFalse(equalIgnoreCase("", "a"), "empty vs non-empty");
+    assert.isFalse(equalIgnoreCase("abc", "abcd"), "different lengths");
+    assert.isFalse(equalIgnoreCase("abc", "abd"), "different last char");
+    assert.isFalse(equalIgnoreCase("abc", "xbc"), "different first char");
+    // Non-ASCII bytes are compared verbatim (no Unicode folding)
+    assert.isTrue(equalIgnoreCase("café", "CAFé"), "ASCII part folded, same UTF-8 byte sequence");
+    assert.isFalse(equalIgnoreCase("café", "CAFÉ"), "non-ASCII accented letters not folded");
+}

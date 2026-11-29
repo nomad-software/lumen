@@ -1,0 +1,277 @@
+// Exhaustive unit tests for std.net.ip.
+
+import std.testing.assert;
+
+func isInvalidAddr(e: Error) -> bool {
+    match e { Error.InvalidAddr => { return true; } _ => { return false; } }
+}
+
+func isInvalidPrefix(e: Error) -> bool {
+    match e { Error.InvalidPrefix => { return true; } _ => { return false; } }
+}
+
+func isBufferTooSmall(e: Error) -> bool {
+    match e { Error.BufferTooSmall => { return true; } _ => { return false; } }
+}
+
+@test
+func test_v4_constructor_and_to_u32() {
+    let a = v4(192u8, 168u8, 1u8, 10u8);
+    assert.eqI64(cast!(i64)(a.octets[0usize]), 192i64, "octet 0");
+    assert.eqI64(cast!(i64)(a.octets[1usize]), 168i64, "octet 1");
+    assert.eqI64(cast!(i64)(a.octets[2usize]), 1i64, "octet 2");
+    assert.eqI64(cast!(i64)(a.octets[3usize]), 10i64, "octet 3");
+
+    let packed = a.v4ToU32();
+    assert.eqI64(cast!(i64)(packed), cast!(i64)(0xC0A8010Au32), "192.168.1.10 as u32");
+
+    assert.eqI64(cast!(i64)(v4(0u8, 0u8, 0u8, 0u8).v4ToU32()), 0i64, "0.0.0.0 as u32");
+    assert.isTrue(v4(255u8, 255u8, 255u8, 255u8).v4ToU32() == 0xFFFFFFFFu32, "255.255.255.255 as u32");
+}
+
+@test
+func test_parse_ipv4_valid_and_format_roundtrip() {
+    let cases: [4]str = ["0.0.0.0", "127.0.0.1", "192.168.0.1", "255.255.255.255"];
+    for i in 0usize..4usize {
+        let addr = assert.isOk(parse(cases[i]), "parse valid IPv4");
+        match addr {
+            Addr.V4(_) => {}
+            Addr.V6(_) => { assert.fail("expected V4 variant"); }
+        }
+        let formatted = addr.format();
+        assert.eqStr(formatted, cases[i], "IPv4 round-trip");
+    }
+
+    let addr = assert.isOk(parse("10.20.30.40"), "parse 10.20.30.40");
+    match addr {
+        Addr.V4(v) => {
+            assert.eqI64(cast!(i64)(v.octets[0usize]), 10i64, "oct 0");
+            assert.eqI64(cast!(i64)(v.octets[1usize]), 20i64, "oct 1");
+            assert.eqI64(cast!(i64)(v.octets[2usize]), 30i64, "oct 2");
+            assert.eqI64(cast!(i64)(v.octets[3usize]), 40i64, "oct 3");
+        }
+        Addr.V6(_) => { assert.fail("expected V4"); }
+    }
+}
+
+@test
+func test_parse_ipv4_invalid() {
+    let bad: [12]str = [
+        "",
+        "1.2.3",
+        "1.2.3.4.5",
+        "256.0.0.1",
+        "1.2.3.999",
+        "-1.0.0.0",
+        "1.2.3.",
+        ".1.2.3",
+        "1..2.3",
+        "1.2.3.a",
+        " 1.2.3.4",
+        "1.2.3.4 ",
+    ];
+    for i in 0usize..12usize {
+        let e = assert.isErr(parse(bad[i]), "invalid IPv4 rejected");
+        assert.isTrue(isInvalidAddr(e), "error is InvalidAddr");
+    }
+}
+
+@test
+func test_parse_ipv6_valid_and_format_roundtrip() {
+    // Unspecified ::
+    let unspec = assert.isOk(parse("::"), "parse ::");
+    match unspec {
+        Addr.V6(v) => {
+            for i in 0usize..8usize {
+                assert.eqI64(cast!(i64)(v.segments[i]), 0i64, ":: segment zero");
+            }
+        }
+        Addr.V4(_) => { assert.fail("expected V6"); }
+    }
+    assert.eqStr(unspec.format(), "0:0:0:0:0:0:0:0", "format ::");
+
+    // Loopback ::1
+    let lo = assert.isOk(parse("::1"), "parse ::1");
+    assert.eqStr(lo.format(), "0:0:0:0:0:0:0:1", "format ::1");
+
+    // Trailing compression fe80::
+    let ll = assert.isOk(parse("fe80::"), "parse fe80::");
+    assert.eqStr(ll.format(), "fe80:0:0:0:0:0:0:0", "format fe80::");
+
+    // Middle compression & uppercase hex
+    let mid = assert.isOk(parse("2001:DB8::CAFE:1"), "parse 2001:DB8::CAFE:1");
+    assert.eqStr(mid.format(), "2001:db8:0:0:0:0:cafe:1", "format 2001:DB8::CAFE:1");
+
+    // Full 8-segment address
+    let full = assert.isOk(parse("2001:0db8:85a3:0000:0000:8a2e:0370:7334"), "parse full IPv6");
+    let full_str = full.format();
+    assert.eqStr(full_str, "2001:db8:85a3:0:0:8a2e:370:7334", "format full IPv6");
+    // Re-parse formatted output
+    let reparsed = assert.isOk(parse(full_str), "reparse formatted IPv6");
+    assert.eqStr(reparsed.format(), full_str, "IPv6 round-trip stable");
+
+    // Max segments ffff:...:ffff
+    let max6 = assert.isOk(parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), "parse all-ones IPv6");
+    assert.eqStr(max6.format(), "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "format all-ones IPv6");
+}
+
+@test
+func test_parse_ipv6_invalid() {
+    let bad: [13]str = [
+        ":",
+        ":::",
+        "1::2::3",
+        ":1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7::8",
+        "12345::1",
+        "gggg::1",
+        "1:::2",
+        "1::2:",
+        "2001:db8::1 ",
+    ];
+    for i in 0usize..13usize {
+        let e = assert.isErr(parse(bad[i]), "invalid IPv6 rejected");
+        assert.isTrue(isInvalidAddr(e), "error is InvalidAddr");
+    }
+}
+
+@test
+func test_is_loopback() {
+    assert.isTrue(assert.isOk(parse("127.0.0.1"), "127.0.0.1").isLoopback(), "127.0.0.1 loopback");
+    assert.isTrue(assert.isOk(parse("127.255.255.254"), "127.255.255.254").isLoopback(), "127/8 loopback");
+    assert.isFalse(assert.isOk(parse("128.0.0.1"), "128.0.0.1").isLoopback(), "128.0.0.1 not loopback");
+    assert.isFalse(assert.isOk(parse("0.0.0.0"), "0.0.0.0").isLoopback(), "0.0.0.0 not loopback");
+
+    assert.isTrue(assert.isOk(parse("::1"), "::1").isLoopback(), "::1 loopback");
+    assert.isFalse(assert.isOk(parse("::"), "::").isLoopback(), ":: not loopback");
+    assert.isFalse(assert.isOk(parse("::2"), "::2").isLoopback(), "::2 not loopback");
+    assert.isFalse(assert.isOk(parse("1::1"), "1::1").isLoopback(), "1::1 not loopback");
+}
+
+@test
+func test_is_private() {
+    // RFC 1918 ranges
+    assert.isTrue(assert.isOk(parse("10.0.0.1"), "10.0.0.1").isPrivate(), "10/8 private");
+    assert.isTrue(assert.isOk(parse("10.255.255.255"), "10.255.255.255").isPrivate(), "10.255.255.255 private");
+    assert.isTrue(assert.isOk(parse("172.16.0.1"), "172.16.0.1").isPrivate(), "172.16/12 lower bound");
+    assert.isTrue(assert.isOk(parse("172.31.255.255"), "172.31.255.255").isPrivate(), "172.16/12 upper bound");
+    assert.isFalse(assert.isOk(parse("172.15.255.255"), "172.15.255.255").isPrivate(), "172.15 not private");
+    assert.isFalse(assert.isOk(parse("172.32.0.1"), "172.32.0.1").isPrivate(), "172.32 not private");
+    assert.isTrue(assert.isOk(parse("192.168.0.0"), "192.168.0.0").isPrivate(), "192.168/16 private");
+    assert.isFalse(assert.isOk(parse("192.169.0.1"), "192.169.0.1").isPrivate(), "192.169 not private");
+    assert.isFalse(assert.isOk(parse("8.8.8.8"), "8.8.8.8").isPrivate(), "8.8.8.8 public");
+    assert.isFalse(assert.isOk(parse("127.0.0.1"), "127.0.0.1").isPrivate(), "127.0.0.1 not private");
+
+    // RFC 4193 unique-local IPv6 fc00::/7
+    assert.isTrue(assert.isOk(parse("fc00::1"), "fc00::1").isPrivate(), "fc00::1 private");
+    assert.isTrue(assert.isOk(parse("fdff:ffff::1"), "fdff::1").isPrivate(), "fdff::1 private");
+    assert.isFalse(assert.isOk(parse("fbff::1"), "fbff::1").isPrivate(), "fbff::1 not private");
+    assert.isFalse(assert.isOk(parse("fe00::1"), "fe00::1").isPrivate(), "fe00::1 not private");
+    assert.isFalse(assert.isOk(parse("2001:db8::1"), "2001:db8::1").isPrivate(), "2001:db8::1 not private");
+}
+
+@test
+func test_cidr_ipv4_contains_and_boundaries() {
+    let n24 = assert.isOk(parseNet("192.168.1.0/24"), "parse /24");
+    assert.eqI64(cast!(i64)(n24.prefix_len), 24i64, "prefix_len 24");
+    assert.isTrue(n24.contains(assert.isOk(parse("192.168.1.0"), "net base")), "contains .0");
+    assert.isTrue(n24.contains(assert.isOk(parse("192.168.1.255"), "broadcast")), "contains .255");
+    assert.isFalse(n24.contains(assert.isOk(parse("192.168.2.0"), "outside")), "excludes 1.2.0");
+
+    // /0 matches every IPv4, never IPv6
+    let n0 = assert.isOk(parseNet("0.0.0.0/0"), "parse /0");
+    assert.isTrue(n0.contains(assert.isOk(parse("1.2.3.4"), "any v4")), "/0 contains 1.2.3.4");
+    assert.isTrue(n0.contains(assert.isOk(parse("255.255.255.255"), "max v4")), "/0 contains 255.255.255.255");
+    assert.isFalse(n0.contains(assert.isOk(parse("::1"), "v6")), "v4 /0 excludes v6");
+
+    // /32 matches exact host only
+    let n32 = assert.isOk(parseNet("10.1.2.3/32"), "parse /32");
+    assert.isTrue(n32.contains(assert.isOk(parse("10.1.2.3"), "exact")), "/32 contains exact");
+    assert.isFalse(n32.contains(assert.isOk(parse("10.1.2.4"), "neighbor")), "/32 excludes neighbor");
+
+    // Non-byte-aligned prefix /12
+    let n12 = assert.isOk(parseNet("172.16.0.0/12"), "parse /12");
+    assert.isTrue(n12.contains(assert.isOk(parse("172.31.255.255"), "in /12")), "in /12");
+    assert.isFalse(n12.contains(assert.isOk(parse("172.32.0.0"), "out /12")), "out /12");
+}
+
+@test
+func test_cidr_ipv6_contains_and_boundaries() {
+    let n32 = assert.isOk(parseNet("2001:db8::/32"), "parse v6 /32");
+    assert.eqI64(cast!(i64)(n32.prefix_len), 32i64, "prefix_len 32");
+    assert.isTrue(n32.contains(assert.isOk(parse("2001:db8::1"), "in v6 /32")), "contains 2001:db8::1");
+    assert.isTrue(n32.contains(assert.isOk(parse("2001:db8:ffff::ffff"), "in v6 /32 hi")), "contains hi");
+    assert.isFalse(n32.contains(assert.isOk(parse("2001:db9::1"), "out v6 /32")), "excludes 2001:db9::1");
+    assert.isFalse(n32.contains(assert.isOk(parse("127.0.0.1"), "v4")), "v6 net excludes v4");
+
+    // /0 matches all IPv6
+    let n0 = assert.isOk(parseNet("::/0"), "parse v6 /0");
+    assert.isTrue(n0.contains(assert.isOk(parse("ffff::1"), "any v6")), "v6 /0 contains all v6");
+    assert.isFalse(n0.contains(assert.isOk(parse("0.0.0.0"), "v4")), "v6 /0 excludes v4");
+
+    // /128 exact match
+    let n128 = assert.isOk(parseNet("::1/128"), "parse v6 /128");
+    assert.isTrue(n128.contains(assert.isOk(parse("::1"), "::1")), "/128 contains ::1");
+    assert.isFalse(n128.contains(assert.isOk(parse("::2"), "::2")), "/128 excludes ::2");
+
+    // Non-16-bit-aligned prefix /7 (fc00::/7)
+    let n7 = assert.isOk(parseNet("fc00::/7"), "parse v6 /7");
+    assert.isTrue(n7.contains(assert.isOk(parse("fd12:3456::1"), "in /7")), "fd12 in fc00::/7");
+    assert.isFalse(n7.contains(assert.isOk(parse("fe80::1"), "out /7")), "fe80 not in fc00::/7");
+}
+
+@test
+func test_parse_net_errors() {
+    assert.isTrue(isInvalidPrefix(assert.isErr(parseNet("192.168.1.0"), "missing slash")), "missing slash");
+    assert.isTrue(isInvalidPrefix(assert.isErr(parseNet("192.168.1.0/33"), "v4 > 32")), "v4 prefix 33");
+    assert.isTrue(isInvalidPrefix(assert.isErr(parseNet("::/129"), "v6 > 128")), "v6 prefix 129");
+    assert.isTrue(isInvalidPrefix(assert.isErr(parseNet("10.0.0.0/"), "empty prefix")), "empty prefix");
+    assert.isTrue(isInvalidPrefix(assert.isErr(parseNet("10.0.0.0/abc"), "non-numeric prefix")), "non-numeric prefix");
+    assert.isTrue(isInvalidAddr(assert.isErr(parseNet("999.0.0.0/8"), "bad addr")), "bad addr in CIDR");
+}
+
+@test
+func test_format_into_and_buffer_too_small() {
+    let a4 = assert.isOk(parse("192.168.100.200"), "parse v4");
+    var ok_buf: [15]u8 = [0u8; 15];
+    let n4 = assert.isOk(a4.formatInto(ok_buf), "exact-size v4 buffer");
+    assert.eqUsize(n4, 15usize, "v4 formatted len 15");
+    assert.eqStr(String.fromUtf8(ok_buf[0usize..n4]).orPanic("utf8"), "192.168.100.200", "v4 buffer content");
+
+    var small4: [14]u8 = [0u8; 14];
+    let e4 = assert.isErr(a4.formatInto(small4), "too-small v4 buffer");
+    assert.isTrue(isBufferTooSmall(e4), "v4 BufferTooSmall");
+
+    let a6 = assert.isOk(parse("::1"), "parse v6");
+    var ok6: [15]u8 = [0u8; 15];
+    let n6 = assert.isOk(a6.formatInto(ok6), "exact-size v6 buffer");
+    assert.eqUsize(n6, 15usize, "v6 formatted len 15");
+    assert.eqStr(String.fromUtf8(ok6[0usize..n6]).orPanic("utf8"), "0:0:0:0:0:0:0:1", "v6 buffer content");
+
+    var small6: [5]u8 = [0u8; 5];
+    let e6 = assert.isErr(a6.formatInto(small6), "too-small v6 buffer");
+    assert.isTrue(isBufferTooSmall(e6), "v6 BufferTooSmall");
+}
+
+@test
+func test_socket_addr_struct_and_error_variants() {
+    let sa4 = SocketAddr { ip: Addr.V4(v4(127u8, 0u8, 0u8, 1u8)), port: 8080u16 };
+    assert.eqI64(cast!(i64)(sa4.port), 8080i64, "SocketAddr v4 port");
+    assert.eqStr(sa4.ip.format(), "127.0.0.1", "SocketAddr v4 ip");
+
+    let sa6 = SocketAddr { ip: assert.isOk(parse("::1"), "::1"), port: 443u16 };
+    assert.eqI64(cast!(i64)(sa6.port), 443i64, "SocketAddr v6 port");
+    assert.isTrue(sa6.ip.isLoopback(), "SocketAddr v6 loopback");
+
+    // Touch all Error variants
+    let errs: [4]Error = [Error.InvalidAddr, Error.InvalidPort, Error.InvalidPrefix, Error.BufferTooSmall];
+    var port_seen = false;
+    match errs[1usize] {
+        Error.InvalidPort => { port_seen = true; }
+        _ => {}
+    }
+    assert.isTrue(port_seen, "Error.InvalidPort variant");
+}

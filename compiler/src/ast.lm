@@ -1,0 +1,425 @@
+// Arena-indexed Copy AST representation for the self-hosted Lumen compiler.
+
+import common.{Span, StrId, SliceRange, emptyRange};
+import token.{Comment};
+
+// Parameter modes
+pub const MODE_COPY: i32 = 0;
+pub const MODE_IN: i32 = 1;
+pub const MODE_INOUT: i32 = 2;
+pub const MODE_OWN: i32 = 3;
+
+// TypeExpr kinds
+pub const TYEXPR_PATH: i32 = 1;
+pub const TYEXPR_ARRAY: i32 = 2;
+pub const TYEXPR_SLICE: i32 = 3;
+pub const TYEXPR_PTR: i32 = 4;
+pub const TYEXPR_FUNC: i32 = 5;
+pub const TYEXPR_TUPLE: i32 = 6;
+
+// Pattern kinds
+pub const PAT_WILDCARD: i32 = 1;
+pub const PAT_LIT: i32 = 2;
+pub const PAT_IDENT: i32 = 3;
+pub const PAT_VARIANT: i32 = 4;
+pub const PAT_STRUCT: i32 = 5;
+pub const PAT_TUPLE: i32 = 6;
+
+// Expr kinds
+pub const EXPR_INT: i32 = 1;
+pub const EXPR_FLOAT: i32 = 2;
+pub const EXPR_BOOL: i32 = 3;
+pub const EXPR_CHAR: i32 = 4;
+pub const EXPR_STRING: i32 = 5;
+pub const EXPR_CSTRING: i32 = 6;
+pub const EXPR_IDENT: i32 = 7;
+pub const EXPR_SELF: i32 = 8;
+pub const EXPR_TUPLE: i32 = 9;
+pub const EXPR_ARRAY_LIT: i32 = 10;
+pub const EXPR_ARRAY_REPEAT: i32 = 11;
+pub const EXPR_STRUCT_LIT: i32 = 12;
+pub const EXPR_CLOSURE: i32 = 13;
+pub const EXPR_UNSAFE: i32 = 14;
+pub const EXPR_MATCH: i32 = 15;
+pub const EXPR_UNARY: i32 = 16;
+pub const EXPR_BINARY: i32 = 17;
+pub const EXPR_RANGE: i32 = 18;
+pub const EXPR_FIELD: i32 = 19;
+pub const EXPR_INDEX: i32 = 20;
+pub const EXPR_SLICE: i32 = 21;
+pub const EXPR_CALL: i32 = 22;
+pub const EXPR_GENERIC_INST: i32 = 23;
+pub const EXPR_TRY: i32 = 24;
+
+// Unary ops
+pub const UOP_NEG: i32 = 1;
+pub const UOP_NOT: i32 = 2;
+pub const UOP_BITNOT: i32 = 3;
+pub const UOP_DEREF: i32 = 4;
+
+// Binary ops
+pub const BOP_ADD: i32 = 1;
+pub const BOP_SUB: i32 = 2;
+pub const BOP_MUL: i32 = 3;
+pub const BOP_DIV: i32 = 4;
+pub const BOP_REM: i32 = 5;
+pub const BOP_WRAP_ADD: i32 = 6;
+pub const BOP_WRAP_SUB: i32 = 7;
+pub const BOP_WRAP_MUL: i32 = 8;
+pub const BOP_SHL: i32 = 9;
+pub const BOP_SHR: i32 = 10;
+pub const BOP_BITAND: i32 = 11;
+pub const BOP_BITXOR: i32 = 12;
+pub const BOP_BITOR: i32 = 13;
+pub const BOP_EQ: i32 = 14;
+pub const BOP_NEQ: i32 = 15;
+pub const BOP_LT: i32 = 16;
+pub const BOP_LE: i32 = 17;
+pub const BOP_GT: i32 = 18;
+pub const BOP_GE: i32 = 19;
+pub const BOP_AND: i32 = 20;
+pub const BOP_OR: i32 = 21;
+
+// Assign ops
+pub const AOP_ASSIGN: i32 = 0;
+pub const AOP_ADD: i32 = 1;
+pub const AOP_SUB: i32 = 2;
+pub const AOP_MUL: i32 = 3;
+pub const AOP_DIV: i32 = 4;
+pub const AOP_REM: i32 = 5;
+pub const AOP_WRAP_ADD: i32 = 6;
+pub const AOP_WRAP_SUB: i32 = 7;
+pub const AOP_WRAP_MUL: i32 = 8;
+pub const AOP_BITAND: i32 = 9;
+pub const AOP_BITOR: i32 = 10;
+pub const AOP_BITXOR: i32 = 11;
+pub const AOP_SHL: i32 = 12;
+pub const AOP_SHR: i32 = 13;
+
+// Stmt kinds
+pub const STMT_BLOCK: i32 = 1;
+pub const STMT_LET: i32 = 2;
+pub const STMT_EXPR: i32 = 3;
+pub const STMT_ASSIGN: i32 = 4;
+pub const STMT_RETURN: i32 = 5;
+pub const STMT_BREAK: i32 = 6;
+pub const STMT_CONTINUE: i32 = 7;
+pub const STMT_IF: i32 = 8;
+pub const STMT_MATCH: i32 = 9;
+pub const STMT_WHILE: i32 = 10;
+pub const STMT_FOR: i32 = 11;
+pub const STMT_SCOPE: i32 = 12;
+pub const STMT_SPAWN: i32 = 13;
+pub const STMT_UNSAFE: i32 = 14;
+
+// Decl kinds
+pub const DECL_FUNC: i32 = 1;
+pub const DECL_STRUCT: i32 = 2;
+pub const DECL_ENUM: i32 = 3;
+pub const DECL_INTERFACE: i32 = 4;
+pub const DECL_IMPL: i32 = 5;
+pub const DECL_TYPE_ALIAS: i32 = 6;
+pub const DECL_CONST: i32 = 7;
+pub const DECL_EXTERN: i32 = 8;
+
+// Call kinds (filled by sema)
+pub const CALL_NORMAL: i32 = 0;
+pub const CALL_UFCS: i32 = 1;
+pub const CALL_ENUM_VARIANT: i32 = 2;
+pub const CALL_CAST: i32 = 3;
+pub const CALL_PANIC: i32 = 4;
+pub const CALL_DISPOSE: i32 = 5;
+pub const CALL_BUILTIN_STATIC: i32 = 6;
+pub const CALL_BUILTIN_METHOD: i32 = 7;
+pub const CALL_CHANNEL: i32 = 8;
+pub const CALL_FMT_BUILTIN: i32 = 9;
+pub const CALL_FN_PTR: i32 = 10;
+pub const CALL_IFACE_METHOD: i32 = 11;
+
+pub struct AttrArg {
+    pub name_id: StrId,
+    pub has_val: bool,
+    pub val_kind: i32,
+    pub val_str: StrId,
+    pub val_int: u64,
+    pub span: Span,
+}
+
+pub struct Attr {
+    pub name_id: StrId,
+    pub args: SliceRange, // indices into ast.attr_args
+    pub span: Span,
+}
+
+pub struct TypeExpr {
+    pub kind: i32,
+    pub span: Span,
+    pub is_flag: bool,      // is_self_ty (PATH) or is_mut (PTR)
+    pub segs: SliceRange,   // StrIds in ints (PATH)
+    pub targs: SliceRange,  // TypeExprIds in ints (PATH/TUPLE) or Param indices in params (FUNC)
+    pub child: i32,         // elem TypeExprId (ARRAY/SLICE/PTR) or ret TypeExprId (FUNC)
+    pub len_expr: i32,      // ExprId (ARRAY)
+}
+
+pub struct GenericParam {
+    pub name_id: StrId,
+    pub bounds: SliceRange, // TypeExprIds in ints
+    pub span: Span,
+}
+
+pub struct Param {
+    pub name_id: StrId,
+    pub is_self: bool,
+    pub mode: i32,
+    pub type_expr: i32,     // TypeExprId
+    pub resolved_ty: i32,   // TypeId (sema)
+    pub sym_id: i32,        // SymId (sema)
+    pub span: Span,
+}
+
+pub struct FieldPat {
+    pub name_id: StrId,
+    pub pat_id: i32,        // -1 if shorthand
+    pub span: Span,
+}
+
+pub struct Pat {
+    pub kind: i32,
+    pub span: Span,
+    pub resolved_ty: i32,
+    pub resolved_sym: i32,
+    pub variant_idx: i32,
+    pub is_enum_unit: bool,
+    pub lit_kind: i32,
+    pub lit_neg: bool,
+    pub lit_int: u64,
+    pub lit_overflow: bool,
+    pub lit_suffix: i32,
+    pub lit_float: f64,
+    pub lit_char: u32,
+    pub text_id: StrId,     // PAT_IDENT name or PAT_LIT string
+    pub segs: SliceRange,   // StrIds in ints (PAT_VARIANT / PAT_STRUCT)
+    pub children: SliceRange, // PatIds in ints (VARIANT/TUPLE) or FieldPat indices (STRUCT)
+    pub has_rest: bool,
+}
+
+pub struct FieldInit {
+    pub name_id: StrId,
+    pub val_expr: i32,
+    pub span: Span,
+}
+
+pub struct MatchExprArm {
+    pub pat_id: i32,
+    pub body_expr: i32,
+    pub span: Span,
+}
+
+pub struct MatchStmtArm {
+    pub pat_id: i32,
+    pub body_stmt: i32,
+    pub span: Span,
+}
+
+pub struct ClosureCapture {
+    pub var_sym: i32,
+    pub mode: i32,
+}
+
+pub struct Expr {
+    pub kind: i32,
+    pub span: Span,
+    // Semantic annotations
+    pub resolved_ty: i32,
+    pub resolved_sym: i32,
+    pub inferred_targs: SliceRange, // TypeIds in sema/ast ints
+    pub call_kind: i32,
+    pub builtin_name: StrId,
+    pub variant_idx: i32,
+    pub field_idx: i32,
+    pub is_lvalue: bool,
+    pub is_mut_place: bool,
+    // Payload
+    pub op: i32,
+    pub suffix: i32,
+    pub flag: bool,          // bool_lit, int_overflow, has_mut_capture
+    pub int_val: u64,
+    pub float_val: f64,
+    pub char_val: u32,
+    pub text_id: StrId,      // ident / str_lit / field name
+    pub a: i32,              // lhs / operand / base / callee / scrutinee / ret_te / val
+    pub b: i32,              // rhs / index / count / body_stmt / ufcs_recv / ret_ty
+    pub list1: SliceRange,   // elems / args / segs / params / arms
+    pub list2: SliceRange,   // targs / field_inits / arg_modes / captures
+    pub extra_id: i32,       // closure_id
+    pub extra_ty: i32,       // closure ret_ty
+}
+
+pub struct Stmt {
+    pub kind: i32,
+    pub span: Span,
+    pub flag: bool,          // is_var (LET), is_range_loop (FOR)
+    pub op: i32,             // AssignOp (ASSIGN)
+    pub a: i32,              // pat / expr / target / cond / scrutinee / body
+    pub b: i32,              // type_expr / rhs / then_blk / iter / body (WHILE)
+    pub c: i32,              // init / else_s / body (FOR)
+    pub d: i32,              // resolved_ty (LET) / each_fn (FOR) / spawn_id (SPAWN)
+    pub e: i32,              // elem_ty (FOR)
+    pub list1: SliceRange,   // stmts (BLOCK) / arms (MATCH) / captures (SPAWN)
+}
+
+pub struct ImportDecl {
+    pub path: SliceRange,    // StrIds in ints
+    pub items: SliceRange,   // StrIds in ints (count == 0 => module import)
+    pub span: Span,
+}
+
+pub struct FieldDecl {
+    pub is_pub: bool,
+    pub name_id: StrId,
+    pub type_expr: i32,
+    pub span: Span,
+}
+
+pub struct VariantDecl {
+    pub name_id: StrId,
+    pub payloads: SliceRange, // TypeExprIds in ints
+    pub span: Span,
+}
+
+pub struct FnSig {
+    pub name_id: StrId,
+    pub generics: SliceRange, // GenericParam indices
+    pub params: SliceRange,   // Param indices
+    pub ret_type: i32,        // TypeExprId (-1 => void)
+    pub span: Span,
+}
+
+pub struct Decl {
+    pub kind: i32,
+    pub span: Span,
+    pub is_pub: bool,
+    pub layout_c: bool,
+    pub is_flag: bool,        // is_export_c (FUNC) / is_unsafe (IMPL)
+    pub name_id: StrId,
+    pub abi_id: StrId,
+    pub owner_mod: i32,       // ModId
+    pub sym_id: i32,          // SymId
+    pub attrs: SliceRange,    // Attr indices
+    pub generics: SliceRange, // GenericParam indices
+    pub list1: SliceRange,    // fields / variants / methods / ifaces / ext sigs
+    pub list2: SliceRange,    // ifaces (STRUCT) / ext syms (EXTERN)
+    pub a: i32,               // sig_id (FUNC) / iface_te (IMPL) / target_te (TYPE_ALIAS) / type_te (CONST)
+    pub b: i32,               // body_stmt (FUNC) / target_te (IMPL) / init_expr (CONST)
+}
+
+pub struct AstMod {
+    pub name_id: StrId,
+    pub file_id: i32,
+    pub is_builtin_ns: bool,
+    pub imports: SliceRange,  // ImportDecl indices
+    pub decls: SliceRange,    // DeclId indices in ints
+    pub comments: SliceRange, // Comment indices in ast.comments
+}
+
+pub struct AstStore {
+    pub texprs: List!(TypeExpr),
+    pub pats: List!(Pat),
+    pub exprs: List!(Expr),
+    pub stmts: List!(Stmt),
+    pub decls: List!(Decl),
+    pub imports: List!(ImportDecl),
+    pub params: List!(Param),
+    pub gparams: List!(GenericParam),
+    pub fields: List!(FieldDecl),
+    pub variants: List!(VariantDecl),
+    pub field_inits: List!(FieldInit),
+    pub field_pats: List!(FieldPat),
+    pub match_expr_arms: List!(MatchExprArm),
+    pub match_stmt_arms: List!(MatchStmtArm),
+    pub attrs: List!(Attr),
+    pub attr_args: List!(AttrArg),
+    pub fn_sigs: List!(FnSig),
+    pub captures: List!(ClosureCapture),
+    pub comments: List!(Comment),
+    pub ints: List!(i32),
+    pub mods: List!(AstMod),
+}
+
+pub func astStoreNew() -> AstStore {
+    return AstStore {
+        texprs: List.new!(TypeExpr)(),
+        pats: List.new!(Pat)(),
+        exprs: List.new!(Expr)(),
+        stmts: List.new!(Stmt)(),
+        decls: List.new!(Decl)(),
+        imports: List.new!(ImportDecl)(),
+        params: List.new!(Param)(),
+        gparams: List.new!(GenericParam)(),
+        fields: List.new!(FieldDecl)(),
+        variants: List.new!(VariantDecl)(),
+        field_inits: List.new!(FieldInit)(),
+        field_pats: List.new!(FieldPat)(),
+        match_expr_arms: List.new!(MatchExprArm)(),
+        match_stmt_arms: List.new!(MatchStmtArm)(),
+        attrs: List.new!(Attr)(),
+        attr_args: List.new!(AttrArg)(),
+        fn_sigs: List.new!(FnSig)(),
+        captures: List.new!(ClosureCapture)(),
+        comments: List.new!(Comment)(),
+        ints: List.new!(i32)(),
+        mods: List.new!(AstMod)(),
+    };
+}
+
+pub func pushIntList(ast: inout AstStore, tmp: in List!(i32)) -> SliceRange {
+    let start = cast!(i32)(ast.ints.len());
+    let cnt = cast!(i32)(tmp.len());
+    for i in 0usize..tmp.len() {
+        ast.ints.push(tmp[i]);
+    }
+    return SliceRange { start: start, count: cnt };
+}
+
+pub func exprZero(kind: i32, sp: Span) -> Expr {
+    return Expr {
+        kind: kind, span: sp,
+        resolved_ty: -1, resolved_sym: -1, inferred_targs: emptyRange(),
+        call_kind: CALL_NORMAL, builtin_name: 0, variant_idx: -1, field_idx: -1,
+        is_lvalue: false, is_mut_place: false,
+        op: 0, suffix: 0, flag: false, int_val: 0u64, float_val: 0.0, char_val: 0u32,
+        text_id: 0, a: -1, b: -1, list1: emptyRange(), list2: emptyRange(), extra_id: 0, extra_ty: -1,
+    };
+}
+
+pub func stmtZero(kind: i32, sp: Span) -> Stmt {
+    return Stmt {
+        kind: kind, span: sp, flag: false, op: 0,
+        a: -1, b: -1, c: -1, d: -1, e: -1, list1: emptyRange(),
+    };
+}
+
+pub func patZero(kind: i32, sp: Span) -> Pat {
+    return Pat {
+        kind: kind, span: sp,
+        resolved_ty: -1, resolved_sym: -1, variant_idx: -1, is_enum_unit: false,
+        lit_kind: 0, lit_neg: false, lit_int: 0u64, lit_overflow: false, lit_suffix: 0, lit_float: 0.0, lit_char: 0u32,
+        text_id: 0, segs: emptyRange(), children: emptyRange(), has_rest: false,
+    };
+}
+
+pub func texprZero(kind: i32, sp: Span) -> TypeExpr {
+    return TypeExpr {
+        kind: kind, span: sp, is_flag: false,
+        segs: emptyRange(), targs: emptyRange(), child: -1, len_expr: -1,
+    };
+}
+
+pub func declZero(kind: i32, sp: Span) -> Decl {
+    return Decl {
+        kind: kind, span: sp, is_pub: false, layout_c: false, is_flag: false,
+        name_id: 0, abi_id: 0, owner_mod: -1, sym_id: -1,
+        attrs: emptyRange(), generics: emptyRange(), list1: emptyRange(), list2: emptyRange(),
+        a: -1, b: -1,
+    };
+}

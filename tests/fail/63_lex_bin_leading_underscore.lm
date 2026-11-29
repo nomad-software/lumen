@@ -1,0 +1,5 @@
+// EXPECT_ERROR: expected
+func main() {
+    let x = 0b_1010;
+    let _ = x;
+}

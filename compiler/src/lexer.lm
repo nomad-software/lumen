@@ -1,0 +1,743 @@
+// UTF-8 Lexer for Lumen (31 keywords, // line comments only, numeric suffixes, escapes).
+
+import common.{Span, StrPool, DiagList, intern, storeRawStr, diagError};
+import token.{
+    Token, Comment, tokenZero,
+    TOK_EOF, TOK_ERROR, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
+    TOK_KW_FUNC, TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_INTERFACE, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST,
+    TOK_KW_LET, TOK_KW_VAR, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
+    TOK_KW_FOR, TOK_KW_IN, TOK_KW_BREAK, TOK_KW_CONTINUE, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
+    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_EXTERN, TOK_KW_EXPORT, TOK_KW_TRUE, TOK_KW_FALSE,
+    TOK_KW_SELF, TOK_KW_SELF_TY,
+    TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMI,
+    TOK_COLON, TOK_DOT, TOK_DOTDOT, TOK_AT, TOK_ARROW, TOK_FAT_ARROW, TOK_QUESTION,
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_PLUS_PCT, TOK_MINUS_PCT, TOK_STAR_PCT,
+    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE, TOK_SHL, TOK_SHR, TOK_BANG, TOK_ANDAND, TOK_OROR,
+    TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
+    TOK_EQ, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_PERCENT_EQ,
+    TOK_PLUS_PCT_EQ, TOK_MINUS_PCT_EQ, TOK_STAR_PCT_EQ,
+    TOK_AMP_EQ, TOK_PIPE_EQ, TOK_CARET_EQ, TOK_SHL_EQ, TOK_SHR_EQ,
+    SUF_NONE, SUF_I8, SUF_I16, SUF_I32, SUF_I64, SUF_ISIZE,
+    SUF_U8, SUF_U16, SUF_U32, SUF_U64, SUF_USIZE, SUF_F32, SUF_F64
+};
+import std.parse;
+
+struct LexState {
+    file_id: i32,
+    pos: usize,
+    line: i32,
+    col: i32,
+}
+
+func peekByte(bs: in [u8], pos: usize, off: usize) -> u8 {
+    let idx = pos + off;
+    if idx >= bs.len() {
+        return 0u8;
+    }
+    return bs[idx];
+}
+
+func advanceByte(st: inout LexState, bs: in [u8]) -> u8 {
+    if st.pos >= bs.len() {
+        return 0u8;
+    }
+    let c = bs[st.pos];
+    st.pos += 1usize;
+    if c == 10u8 {
+        st.line += 1;
+        st.col = 1;
+    } else {
+        st.col += 1;
+    }
+    return c;
+}
+
+func isIdentStart(c: u8) -> bool {
+    return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8;
+}
+
+func isDigit(c: u8) -> bool {
+    return c >= 48u8 && c <= 57u8;
+}
+
+func isIdentCont(c: u8) -> bool {
+    return isIdentStart(c) || isDigit(c);
+}
+
+func isHexDigit(c: u8) -> bool {
+    return isDigit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8);
+}
+
+func hexDigitVal(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 { return cast!(u64)(c - 48u8); }
+    if c >= 97u8 && c <= 102u8 { return cast!(u64)(10u8 + (c - 97u8)); }
+    return cast!(u64)(10u8 + (c - 65u8));
+}
+
+func lookupKeyword(s: in str) -> i32 {
+    if s == "_" { return TOK_UNDERSCORE; }
+    if s == "func" { return TOK_KW_FUNC; }
+    if s == "struct" { return TOK_KW_STRUCT; }
+    if s == "enum" { return TOK_KW_ENUM; }
+    if s == "interface" { return TOK_KW_INTERFACE; }
+    if s == "impl" { return TOK_KW_IMPL; }
+    if s == "type" { return TOK_KW_TYPE; }
+    if s == "const" { return TOK_KW_CONST; }
+    if s == "let" { return TOK_KW_LET; }
+    if s == "var" { return TOK_KW_VAR; }
+    if s == "import" { return TOK_KW_IMPORT; }
+    if s == "pub" { return TOK_KW_PUB; }
+    if s == "if" { return TOK_KW_IF; }
+    if s == "else" { return TOK_KW_ELSE; }
+    if s == "match" { return TOK_KW_MATCH; }
+    if s == "while" { return TOK_KW_WHILE; }
+    if s == "for" { return TOK_KW_FOR; }
+    if s == "in" { return TOK_KW_IN; }
+    if s == "break" { return TOK_KW_BREAK; }
+    if s == "continue" { return TOK_KW_CONTINUE; }
+    if s == "return" { return TOK_KW_RETURN; }
+    if s == "own" { return TOK_KW_OWN; }
+    if s == "inout" { return TOK_KW_INOUT; }
+    if s == "unsafe" { return TOK_KW_UNSAFE; }
+    if s == "scope" { return TOK_KW_SCOPE; }
+    if s == "spawn" { return TOK_KW_SPAWN; }
+    if s == "extern" { return TOK_KW_EXTERN; }
+    if s == "export" { return TOK_KW_EXPORT; }
+    if s == "true" { return TOK_KW_TRUE; }
+    if s == "false" { return TOK_KW_FALSE; }
+    if s == "self" { return TOK_KW_SELF; }
+    if s == "Self" { return TOK_KW_SELF_TY; }
+    return TOK_IDENT;
+}
+
+func parseIntSuffix(s: in str) -> i32 {
+    if s == "i8" { return SUF_I8; }
+    if s == "i16" { return SUF_I16; }
+    if s == "i32" { return SUF_I32; }
+    if s == "i64" { return SUF_I64; }
+    if s == "isize" { return SUF_ISIZE; }
+    if s == "u8" { return SUF_U8; }
+    if s == "u16" { return SUF_U16; }
+    if s == "u32" { return SUF_U32; }
+    if s == "u64" { return SUF_U64; }
+    if s == "usize" { return SUF_USIZE; }
+    return SUF_NONE;
+}
+
+func parseFloatSuffix(s: in str) -> i32 {
+    if s == "f32" { return SUF_F32; }
+    if s == "f64" { return SUF_F64; }
+    return SUF_NONE;
+}
+
+func decodeEscape(st: inout LexState, bs: in [u8], sp: Span, pool: inout StrPool, diags: inout DiagList) -> (bool, u32) {
+    if st.pos >= bs.len() || bs[st.pos] == 10u8 || bs[st.pos] == 13u8 {
+        diagError(diags, pool, sp, "unknown escape sequence");
+        return (false, 0u32);
+    }
+    let c = advanceByte(st, bs);
+    if c == 110u8 { return (true, 10u32); }  // \n
+    if c == 114u8 { return (true, 13u32); }  // \r
+    if c == 116u8 { return (true, 9u32); }   // \t
+    if c == 92u8  { return (true, 92u32); }  // \\
+    if c == 39u8  { return (true, 39u32); }  // \'
+    if c == 34u8  { return (true, 34u32); }  // \"
+    if c == 48u8  { return (true, 0u32); }   // \0
+    diagError(diags, pool, sp, "unknown escape sequence");
+    return (false, 0u32);
+}
+
+func decodeUtf8Scalar(st: inout LexState, bs: in [u8], sp: Span, pool: inout StrPool, diags: inout DiagList) -> (bool, u32) {
+    let b0 = advanceByte(st, bs);
+    if b0 < 128u8 {
+        return (true, cast!(u32)(b0));
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        if st.pos >= bs.len() || (bs[st.pos] & 0xC0u8) != 0x80u8 {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        let b1 = advanceByte(st, bs);
+        let cp = (cast!(u32)(b0 & 0x1Fu8) << 6u32) | cast!(u32)(b1 & 0x3Fu8);
+        if cp < 0x80u32 {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        return (true, cp);
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 {
+        if st.pos + 1usize >= bs.len() || (bs[st.pos] & 0xC0u8) != 0x80u8 || (bs[st.pos + 1usize] & 0xC0u8) != 0x80u8 {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        let b1 = advanceByte(st, bs);
+        let b2 = advanceByte(st, bs);
+        let cp = (cast!(u32)(b0 & 0x0Fu8) << 12u32) | (cast!(u32)(b1 & 0x3Fu8) << 6u32) | cast!(u32)(b2 & 0x3Fu8);
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        return (true, cp);
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 {
+        if st.pos + 2usize >= bs.len() || (bs[st.pos] & 0xC0u8) != 0x80u8 ||
+           (bs[st.pos + 1usize] & 0xC0u8) != 0x80u8 || (bs[st.pos + 2usize] & 0xC0u8) != 0x80u8 {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        let b1 = advanceByte(st, bs);
+        let b2 = advanceByte(st, bs);
+        let b3 = advanceByte(st, bs);
+        let cp = (cast!(u32)(b0 & 0x07u8) << 18u32) | (cast!(u32)(b1 & 0x3Fu8) << 12u32) |
+                 (cast!(u32)(b2 & 0x3Fu8) << 6u32) | cast!(u32)(b3 & 0x3Fu8);
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 {
+            diagError(diags, pool, sp, "invalid UTF-8 char");
+            return (false, 0u32);
+        }
+        return (true, cp);
+    }
+    diagError(diags, pool, sp, "invalid UTF-8 char");
+    return (false, 0u32);
+}
+
+func skipWsAndComments(st: inout LexState, src: in str, bs: in [u8], last_tok_line: i32,
+                         pool: inout StrPool, out_comments: inout List!(Comment)) {
+    while true {
+        while st.pos < bs.len() {
+            let c = bs[st.pos];
+            if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+                let _ = advanceByte(st, bs);
+            } else {
+                break;
+            }
+        }
+        if peekByte(bs, st.pos, 0usize) == 47u8 && peekByte(bs, st.pos, 1usize) == 47u8 {
+            let c_start = st.pos;
+            let c_line = st.line;
+            let c_col = st.col;
+            let _ = advanceByte(st, bs);
+            let _ = advanceByte(st, bs);
+            while st.pos < bs.len() && bs[st.pos] != 10u8 {
+                let _ = advanceByte(st, bs);
+            }
+            var c_end = st.pos;
+            if c_end > c_start && bs[c_end - 1usize] == 13u8 {
+                c_end -= 1usize;
+            }
+            let c_sp = Span {
+                file_id: st.file_id,
+                offset: cast!(i32)(c_start),
+                len: cast!(i32)(c_end - c_start),
+                line: c_line,
+                col: c_col,
+            };
+            let tid = storeRawStr(pool, String.from(src[c_start..c_end]));
+            out_comments.push(Comment {
+                text_id: tid,
+                span: c_sp,
+                is_trailing: (last_tok_line > 0 && c_line == last_tok_line),
+            });
+        } else {
+            break;
+        }
+    }
+}
+
+pub func lexFileWithComments(file_id: i32, src: in str, pool: inout StrPool, diags: inout DiagList,
+                             out_comments: inout List!(Comment)) -> List!(Token) {
+    return lexBytes(file_id, src, src.bytes(), pool, diags, out_comments);
+}
+
+pub func lexFile(file_id: i32, src: in str, pool: inout StrPool, diags: inout DiagList) -> List!(Token) {
+    var unused = List.new!(Comment)();
+    return lexBytes(file_id, src, src.bytes(), pool, diags, unused);
+}
+
+func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags: inout DiagList,
+              out_comments: inout List!(Comment)) -> List!(Token) {
+    var st = LexState { file_id: file_id, pos: 0usize, line: 1, col: 1 };
+    var out = List.new!(Token)();
+    var last_tok_line: i32 = 0;
+
+    while true {
+        if out.len() > 0usize {
+            last_tok_line = out[out.len() - 1usize].span.line;
+        }
+        skipWsAndComments(st, src, bs, last_tok_line, pool, out_comments);
+        let sp = Span {
+            file_id: file_id,
+            offset: cast!(i32)(st.pos),
+            len: 1,
+            line: st.line,
+            col: st.col,
+        };
+        if st.pos >= bs.len() {
+            var eof = tokenZero(TOK_EOF, sp);
+            eof.span.len = 0;
+            out.push(eof);
+            break;
+        }
+
+        let c = bs[st.pos];
+
+        // C string literal c"..."
+        if c == 99u8 && peekByte(bs, st.pos, 1usize) == 34u8 {
+            let start = st.pos;
+            let _ = advanceByte(st, bs);
+            let _ = advanceByte(st, bs);
+            var sbuf = String.new();
+            var closed = false;
+            while st.pos < bs.len() {
+                let ch = bs[st.pos];
+                if ch == 34u8 {
+                    let _ = advanceByte(st, bs);
+                    closed = true;
+                    break;
+                }
+                if ch == 10u8 || ch == 13u8 { break; }
+                if ch == 92u8 {
+                    let _ = advanceByte(st, bs);
+                    let (ok, cp) = decodeEscape(st, bs, sp, pool, diags);
+                    if ok {
+                        match char.fromU32(cp) {
+                            Some(cc) => { sbuf.push(cc); }
+                            None => {}
+                        }
+                    }
+                } else {
+                    let (ok, cp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
+                    if ok {
+                        match char.fromU32(cp) {
+                            Some(cc) => { sbuf.push(cc); }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if !closed {
+                diagError(diags, pool, sp, "unterminated C string literal");
+                out.push(tokenZero(TOK_ERROR, sp));
+            } else {
+                var tok = tokenZero(TOK_CSTRING, sp);
+                tok.text_id = storeRawStr(pool, sbuf);
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+            }
+            continue;
+        }
+
+        // Identifiers and keywords
+        if isIdentStart(c) {
+            let start = st.pos;
+            while st.pos < bs.len() && isIdentCont(bs[st.pos]) {
+                let _ = advanceByte(st, bs);
+            }
+            let k = lookupKeyword(src[start..st.pos]);
+            var tok = tokenZero(k, sp);
+            tok.text_id = intern(pool, src[start..st.pos]);
+            tok.span.len = cast!(i32)(st.pos - start);
+            out.push(tok);
+            continue;
+        }
+
+        // Numbers
+        if isDigit(c) {
+            let start = st.pos;
+            let p1 = peekByte(bs, st.pos, 1usize);
+            if c == 48u8 && (p1 == 120u8 || p1 == 88u8) {
+                let _ = advanceByte(st, bs);
+                let _ = advanceByte(st, bs);
+                var val: u64 = 0u64;
+                var ov = false;
+                var digits: usize = 0usize;
+                while st.pos < bs.len() {
+                    let ch = bs[st.pos];
+                    if isHexDigit(ch) {
+                        let d = hexDigitVal(ch);
+                        if val > (18446744073709551615u64 - d) / 16u64 { ov = true; }
+                        else { val = val * 16u64 + d; }
+                        digits += 1usize;
+                        let _ = advanceByte(st, bs);
+                    } else if ch == 95u8 && digits > 0usize {
+                        let _ = advanceByte(st, bs);
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0usize {
+                    diagError(diags, pool, sp, "hexadecimal literal requires at least one digit");
+                    out.push(tokenZero(TOK_ERROR, sp));
+                    continue;
+                }
+                var suf = SUF_NONE;
+                if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
+                    let s0 = st.pos;
+                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                    suf = parseIntSuffix(src[s0..st.pos]);
+                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid integer literal suffix"); }
+                }
+                var tok = tokenZero(TOK_INT, sp);
+                tok.int_val = val;
+                tok.int_overflow = ov;
+                tok.suffix = suf;
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+                continue;
+            }
+            if c == 48u8 && (p1 == 98u8 || p1 == 66u8) {
+                let _ = advanceByte(st, bs);
+                let _ = advanceByte(st, bs);
+                var val: u64 = 0u64;
+                var ov = false;
+                var digits: usize = 0usize;
+                while st.pos < bs.len() {
+                    let ch = bs[st.pos];
+                    if ch == 48u8 || ch == 49u8 {
+                        let d = cast!(u64)(ch - 48u8);
+                        if val > (18446744073709551615u64 - d) / 2u64 { ov = true; }
+                        else { val = val * 2u64 + d; }
+                        digits += 1usize;
+                        let _ = advanceByte(st, bs);
+                    } else if ch == 95u8 && digits > 0usize {
+                        let _ = advanceByte(st, bs);
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0usize {
+                    diagError(diags, pool, sp, "binary literal requires at least one digit");
+                    out.push(tokenZero(TOK_ERROR, sp));
+                    continue;
+                }
+                var suf = SUF_NONE;
+                if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
+                    let s0 = st.pos;
+                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                    suf = parseIntSuffix(src[s0..st.pos]);
+                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid integer literal suffix"); }
+                }
+                var tok = tokenZero(TOK_INT, sp);
+                tok.int_val = val;
+                tok.int_overflow = ov;
+                tok.suffix = suf;
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+                continue;
+            }
+
+            // Decimal int or float
+            var clean = String.new();
+            var ival: u64 = 0u64;
+            var ov = false;
+            var is_float = false;
+            while st.pos < bs.len() {
+                let ch = bs[st.pos];
+                if isDigit(ch) {
+                    let d = cast!(u64)(ch - 48u8);
+                    if ival > (18446744073709551615u64 - d) / 10u64 { ov = true; }
+                    else { ival = ival * 10u64 + d; }
+                    clean.push(cast!(char)(ch));
+                    let _ = advanceByte(st, bs);
+                } else if ch == 95u8 {
+                    let _ = advanceByte(st, bs);
+                } else {
+                    break;
+                }
+            }
+            if peekByte(bs, st.pos, 0usize) == 46u8 && isDigit(peekByte(bs, st.pos, 1usize)) {
+                is_float = true;
+                clean.push('.');
+                let _ = advanceByte(st, bs);
+                while st.pos < bs.len() {
+                    let ch = bs[st.pos];
+                    if isDigit(ch) {
+                        clean.push(cast!(char)(ch));
+                        let _ = advanceByte(st, bs);
+                    } else if ch == 95u8 {
+                        let _ = advanceByte(st, bs);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let ec = peekByte(bs, st.pos, 0usize);
+            if ec == 101u8 || ec == 69u8 {
+                is_float = true;
+                clean.push('e');
+                let _ = advanceByte(st, bs);
+                let sc = peekByte(bs, st.pos, 0usize);
+                if sc == 43u8 || sc == 45u8 {
+                    clean.push(cast!(char)(sc));
+                    let _ = advanceByte(st, bs);
+                }
+                var edig: usize = 0usize;
+                while st.pos < bs.len() {
+                    let ch = bs[st.pos];
+                    if isDigit(ch) {
+                        clean.push(cast!(char)(ch));
+                        edig += 1usize;
+                        let _ = advanceByte(st, bs);
+                    } else if ch == 95u8 && edig > 0usize {
+                        let _ = advanceByte(st, bs);
+                    } else {
+                        break;
+                    }
+                }
+                if edig == 0usize {
+                    diagError(diags, pool, sp, "float exponent requires at least one digit");
+                }
+            }
+            var suf = SUF_NONE;
+            if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
+                let s0 = st.pos;
+                while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                if is_float {
+                    suf = parseFloatSuffix(src[s0..st.pos]);
+                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid float literal suffix"); }
+                } else {
+                    suf = parseIntSuffix(src[s0..st.pos]);
+                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid integer literal suffix"); }
+                }
+            }
+            if is_float {
+                var tok = tokenZero(TOK_FLOAT, sp);
+                match parse.toF64(clean) {
+                    Ok(fv) => { tok.float_val = fv; }
+                    Err(_) => {
+                        diagError(diags, pool, sp, "invalid float literal");
+                        tok.float_val = 0.0;
+                    }
+                }
+                tok.suffix = suf;
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+            } else {
+                var tok = tokenZero(TOK_INT, sp);
+                tok.int_val = ival;
+                tok.int_overflow = ov;
+                tok.suffix = suf;
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+            }
+            continue;
+        }
+
+        // Char literal
+        if c == 39u8 {
+            let start = st.pos;
+            let _ = advanceByte(st, bs);
+            if st.pos >= bs.len() || bs[st.pos] == 10u8 || bs[st.pos] == 13u8 || bs[st.pos] == 39u8 {
+                if st.pos < bs.len() && bs[st.pos] == 39u8 {
+                    let _ = advanceByte(st, bs);
+                }
+                diagError(diags, pool, sp, "empty or unterminated char literal");
+                out.push(tokenZero(TOK_ERROR, sp));
+                continue;
+            }
+            var ok = false;
+            var cp: u32 = 0u32;
+            if bs[st.pos] == 92u8 {
+                let _ = advanceByte(st, bs);
+                let (eok, ecp) = decodeEscape(st, bs, sp, pool, diags);
+                ok = eok;
+                cp = ecp;
+            } else {
+                let (uok, ucp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
+                ok = uok;
+                cp = ucp;
+            }
+            if peekByte(bs, st.pos, 0usize) != 39u8 {
+                diagError(diags, pool, sp, "unterminated char literal");
+                while st.pos < bs.len() && bs[st.pos] != 39u8 && bs[st.pos] != 10u8 {
+                    let _ = advanceByte(st, bs);
+                }
+                if peekByte(bs, st.pos, 0usize) == 39u8 { let _ = advanceByte(st, bs); }
+                out.push(tokenZero(TOK_ERROR, sp));
+                continue;
+            }
+            let _ = advanceByte(st, bs);
+            var ck = TOK_ERROR;
+            if ok { ck = TOK_CHAR; }
+            var tok = tokenZero(ck, sp);
+            tok.char_val = cp;
+            tok.span.len = cast!(i32)(st.pos - start);
+            out.push(tok);
+            continue;
+        }
+
+        // String literal
+        if c == 34u8 {
+            let start = st.pos;
+            let _ = advanceByte(st, bs);
+            var sbuf = String.new();
+            var closed = false;
+            while st.pos < bs.len() {
+                let ch = bs[st.pos];
+                if ch == 34u8 {
+                    let _ = advanceByte(st, bs);
+                    closed = true;
+                    break;
+                }
+                if ch == 10u8 || ch == 13u8 { break; }
+                if ch == 92u8 {
+                    let _ = advanceByte(st, bs);
+                    let (ok, cp) = decodeEscape(st, bs, sp, pool, diags);
+                    if ok {
+                        match char.fromU32(cp) {
+                            Some(cc) => { sbuf.push(cc); }
+                            None => {}
+                        }
+                    }
+                } else {
+                    // Copy raw UTF-8 scalar cleanly
+                    let (ok, cp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
+                    if ok {
+                        match char.fromU32(cp) {
+                            Some(cc) => { sbuf.push(cc); }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if !closed {
+                diagError(diags, pool, sp, "unterminated string literal");
+                out.push(tokenZero(TOK_ERROR, sp));
+            } else {
+                var tok = tokenZero(TOK_STRING, sp);
+                tok.text_id = storeRawStr(pool, sbuf);
+                tok.span.len = cast!(i32)(st.pos - start);
+                out.push(tok);
+            }
+            continue;
+        }
+
+        // Punctuation & operators
+        let _ = advanceByte(st, bs);
+        var tok = tokenZero(TOK_ERROR, sp);
+        if c == 40u8 { tok.kind = TOK_LPAREN; }
+        else if c == 41u8 { tok.kind = TOK_RPAREN; }
+        else if c == 123u8 { tok.kind = TOK_LBRACE; }
+        else if c == 125u8 { tok.kind = TOK_RBRACE; }
+        else if c == 91u8 { tok.kind = TOK_LBRACKET; }
+        else if c == 93u8 { tok.kind = TOK_RBRACKET; }
+        else if c == 44u8 { tok.kind = TOK_COMMA; }
+        else if c == 59u8 { tok.kind = TOK_SEMI; }
+        else if c == 58u8 { tok.kind = TOK_COLON; }
+        else if c == 64u8 { tok.kind = TOK_AT; }
+        else if c == 63u8 { tok.kind = TOK_QUESTION; }
+        else if c == 126u8 { tok.kind = TOK_TILDE; }
+        else if c == 46u8 {
+            if peekByte(bs, st.pos, 0usize) == 46u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_DOTDOT; tok.span.len = 2;
+            } else { tok.kind = TOK_DOT; }
+        } else if c == 43u8 {
+            if peekByte(bs, st.pos, 0usize) == 37u8 && peekByte(bs, st.pos, 1usize) == 61u8 {
+                let _ = advanceByte(st, bs); let _ = advanceByte(st, bs);
+                tok.kind = TOK_PLUS_PCT_EQ; tok.span.len = 3;
+            } else if peekByte(bs, st.pos, 0usize) == 37u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_PLUS_PCT; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_PLUS_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_PLUS; }
+        } else if c == 45u8 {
+            if peekByte(bs, st.pos, 0usize) == 62u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_ARROW; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 37u8 && peekByte(bs, st.pos, 1usize) == 61u8 {
+                let _ = advanceByte(st, bs); let _ = advanceByte(st, bs);
+                tok.kind = TOK_MINUS_PCT_EQ; tok.span.len = 3;
+            } else if peekByte(bs, st.pos, 0usize) == 37u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_MINUS_PCT; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_MINUS_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_MINUS; }
+        } else if c == 42u8 {
+            if peekByte(bs, st.pos, 0usize) == 37u8 && peekByte(bs, st.pos, 1usize) == 61u8 {
+                let _ = advanceByte(st, bs); let _ = advanceByte(st, bs);
+                tok.kind = TOK_STAR_PCT_EQ; tok.span.len = 3;
+            } else if peekByte(bs, st.pos, 0usize) == 37u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_STAR_PCT; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_STAR_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_STAR; }
+        } else if c == 47u8 {
+            if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_SLASH_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_SLASH; }
+        } else if c == 37u8 {
+            if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_PERCENT_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_PERCENT; }
+        } else if c == 61u8 {
+            if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_EQEQ; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 62u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_FAT_ARROW; tok.span.len = 2;
+            } else { tok.kind = TOK_EQ; }
+        } else if c == 33u8 {
+            if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_NEQ; tok.span.len = 2;
+            } else { tok.kind = TOK_BANG; }
+        } else if c == 60u8 {
+            if peekByte(bs, st.pos, 0usize) == 60u8 && peekByte(bs, st.pos, 1usize) == 61u8 {
+                let _ = advanceByte(st, bs); let _ = advanceByte(st, bs);
+                tok.kind = TOK_SHL_EQ; tok.span.len = 3;
+            } else if peekByte(bs, st.pos, 0usize) == 60u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_SHL; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_LE; tok.span.len = 2;
+            } else { tok.kind = TOK_LT; }
+        } else if c == 62u8 {
+            if peekByte(bs, st.pos, 0usize) == 62u8 && peekByte(bs, st.pos, 1usize) == 61u8 {
+                let _ = advanceByte(st, bs); let _ = advanceByte(st, bs);
+                tok.kind = TOK_SHR_EQ; tok.span.len = 3;
+            } else if peekByte(bs, st.pos, 0usize) == 62u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_SHR; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_GE; tok.span.len = 2;
+            } else { tok.kind = TOK_GT; }
+        } else if c == 38u8 {
+            if peekByte(bs, st.pos, 0usize) == 38u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_ANDAND; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_AMP_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_AMP; }
+        } else if c == 124u8 {
+            if peekByte(bs, st.pos, 0usize) == 124u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_OROR; tok.span.len = 2;
+            } else if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_PIPE_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_PIPE; }
+        } else if c == 94u8 {
+            if peekByte(bs, st.pos, 0usize) == 61u8 {
+                let _ = advanceByte(st, bs);
+                tok.kind = TOK_CARET_EQ; tok.span.len = 2;
+            } else { tok.kind = TOK_CARET; }
+        } else {
+            diagError(diags, pool, sp, "unexpected character");
+        }
+        out.push(tok);
+    }
+
+    return out;
+}

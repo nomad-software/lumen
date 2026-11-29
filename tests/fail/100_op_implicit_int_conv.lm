@@ -1,0 +1,6 @@
+// EXPECT_ERROR: mismatch
+func main() {
+    let a: i32 = 1;
+    let b: i64 = a;
+    let _ = b;
+}

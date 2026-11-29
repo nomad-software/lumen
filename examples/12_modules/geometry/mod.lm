@@ -1,0 +1,37 @@
+// Directory module `geometry` (loaded via `examples/12_modules/geometry/mod.lm`).
+
+import std.math;
+
+// Public struct with a public field: constructible from other modules via `Circle { radius: ... }`.
+pub struct Circle {
+    pub radius: f64,
+}
+
+pub func area(self: in Circle) -> f64 {
+    return math.PI * self.radius * self.radius;
+}
+
+// Public struct with private fields: callers must go through `makeRect` to enforce invariants.
+pub struct Rect {
+    width: f64,
+    height: f64,
+}
+
+pub func makeRect(w: f64, h: f64) -> Rect {
+    return Rect {
+        width: clampNonNeg(w),
+        height: clampNonNeg(h),
+    };
+}
+
+pub func area(self: in Rect) -> f64 {
+    return self.width * self.height;
+}
+
+// Private helper (no `pub`): inaccessible outside `geometry`.
+func clampNonNeg(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0;
+    }
+    return v;
+}

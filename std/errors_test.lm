@@ -1,0 +1,86 @@
+// Unit tests for std.errors (Error interface, ErrorContext, wrap, wrapError, message, fmt.Format).
+
+import std.fmt;
+import std.testing.assert;
+
+struct CustomErr {
+    code: i32,
+    detail: String,
+}
+
+func message(self: in CustomErr) -> String {
+    return fmt.sprintf("E%d: %s", self.code, self.detail);
+}
+
+impl Error for CustomErr;
+
+struct CaptureWriter {
+    buf: String,
+    fail: bool,
+}
+
+func writeStr(self: inout CaptureWriter, s: in str) -> Result!(void, fmt.Error) {
+    if self.fail { return Err(fmt.Error.BufferTooSmall); }
+    self.buf.pushStr(s);
+    return Ok(());
+}
+
+impl fmt.Writer for CaptureWriter;
+
+@test
+func test_wrap_and_message() {
+    let e1 = wrap("open config", "file not found");
+    assert.eqStr(e1.context, "open config", "context field");
+    assert.eqStr(e1.cause, "file not found", "cause field");
+    assert.eqStr(e1.message(), "open config: file not found", "context + cause message");
+
+    // Empty cause omits ": "
+    let e2 = wrap("timeout reached", "");
+    assert.eqStr(e2.context, "timeout reached", "context field without cause");
+    assert.eqStr(e2.cause, "", "empty cause field");
+    assert.eqStr(e2.message(), "timeout reached", "message omits separator when cause is empty");
+
+    // Both empty
+    let e3 = wrap("", "");
+    assert.eqStr(e3.message(), "", "empty wrap -> empty message");
+}
+
+@test
+func test_wrap_error_with_custom_and_nested_errors() {
+    let root = CustomErr { code: 404, detail: String.from("missing key") };
+    let layer1 = wrapError!(CustomErr)("load user", root);
+    assert.eqStr(layer1.context, "load user", "layer1 context");
+    assert.eqStr(layer1.cause, "E404: missing key", "layer1 cause from CustomErr.message()");
+    assert.eqStr(layer1.message(), "load user: E404: missing key", "layer1 message");
+
+    // Nested wrapping of ErrorContext itself (implements Error)
+    let layer2 = wrapError!(ErrorContext)("handle request", layer1);
+    assert.eqStr(layer2.message(), "handle request: load user: E404: missing key", "nested ErrorContext chain");
+}
+
+func describeErr!(E: Error)(e: in E) -> String {
+    return e.message();
+}
+
+@test
+func test_format_interface_and_writer_error() {
+    let e = wrap("parse header", "invalid UTF-8");
+
+    // Generic Error interface dispatch on ErrorContext
+    assert.eqStr(describeErr!(ErrorContext)(e), "parse header: invalid UTF-8", "Error interface dispatch");
+
+    // Direct format call on CaptureWriter (Ok path)
+    var w = CaptureWriter { buf: String.new(), fail: false };
+    assert.isTrue(e.format(w).isOk(), "format succeeds on CaptureWriter");
+    assert.eqStr(w.buf, "parse header: invalid UTF-8", "formatted output matches message()");
+
+    // Empty cause formatting
+    let e_empty = wrap("solo error", "");
+    var w2 = CaptureWriter { buf: String.new(), fail: false };
+    assert.isTrue(e_empty.format(w2).isOk(), "format empty cause succeeds");
+    assert.eqStr(w2.buf, "solo error", "format empty cause omits separator");
+
+    // Via custom fmt.Writer (Err propagation)
+    var wf = CaptureWriter { buf: String.new(), fail: true };
+    assert.isTrue(e.format(wf).isErr(), "format propagates writer error");
+}

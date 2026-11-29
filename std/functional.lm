@@ -1,0 +1,104 @@
+// Predicate and comparator combinators, function composition, and explicit local memoization.
+// Combinator helpers are freestanding; `Memoizer` uses a heap-backed `List` cache.
+
+import std.cmp.{Eq, Ordering, reverse, then};
+import std.mem.{Clone};
+
+// Returns `x` unchanged.
+pub func identity!(T)(x: own T) -> T {
+    return x;
+}
+
+// Evaluates `pred(x)` and returns its logical negation (`!pred(x)`).
+pub func negate!(T)(x: in T, pred: inout func(in T) -> bool) -> bool {
+    return !pred(x);
+}
+
+// Returns `true` if both `p1(x)` and `p2(x)` evaluate to `true` (short-circuiting on `p1`).
+pub func both!(T)(x: in T, p1: inout func(in T) -> bool, p2: inout func(in T) -> bool) -> bool {
+    return p1(x) && p2(x);
+}
+
+// Returns `true` if either `p1(x)` or `p2(x)` evaluates to `true` (short-circuiting on `p1`).
+pub func either!(T)(x: in T, p1: inout func(in T) -> bool, p2: inout func(in T) -> bool) -> bool {
+    return p1(x) || p2(x);
+}
+
+// Compares `a` and `b` using `cmp_fn` and reverses the resulting `Ordering`.
+pub func reverseCmp!(T)(a: in T, b: in T, cmp_fn: inout func(in T, in T) -> Ordering) -> Ordering {
+    return cmp_fn(a, b).reverse();
+}
+
+// Extracts keys from `a` and `b` using `key_fn` and compares the extracted keys using `cmp_fn`.
+pub func byKey!(T, K)(a: in T, b: in T,
+                      key_fn: inout func(in T) -> K,
+                      cmp_fn: inout func(in K, in K) -> Ordering) -> Ordering {
+    let ka = key_fn(a);
+    let kb = key_fn(b);
+    return cmp_fn(ka, kb);
+}
+
+// Combines `primary` and `secondary` comparators lexicographically, returning `secondary(a, b)` when `primary(a, b)` is `Equal`.
+pub func thenBy!(T)(a: in T, b: in T,
+                    primary: inout func(in T, in T) -> Ordering,
+                    secondary: inout func(in T, in T) -> Ordering) -> Ordering {
+    return primary(a, b).then(secondary(a, b));
+}
+
+// Applies `f` to `x` and returns the result (`f(x)`).
+pub func pipe!(A, B)(x: own A, f: inout func(own A) -> B) -> B {
+    return f(x);
+}
+
+// Applies `f` to `x` and then applies `g` to the result (`g(f(x))`).
+pub func compose!(A, B, C)(x: own A, f: inout func(own A) -> B, g: inout func(own B) -> C) -> C {
+    return g(f(x));
+}
+
+// Key-value entry stored internally by `Memoizer`.
+pub struct MemoEntry!(K, V) {
+    key: K,
+    val: V,
+}
+
+// Explicit local memoization cache mapping `Eq` keys to `Clone` values without global state.
+pub struct Memoizer!(K: Eq, V: Clone) {
+    entries: List!(MemoEntry!(K, V)),
+}
+
+// Creates a new empty `Memoizer!(K, V)`.
+pub func memoizerNew!(K: Eq, V: Clone)() -> Memoizer!(K, V) {
+    return Memoizer!(K, V) {
+        entries: List.new!(MemoEntry!(K, V))(),
+    };
+}
+
+// Returns the number of cached key-value entries currently stored in `self`.
+pub func len!(K: Eq, V: Clone)(self: in Memoizer!(K, V)) -> usize {
+    return self.entries.len();
+}
+
+// Removes all cached entries from `self`.
+pub func clear!(K: Eq, V: Clone)(self: inout Memoizer!(K, V)) {
+    self.entries.clear();
+}
+
+// Looks up `key` in `self`, returning a clone of the cached value if present.
+// On a cache miss, evaluates `compute(key)`, stores the entry in `self`, and returns a clone.
+pub func getOrCompute!(K: Eq, V: Clone)(self: inout Memoizer!(K, V), key: own K, compute: inout func(in K) -> V) -> V {
+    var found: Option!(V) = None;
+    for i in 0usize..self.entries.len() {
+        self.entries.withRef(i, func(e: in MemoEntry!(K, V)) {
+            if found.isNone() && e.key.eq(key) {
+                found = Some(e.val.clone());
+            }
+        });
+        if found.isSome() {
+            return found.orPanic("memo hit");
+        }
+    }
+    let val = compute(key);
+    let out = val.clone();
+    self.entries.push(MemoEntry!(K, V) { key: key, val: val });
+    return out;
+}

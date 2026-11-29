@@ -1,0 +1,143 @@
+// Exhaustive unit tests for std.numeric.
+
+import std.math;
+import std.testing.assert;
+
+@test
+func testGcdAndLcm() {
+    assert.isTrue(gcd(0u64, 0u64) == 0u64, "gcd(0,0)");
+    assert.isTrue(gcd(0u64, 42u64) == 42u64, "gcd(0,42)");
+    assert.isTrue(gcd(42u64, 0u64) == 42u64, "gcd(42,0)");
+    assert.isTrue(gcd(1u64, 999u64) == 1u64, "gcd(1,999)");
+    assert.isTrue(gcd(48u64, 18u64) == 6u64, "gcd(48,18)");
+    assert.isTrue(gcd(18u64, 48u64) == 6u64, "gcd symmetric");
+    assert.isTrue(gcd(17u64, 13u64) == 1u64, "gcd coprime");
+    assert.isTrue(gcd(55u64, 55u64) == 55u64, "gcd equal");
+    assert.isTrue(gcd(1071u64, 462u64) == 21u64, "gcd Euclid example");
+
+    assert.isTrue(lcm(0u64, 0u64) == 0u64, "lcm(0,0)");
+    assert.isTrue(lcm(0u64, 5u64) == 0u64, "lcm(0,5)");
+    assert.isTrue(lcm(5u64, 0u64) == 0u64, "lcm(5,0)");
+    assert.isTrue(lcm(4u64, 6u64) == 12u64, "lcm(4,6)");
+    assert.isTrue(lcm(21u64, 6u64) == 42u64, "lcm(21,6)");
+    assert.isTrue(lcm(7u64, 11u64) == 77u64, "lcm coprime");
+    assert.isTrue(lcm(9u64, 9u64) == 9u64, "lcm equal");
+    assert.isTrue(gcd(48u64, 18u64) * lcm(48u64, 18u64) == 48u64 * 18u64, "gcd*lcm == a*b");
+}
+
+@test
+func testSumPreciseAndDotProduct() {
+    let empty: [0]f64 = [];
+    assert.approxEq(sumPrecise(empty), 0.0, 1e-15, "sumPrecise empty");
+    let single: [1]f64 = [-3.5];
+    assert.approxEq(sumPrecise(single), -3.5, 1e-15, "sumPrecise single");
+
+    // Classic Neumaier cancellation case: naive left-to-right sum yields 0.0, Neumaier yields 2.0
+    let cancel: [4]f64 = [1.0, 1e100, 1.0, -1e100];
+    assert.approxEq(sumPrecise(cancel), 2.0, 1e-12, "sumPrecise Neumaier cancellation");
+
+    let a: [3]f64 = [1.0, 2.0, 3.0];
+    let b: [3]f64 = [4.0, -5.0, 6.0];
+    assert.approxEq(dotProduct(a, b), 12.0, 1e-12, "dotProduct basic");
+    assert.approxEq(dotProduct(empty, a), 0.0, 1e-15, "dotProduct empty");
+
+    // Mismatched lengths use min(a.len(), b.len())
+    let short_v: [2]f64 = [10.0, 20.0];
+    assert.approxEq(dotProduct(a, short_v), 50.0, 1e-12, "dotProduct mismatched len");
+
+    // Compensated dot product cancellation
+    let d1: [4]f64 = [1.0, 1e50, 1.0, -1e50];
+    let d2: [4]f64 = [1.0, 1e50, 1.0, 1e50];
+    assert.approxEq(dotProduct(d1, d2), 2.0, 1e-12, "dotProduct cancellation");
+}
+
+@test
+func testDistanceCosineAndNormalize() {
+    let empty: [0]f64 = [];
+    let p1: [2]f64 = [1.0, 2.0];
+    let p2: [2]f64 = [4.0, 6.0];
+    assert.approxEq(euclideanDistance(empty, empty), 0.0, 1e-15, "dist empty");
+    assert.approxEq(euclideanDistance(p1, p1), 0.0, 1e-15, "dist identical");
+    assert.approxEq(euclideanDistance(p1, p2), 5.0, 1e-12, "dist 3-4-5");
+    let p3: [3]f64 = [4.0, 6.0, 999.0];
+    assert.approxEq(euclideanDistance(p1, p3), 5.0, 1e-12, "dist mismatched len");
+
+    let v1: [2]f64 = [1.0, 0.0];
+    let v2: [2]f64 = [0.0, 1.0];
+    let v3: [2]f64 = [-2.0, 0.0];
+    let v4: [2]f64 = [1.0, 1.0];
+    let zero: [2]f64 = [0.0, 0.0];
+    assert.approxEq(cosineSimilarity(v1, v1), 1.0, 1e-12, "cosine parallel");
+    assert.approxEq(cosineSimilarity(v1, v3), -1.0, 1e-12, "cosine antiparallel");
+    assert.approxEq(cosineSimilarity(v1, v2), 0.0, 1e-12, "cosine orthogonal");
+    assert.approxEq(cosineSimilarity(v1, v4), math.sqrtF64(0.5), 1e-12, "cosine 45deg");
+    assert.approxEq(cosineSimilarity(v1, zero), 0.0, 1e-15, "cosine zero vec");
+    assert.approxEq(cosineSimilarity(empty, empty), 0.0, 1e-15, "cosine empty");
+
+    var vec: [2]f64 = [3.0, -4.0];
+    assert.isTrue(normalize(vec), "normalize non-zero");
+    assert.approxEq(vec[0usize], 0.6, 1e-12, "normalize x");
+    assert.approxEq(vec[1usize], -0.8, 1e-12, "normalize y");
+    assert.approxEq(math.sqrtF64(dotProduct(vec, vec)), 1.0, 1e-12, "normalized unit length");
+
+    var zvec: [2]f64 = [0.0, 0.0];
+    assert.isFalse(normalize(zvec), "normalize zero returns false");
+    var evec: [0]f64 = [];
+    assert.isFalse(normalize(evec), "normalize empty returns false");
+}
+
+@test
+func testBisectRootFinding() {
+    var sq2 = func(x: f64) -> f64 { return x * x - 2.0; };
+    let r1 = assert.isSome!(f64)(bisect(0.0, 2.0, 1e-12, 100usize, sq2), "bisect sqrt(2)");
+    assert.approxEq(r1, math.sqrtF64(2.0), 1e-11, "bisect sqrt(2) value");
+
+    // Reversed bracket [hi, lo]
+    let r_rev = assert.isSome!(f64)(bisect(2.0, 0.0, 1e-12, 100usize, sq2), "bisect reversed bracket");
+    assert.approxEq(r_rev, math.sqrtF64(2.0), 1e-11, "bisect reversed value");
+
+    // Decreasing function
+    var dec = func(x: f64) -> f64 { return 2.0 - x * x; };
+    let r_dec = assert.isSome!(f64)(bisect(0.0, 2.0, 1e-12, 100usize, dec), "bisect decreasing");
+    assert.approxEq(r_dec, math.sqrtF64(2.0), 1e-11, "bisect decreasing value");
+
+    // Exact endpoint roots
+    var lin = func(x: f64) -> f64 { return x - 3.0; };
+    let r_lo = assert.isSome!(f64)(bisect(3.0, 5.0, 1e-12, 10usize, lin), "bisect root at lo");
+    assert.approxEq(r_lo, 3.0, 1e-15, "bisect lo exact");
+    let r_hi = assert.isSome!(f64)(bisect(1.0, 3.0, 1e-12, 10usize, lin), "bisect root at hi");
+    assert.approxEq(r_hi, 3.0, 1e-15, "bisect hi exact");
+
+    // Unbracketed (same sign) -> None
+    assert.isNone!(f64)(bisect(4.0, 6.0, 1e-12, 50usize, lin), "bisect both positive");
+    assert.isNone!(f64)(bisect(-5.0, -1.0, 1e-12, 50usize, lin), "bisect both negative");
+
+    // Zero iterations returns midpoint
+    let r_zero = assert.isSome!(f64)(bisect(0.0, 4.0, 1e-12, 0usize, lin), "bisect 0 iter");
+    assert.approxEq(r_zero, 2.0, 1e-15, "bisect 0 iter midpoint");
+}
+
+@test
+func testSecantRootFinding() {
+    var sq2 = func(x: f64) -> f64 { return x * x - 2.0; };
+    let r1 = assert.isSome!(f64)(secant(1.0, 2.0, 1e-12, 50usize, sq2), "secant sqrt(2)");
+    assert.approxEq(r1, math.sqrtF64(2.0), 1e-11, "secant sqrt(2) value");
+
+    // Cubic x^3 - x - 2 = 0
+    var cubic = func(x: f64) -> f64 { return x * x * x - x - 2.0; };
+    let r2 = assert.isSome!(f64)(secant(1.0, 2.0, 1e-12, 50usize, cubic), "secant cubic");
+    assert.approxEq(cubic(r2), 0.0, 1e-11, "secant cubic residual");
+
+    // Already at root
+    var lin = func(x: f64) -> f64 { return x - 5.0; };
+    let r3 = assert.isSome!(f64)(secant(1.0, 5.0, 1e-12, 10usize, lin), "secant at root");
+    assert.approxEq(r3, 5.0, 1e-15, "secant at root value");
+
+    // Flat function -> denom < 1e-15 -> None
+    var flat = func(x: f64) -> f64 { let _ = x; return 7.0; };
+    assert.isNone!(f64)(secant(0.0, 1.0, 1e-12, 10usize, flat), "secant flat returns None");
+
+    // Zero iterations returns x1
+    let r_zero = assert.isSome!(f64)(secant(1.0, 2.0, 1e-12, 0usize, sq2), "secant 0 iter");
+    assert.approxEq(r_zero, 2.0, 1e-15, "secant 0 iter returns x1");
+}

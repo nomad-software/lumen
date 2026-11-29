@@ -1,0 +1,7 @@
+// EXPECT_ERROR: borrowed 'str'
+func main() {
+    let s = String.from("hello");
+    let view = s[0usize..2usize];
+    dispose(s);
+    let _ = view.len();
+}

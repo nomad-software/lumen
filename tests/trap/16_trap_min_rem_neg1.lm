@@ -1,0 +1,6 @@
+func main() {
+    let x: i64 = -9223372036854775808;
+    let y: i64 = -1;
+    let r = x % y;
+    let _ = r;
+}

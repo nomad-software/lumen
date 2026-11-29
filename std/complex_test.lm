@@ -1,0 +1,125 @@
+// Exhaustive unit tests for std.complex.
+
+import std.math;
+import std.testing.assert;
+
+@test
+func testComplex64ArithmeticAndConjugate() {
+    let a = new64(3.0, 4.0);
+    let b = new64(1.0, -2.0);
+    assert.approxEq(a.re, 3.0, 1e-15, "a.re");
+    assert.approxEq(a.im, 4.0, 1e-15, "a.im");
+
+    let s = a.add(b);
+    assert.approxEq(s.re, 4.0, 1e-15, "add64 re");
+    assert.approxEq(s.im, 2.0, 1e-15, "add64 im");
+
+    let d = a.sub(b);
+    assert.approxEq(d.re, 2.0, 1e-15, "sub64 re");
+    assert.approxEq(d.im, 6.0, 1e-15, "sub64 im");
+
+    // (3 + 4i)(1 - 2i) = (3 + 8) + (-6 + 4)i = 11 - 2i
+    let p = a.mul(b);
+    assert.approxEq(p.re, 11.0, 1e-15, "mul64 re");
+    assert.approxEq(p.im, -2.0, 1e-15, "mul64 im");
+
+    // (11 - 2i) / (1 - 2i) == 3 + 4i
+    let q = p.div(b);
+    assert.approxEq(q.re, 3.0, 1e-12, "div64 roundtrip re");
+    assert.approxEq(q.im, 4.0, 1e-12, "div64 roundtrip im");
+
+    // Conjugate identities
+    let c = a.conj();
+    assert.approxEq(c.re, 3.0, 1e-15, "conj64 re");
+    assert.approxEq(c.im, -4.0, 1e-15, "conj64 im");
+    assert.approxEq(c.conj().im, 4.0, 1e-15, "conj64 involution");
+    let norm_sq = a.mul(c);
+    assert.approxEq(norm_sq.re, 25.0, 1e-12, "z*conj(z) re");
+    assert.approxEq(norm_sq.im, 0.0, 1e-12, "z*conj(z) im");
+
+    // Division by zero yields non-finite components (NaN/Inf)
+    let zero = new64(0.0, 0.0);
+    let dz = a.div(zero);
+    assert.isTrue(math.isInf(dz.re) || math.isNaN(dz.re), "div64 by zero non-finite re");
+    let zz = zero.div(zero);
+    assert.isTrue(math.isNaN(zz.re) && math.isNaN(zz.im), "0/0 is NaN");
+}
+
+@test
+func testComplex64PolarAbsArgAndExp() {
+    let z = new64(3.0, 4.0);
+    assert.approxEq(z.abs(), 5.0, 1e-12, "abs64 3-4-5");
+    assert.approxEq(new64(0.0, 0.0).abs(), 0.0, 1e-15, "abs64 0");
+
+    // arg across axes and quadrants
+    assert.approxEq(new64(1.0, 0.0).arg(), 0.0, 1e-12, "arg +x");
+    assert.approxEq(new64(0.0, 1.0).arg(), math.PI * 0.5, 1e-12, "arg +y");
+    assert.approxEq(new64(-1.0, 0.0).arg(), math.PI, 1e-12, "arg -x");
+    assert.approxEq(new64(0.0, -1.0).arg(), -math.PI * 0.5, 1e-12, "arg -y");
+    assert.approxEq(new64(1.0, 1.0).arg(), math.PI * 0.25, 1e-12, "arg Q1");
+    assert.approxEq(new64(-1.0, -1.0).arg(), -math.PI * 0.75, 1e-12, "arg Q3");
+
+    // fromPolar round-trip
+    let p = fromPolar(5.0, math.PI / 3.0);
+    assert.approxEq(p.abs(), 5.0, 1e-12, "fromPolar abs");
+    assert.approxEq(p.arg(), math.PI / 3.0, 1e-12, "fromPolar arg");
+    assert.approxEq(p.re, 2.5, 1e-12, "fromPolar re");
+    assert.approxEq(p.im, 5.0 * math.sqrtF64(3.0) * 0.5, 1e-12, "fromPolar im");
+
+    let p0 = fromPolar(0.0, 1.23);
+    assert.approxEq(p0.re, 0.0, 1e-15, "fromPolar r=0 re");
+    assert.approxEq(p0.im, 0.0, 1e-15, "fromPolar r=0 im");
+
+    // exp: Euler's identity e^(i*pi) = -1, e^0 = 1, e^(a+b) = e^a * e^b
+    let e0 = new64(0.0, 0.0).exp();
+    assert.approxEq(e0.re, 1.0, 1e-12, "exp(0) re");
+    assert.approxEq(e0.im, 0.0, 1e-12, "exp(0) im");
+
+    let euler = new64(0.0, math.PI).exp();
+    assert.approxEq(euler.re, -1.0, 1e-12, "exp(i*pi) re");
+    assert.approxEq(euler.im, 0.0, 1e-12, "exp(i*pi) im");
+
+    let ei2 = new64(0.0, math.PI * 0.5).exp();
+    assert.approxEq(ei2.re, 0.0, 1e-12, "exp(i*pi/2) re");
+    assert.approxEq(ei2.im, 1.0, 1e-12, "exp(i*pi/2) im");
+
+    let u = new64(0.5, 0.7);
+    let v = new64(-0.3, 1.1);
+    let lhs = u.add(v).exp();
+    let rhs = u.exp().mul(v.exp());
+    assert.approxEq(lhs.re, rhs.re, 1e-12, "exp(u+v) == exp(u)*exp(v) re");
+    assert.approxEq(lhs.im, rhs.im, 1e-12, "exp(u+v) == exp(u)*exp(v) im");
+}
+
+@test
+func testComplex32AllOperations() {
+    let a = new32(3.0f32, 4.0f32);
+    let b = new32(1.0f32, -2.0f32);
+    assert.approxEq(cast!(f64)(a.re), 3.0, 1e-6, "c32 re");
+    assert.approxEq(cast!(f64)(a.im), 4.0, 1e-6, "c32 im");
+
+    let s = a.add(b);
+    assert.approxEq(cast!(f64)(s.re), 4.0, 1e-6, "add32 re");
+    assert.approxEq(cast!(f64)(s.im), 2.0, 1e-6, "add32 im");
+
+    let d = a.sub(b);
+    assert.approxEq(cast!(f64)(d.re), 2.0, 1e-6, "sub32 re");
+    assert.approxEq(cast!(f64)(d.im), 6.0, 1e-6, "sub32 im");
+
+    let p = a.mul(b);
+    assert.approxEq(cast!(f64)(p.re), 11.0, 1e-5, "mul32 re");
+    assert.approxEq(cast!(f64)(p.im), -2.0, 1e-5, "mul32 im");
+
+    let q = p.div(b);
+    assert.approxEq(cast!(f64)(q.re), 3.0, 1e-5, "div32 roundtrip re");
+    assert.approxEq(cast!(f64)(q.im), 4.0, 1e-5, "div32 roundtrip im");
+
+    let c = a.conj();
+    assert.approxEq(cast!(f64)(c.re), 3.0, 1e-6, "conj32 re");
+    assert.approxEq(cast!(f64)(c.im), -4.0, 1e-6, "conj32 im");
+
+    assert.approxEq(cast!(f64)(a.abs()), 5.0, 1e-5, "abs32 3-4-5");
+    assert.approxEq(cast!(f64)(new32(0.0f32, 1.0f32).arg()), math.PI * 0.5, 1e-5, "arg32 +i");
+    assert.approxEq(cast!(f64)(new32(-1.0f32, 0.0f32).arg()), math.PI, 1e-5, "arg32 -1");
+    assert.approxEq(cast!(f64)(new32(0.0f32, -1.0f32).arg()), -math.PI * 0.5, 1e-5, "arg32 -i");
+}

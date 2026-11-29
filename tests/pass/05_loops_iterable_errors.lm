@@ -1,0 +1,84 @@
+// EXPECT_STDOUT: 45 12 7 30 99
+import std.io;
+
+struct Counter: Iterable!(i32) {
+    limit: i32,
+}
+
+func each(self: in Counter, f: inout func(in i32) -> bool) {
+    var i: i32 = 1;
+    while i <= self.limit {
+        if !f(i) {
+            return;
+        }
+        i += 1;
+    }
+}
+
+func findFirstOver(c: in Counter, thresh: i32) -> i32 {
+    for x in c {
+        if x > thresh {
+            return x;
+        }
+    }
+    return -1;
+}
+
+func fallibleDiv(a: i32, b: i32) -> Result!(i32, i32) {
+    if b == 0 {
+        return Err(-1);
+    }
+    return Ok(a / b);
+}
+
+func computeChain(x: i32, y: i32) -> Result!(i32, i32) {
+    let q = fallibleDiv(x, y)?;
+    return Ok(q * 3);
+}
+
+func main() -> i32 {
+    // Range loop
+    var rsum: i32 = 0;
+    for i in 0..10 {
+        rsum += i;
+    }
+
+    // Custom Iterable with continue + break
+    let c = Counter { limit: 10 };
+    var isum: i32 = 0;
+    for x in c {
+        if x % 2 == 1 {
+            continue;
+        }
+        if x > 6 {
+            break;
+        }
+        isum += x;
+    }
+
+    // Custom Iterable with early return from enclosing function
+    let found = findFirstOver(c, 6);
+
+    // Array for-loop
+    let arr: [3]i32 = [5, 10, 15];
+    var asum: i32 = 0;
+    for v in arr {
+        asum += v;
+    }
+
+    // ? operator on Ok and Err
+    let ok_v = match computeChain(66, 2) {
+        Ok(v) => v,
+        Err(_) => 0,
+    };
+    let err_ok = match computeChain(10, 0) {
+        Ok(_) => false,
+        Err(e) => e == -1,
+    };
+    if !err_ok {
+        return 1;
+    }
+
+    io.printf("%d %d %d %d %d\n", rsum, isum, found, asum, ok_v);
+    return 0;
+}

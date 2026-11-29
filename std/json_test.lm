@@ -1,0 +1,186 @@
+// Exhaustive unit tests for std.json.
+
+import std.testing.assert;
+
+@test
+func testPrimitivesAndWhitespace() {
+    let d_null = assert.isOk(parse(" \t\r\n null \n "), "parse null");
+    assert.isTrue(d_null.kind(d_null.root()) == KIND_NULL, "kind null");
+    assert.eqStr(stringify(d_null), "null", "str null");
+
+    let d_true = assert.isOk(parse("true"), "parse true");
+    assert.isTrue(d_true.kind(d_true.root()) == KIND_BOOL, "kind bool");
+    assert.isTrue(assert.isSome(d_true.asBool(d_true.root()), "asBool true"), "true");
+    assert.eqStr(stringify(d_true), "true", "str true");
+
+    let d_false = assert.isOk(parse("false"), "parse false");
+    assert.isFalse(assert.isSome(d_false.asBool(d_false.root()), "asBool false"), "false");
+    assert.eqStr(stringify(d_false), "false", "str false");
+
+    // Integers including negative, zero, and 64-bit extremes
+    let d_i = assert.isOk(parse("-9223372036854775808"), "parse i64 min");
+    assert.isTrue(d_i.kind(d_i.root()) == KIND_INT, "kind int");
+    assert.eqI64(assert.isSome(d_i.asInt(d_i.root()), "asInt"), -9223372036854775807i64 - 1i64, "i64 min");
+    // asFloat also works on KIND_INT
+    assert.isTrue(d_i.asFloat(d_i.root()).isSome(), "asFloat on int");
+
+    // Floats with fraction and exponent
+    let d_f = assert.isOk(parse("-12.34e+2"), "parse float");
+    assert.isTrue(d_f.kind(d_f.root()) == KIND_FLOAT, "kind float");
+    assert.approxEq(assert.isSome(d_f.asFloat(d_f.root()), "asFloat"), -1234.0, 1e-9, "float val");
+    assert.isNone(d_f.asInt(d_f.root()), "float asInt is None");
+
+    let d_exp = assert.isOk(parse("5E-3"), "parse 5E-3");
+    assert.approxEq(assert.isSome(d_exp.asFloat(d_exp.root()), "5E-3"), 0.005, 1e-12, "5E-3 val");
+}
+
+@test
+func testStringsEscapesUnicodeAndSurrogates() {
+    // Standard escapes: \", \\, \/, \b, \f, \n, \r, \t, \uXXXX (BMP + control + surrogate pair)
+    let raw = "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\\u0001\\u0041\\u00e9\\uD83D\\uDE00\"";
+    let doc = assert.isOk(parse(raw), "parse escapes");
+    assert.isTrue(doc.kind(doc.root()) == KIND_STR, "kind str");
+    let s = assert.isSome(doc.asStr(doc.root()), "asStr");
+    assert.contains(s, "a\"b\\c/d", "basic escapes");
+    assert.contains(s, "f\ng\rh\ti", "whitespace escapes");
+    assert.contains(s, "Aé😀", "unicode + surrogate pair");
+
+    // Round-trip through stringify (including control char 0x01 and multi-byte UTF-8 together)
+    let ser = stringify(doc);
+    assert.contains(ser, "\\u0001", "control char escaped as \\u0001");
+    assert.contains(ser, "\\b", "\\b escaped");
+    assert.contains(ser, "\\f", "\\f escaped");
+    assert.contains(ser, "\\n", "\\n escaped");
+    assert.contains(ser, "\\r", "\\r escaped");
+    assert.contains(ser, "\\t", "\\t escaped");
+    let doc2 = assert.isOk(parse(ser), "reparse escaped");
+    assert.eqStr(assert.isSome(doc2.asStr(doc2.root()), "rt str"), s, "escape roundtrip exact");
+}
+
+@test
+func testNestedArraysObjectsAndAccessors() {
+    let src = "{\"name\":\"lumen\",\"ver\":1,\"ok\":true,\"tags\":[\"fast\",\"safe\",null],\"nested\":{\"arr\":[10,20.5],\"empty_obj\":{},\"empty_arr\":[]}}";
+    let doc = assert.isOk(parse(src), "parse nested");
+    let r = doc.root();
+    assert.isTrue(doc.kind(r) == KIND_OBJECT, "root obj");
+    assert.isTrue(doc.objectHas(r, "name"), "has name");
+    assert.isFalse(doc.objectHas(r, "missing"), "no missing");
+    assert.eqStr(assert.isSome(doc.getStrField(r, "name"), "name"), "lumen", "name val");
+    assert.eqI64(assert.isSome(doc.getIntField(r, "ver"), "ver"), 1i64, "ver val");
+    assert.isTrue(assert.isSome(doc.getBoolField(r, "ok"), "ok"), "ok val");
+
+    // Missing / wrong-type field helpers return None
+    assert.isNone(doc.getStrField(r, "ver"), "int as str field");
+    assert.isNone(doc.getIntField(r, "name"), "str as int field");
+    assert.isNone(doc.getBoolField(r, "name"), "str as bool field");
+    assert.isNone(doc.getStrField(r, "nope"), "missing str field");
+    assert.isNone(doc.getIntField(r, "nope"), "missing int field");
+    assert.isNone(doc.getBoolField(r, "nope"), "missing bool field");
+
+    let tags = assert.isSome(doc.objectGet(r, "tags"), "tags");
+    assert.isTrue(doc.kind(tags) == KIND_ARRAY, "tags array");
+    assert.eqUsize(doc.arrayLen(tags), 3usize, "tags len");
+    assert.eqStr(assert.isSome(doc.asStr(assert.isSome(doc.arrayGet(tags, 0usize), "t0")), "t0 str"), "fast", "t0");
+    assert.isTrue(doc.kind(assert.isSome(doc.arrayGet(tags, 2usize), "t2")) == KIND_NULL, "t2 null");
+    assert.isNone(doc.arrayGet(tags, 99usize), "oob arrayGet");
+
+    let nested = assert.isSome(doc.objectGet(r, "nested"), "nested");
+    let arr = assert.isSome(doc.objectGet(nested, "arr"), "nested.arr");
+    assert.eqUsize(doc.arrayLen(arr), 2usize, "arr len");
+    assert.eqI64(assert.isSome(doc.asInt(assert.isSome(doc.arrayGet(arr, 0usize), "a0")), "a0i"), 10i64, "a0");
+    assert.approxEq(assert.isSome(doc.asFloat(assert.isSome(doc.arrayGet(arr, 1usize), "a1")), "a1f"), 20.5, 1e-9, "a1");
+
+    // Duplicate key in object keeps last value
+    let dup = assert.isOk(parse("{\"k\":1,\"k\":2}"), "dup key");
+    assert.eqI64(assert.isSome(dup.getIntField(dup.root(), "k"), "dup k"), 2i64, "last wins");
+}
+
+@test
+func testManualDomBuildAndStringifyRoundTrip() {
+    var doc = jsonDocNew();
+    let obj = doc.addObject();
+    doc.setRoot(obj);
+    let n_null = doc.addNull();
+    let n_b = doc.addBool(false);
+    let n_i = doc.addInt(42i64);
+    let n_f = doc.addFloat(1.5);
+    let n_s = doc.addStr("hi \"json\"\n日本語");
+    let arr = doc.addArray();
+    doc.arrayPush(arr, n_null);
+    doc.arrayPush(arr, n_b);
+    doc.arrayPush(arr, n_i);
+    doc.arrayPush(arr, n_f);
+    doc.objectSet(obj, "msg", n_s);
+    doc.objectSet(obj, "items", arr);
+    // Overwrite existing key
+    let n_i2 = doc.addInt(99i64);
+    doc.objectSet(obj, "count", n_i);
+    doc.objectSet(obj, "count", n_i2);
+
+    let out = stringify(doc);
+    let rt = assert.isOk(parse(out), "reparse manual doc");
+    assert.eqStr(assert.isSome(rt.getStrField(rt.root(), "msg"), "rt msg"), "hi \"json\"\n日本語", "rt msg");
+    assert.eqI64(assert.isSome(rt.getIntField(rt.root(), "count"), "rt count"), 99i64, "rt count");
+    let rt_arr = assert.isSome(rt.objectGet(rt.root(), "items"), "rt items");
+    assert.eqUsize(rt.arrayLen(rt_arr), 4usize, "rt arr len");
+
+    // Out-of-bounds node IDs degrade safely
+    assert.isTrue(doc.kind(9999usize) == KIND_NULL, "oob kind");
+    assert.isNone(doc.asBool(9999usize), "oob bool");
+    assert.isNone(doc.asInt(9999usize), "oob int");
+    assert.isNone(doc.asFloat(9999usize), "oob float");
+    assert.isNone(doc.asStr(9999usize), "oob str");
+    assert.eqUsize(doc.arrayLen(9999usize), 0usize, "oob arrayLen");
+    assert.isNone(doc.arrayGet(9999usize, 0usize), "oob arrayGet");
+    assert.isNone(doc.objectGet(9999usize, "a"), "oob objectGet");
+}
+
+@test
+func testInvalidSyntaxErrors() {
+    // Empty and trailing tokens
+    let _ = assert.isErr(parse(""), "empty");
+    let _ = assert.isErr(parse("   "), "ws only");
+    let _ = assert.isErr(parse("1 2"), "trailing token");
+    let _ = assert.isErr(parse("true false"), "trailing bool");
+    let _ = assert.isErr(parse("01"), "leading zero");
+
+    // Bad literals
+    let _ = assert.isErr(parse("nul"), "bad null");
+    let _ = assert.isErr(parse("tru"), "bad true");
+    let _ = assert.isErr(parse("fals"), "bad false");
+
+    // Bad numbers
+    let _ = assert.isErr(parse("-"), "lone minus");
+    let _ = assert.isErr(parse("1."), "trailing dot");
+    let _ = assert.isErr(parse("1e"), "empty exp");
+    let _ = assert.isErr(parse("1e+"), "sign only exp");
+    let _ = assert.isErr(parse(".5"), "leading dot");
+
+    // Bad strings & escapes
+    let _ = assert.isErr(parse("\"unterminated"), "unterminated str");
+    let _ = assert.isErr(parse("\"bad\\xescape\""), "invalid escape");
+    let _ = assert.isErr(parse("\"trunc\\"), "truncated escape");
+    let _ = assert.isErr(parse("\"\\u12\""), "short \\u");
+    let _ = assert.isErr(parse("\"\\u123G\""), "bad hex \\u");
+    let _ = assert.isErr(parse("\"\\uD800\""), "unpaired high surrogate");
+    let _ = assert.isErr(parse("\"\\uD800\\u0041\""), "high + non-low surrogate");
+    let _ = assert.isErr(parse("\"\\uDC00\""), "unpaired low surrogate");
+    let _ = assert.isErr(parse("\"raw\nnewline\""), "unescaped control");
+
+    // Unclosed / malformed containers
+    let _ = assert.isErr(parse("["), "unclosed array");
+    let _ = assert.isErr(parse("[1, 2"), "unclosed array 2");
+    let _ = assert.isErr(parse("[1, ]"), "trailing comma array");
+    let _ = assert.isErr(parse("[1 2]"), "missing comma array");
+    let _ = assert.isErr(parse("{"), "unclosed object");
+    let _ = assert.isErr(parse("{\"a\"}"), "missing colon");
+    let _ = assert.isErr(parse("{\"a\":1,}"), "trailing comma obj");
+    let _ = assert.isErr(parse("{1:2}"), "non-string key");
+    let _ = assert.isErr(parse("{\"a\":1 \"b\":2}"), "missing comma obj");
+
+    // Exceed max nesting depth (> 256)
+    var deep = String.new();
+    for _ in 0usize..270usize { deep.push('['); }
+    for _ in 0usize..270usize { deep.push(']'); }
+    let _ = assert.isErr(parse(deep), "max depth exceeded");
+}

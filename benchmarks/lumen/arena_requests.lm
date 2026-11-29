@@ -1,0 +1,75 @@
+// Benchmark: arena_requests
+// Single-threaded per-request streaming event bucketing using Lumen's built-in
+// stack-backed FixedBufferAllocator (zero heap allocations, O(1) bulk reset).
+
+import std.alloc;
+import std.alloc.{FixedBufferAllocator, allocator, reset, withFixedBuffer};
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func processRequest(fba: inout FixedBufferAllocator, req_id: usize) -> u64 {
+    var buckets = List.newIn!(List!(u64))(fba.allocator());
+    var labels = List.newIn!(String)(fba.allocator());
+
+    for b in 0usize..16usize {
+        var row = List.newIn!(u64)(fba.allocator());
+        buckets.push(row);
+
+        var lbl = String.newIn(fba.allocator());
+        lbl.pushStr("bucket:");
+        if(b & 3usize) == 0usize { lbl.pushStr("alpha"); }
+        else if(b & 3usize) == 1usize { lbl.pushStr("beta"); }
+        else if(b & 3usize) == 2usize { lbl.pushStr("gamma"); }
+        else { lbl.pushStr("delta"); }
+        labels.push(lbl);
+    }
+
+    // Stream 2,560 synthetic events; filter and partition into 16 buckets.
+    // Final bucket sizes are data-dependent and unknown up front.
+    var state: u64 = cast!(u64)(req_id) *% 0x9E3779B97F4A7C15u64 +% 0xBF58476D1CE4E5B9u64;
+    for _ in 0usize..2560usize {
+        state = state *% 6364136223846793005u64 +% 1442695040888963407u64;
+        // Keep ~75% of events based on payload bits
+        if(state & 3u64) != 0u64 {
+            let b = cast!(usize)((state >> 8u64) & 15u64);
+            let val = state >> 16u64;
+            buckets.with(b, func(row: inout List!(u64)) {
+                    row.push(val);
+            });
+        }
+    }
+
+    var acc: u64 = 0u64;
+    for b in 0usize..16usize {
+        buckets.withRef(b, func(row: in List!(u64)) {
+                let n = row.len();
+                if n > 0usize {
+                    acc = acc +% row[0usize] +% row[n - 1usize] +% cast!(u64)(n);
+            }
+        });
+        labels.withRef(b, func(lbl: in String) {
+                acc = acc +% cast!(u64)(lbl.len());
+        });
+    }
+
+    dispose(labels);
+    dispose(buckets);
+    return acc;
+}
+
+func main() {
+    let rounds: usize = 20000usize;
+    var buf: [262144]u8 = [0u8; 262144];
+    var total: u64 = 0u64;
+
+    let t0 = time.now();
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+            for r in 0usize..rounds {
+                total = total +% processRequest(fba, r);
+                fba.reset();
+        }
+    });
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH arena_requests %f %u\n", elapsed_ms, total);
+}

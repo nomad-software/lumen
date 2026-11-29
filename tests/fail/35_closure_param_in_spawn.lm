@@ -1,0 +1,9 @@
+// EXPECT_ERROR: closure parameter
+func bad(f: in func()) {
+    scope {
+        spawn {
+            f();
+        }
+    }
+}
+func main() {}

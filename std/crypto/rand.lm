@@ -1,0 +1,18 @@
+// OS cryptographic RNG (wraps std.os.getRandom).
+
+import std.os;
+import std.encoding.binary;
+
+// Fills `dst` with cryptographically secure random bytes from the operating system CSPRNG.
+// Returns `Err` if the underlying OS random source fails.
+pub func fillBytes(dst: inout [u8]) -> Result!(void, String) {
+    return os.getRandom(dst);
+}
+
+// Generates a uniformly random 64-bit unsigned integer from the operating system CSPRNG.
+// Returns `Err` if the underlying OS random source fails.
+pub func nextU64() -> Result!(u64, String) {
+    var buf: [8]u8 = [0u8; 8];
+    os.getRandom(buf)?;
+    return Ok(binary.readU64Le(buf).orPanic("u64"));
+}

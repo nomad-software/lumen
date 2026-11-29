@@ -1,0 +1,135 @@
+// Exhaustive unit tests for std.compress.gzip.
+
+import std.testing.assert;
+
+func isInvalidHeader(e: Error) -> bool {
+    return match e { InvalidHeader => true, _ => false };
+}
+func isUnsupportedMethod(e: Error) -> bool {
+    return match e { UnsupportedMethod => true, _ => false };
+}
+func isCorruptStream(e: Error) -> bool {
+    return match e { CorruptStream => true, _ => false };
+}
+func isCrcMismatch(e: Error) -> bool {
+    return match e { CrcMismatch => true, _ => false };
+}
+func isSizeMismatch(e: Error) -> bool {
+    return match e { SizeMismatch => true, _ => false };
+}
+
+func makePseudoRandom(n: usize) -> List!(u8) {
+    var out = List.withCap!(u8)(n);
+    var state: u32 = 0xCAFEBABEu32;
+    for _ in 0usize..n {
+        state = state *% 1664525u32 +% 1013904223u32;
+        out.push(cast!(u8)((state >> 24u32) & 0xFFu32));
+    }
+    return out;
+}
+
+func pushStrBytes(dst: inout List!(u8), s: in str) {
+    let n = s.len();
+    for i in 0usize..n { dst.push(s.bytes()[i]); }
+}
+
+@test
+func testRoundTripsEmptySmallRepeatedAndRandom() {
+    // Empty
+    let empty: [0]u8 = [];
+    let gz_empty = compress(empty);
+    assert.isTrue(gz_empty[0usize] == 0x1Fu8 && gz_empty[1usize] == 0x8Bu8 && gz_empty[2usize] == 8u8, "gzip magic");
+    assert.eqBytes(assert.isOk(decompress(gz_empty), "decomp empty"), empty, "empty rt");
+
+    // Small
+    assert.eqBytes(assert.isOk(decompress(compress("hello gzip world!".bytes())), "decomp small"), "hello gzip world!".bytes(), "small rt");
+
+    // Repeated highly compressible
+    var rep = List.new!(u8)();
+    for _ in 0usize..80usize {
+        pushStrBytes(rep, "gzip compression test line repeated many times!\n");
+    }
+    let gz_rep = compress(rep);
+    assert.lt(cast!(i64)(gz_rep.len()), cast!(i64)(rep.len() / 5usize), "gzip ratio");
+    assert.eqBytes(assert.isOk(decompress(gz_rep), "decomp rep"), rep, "rep rt");
+
+    // Pseudo-random incompressible
+    let rnd = makePseudoRandom(2048usize);
+    assert.eqBytes(assert.isOk(decompress(compress(rnd)), "decomp rnd"), rnd, "rnd rt");
+}
+
+@test
+func testOptionalRfc1952HeaderFlags() {
+    // Build a valid gzip stream with FEXTRA | FNAME | FCOMMENT | FHCRC all set
+    let base = compress("payload with optional header fields".bytes());
+
+    var crafted = List.new!(u8)();
+    // 10-byte header with FLG = 0x02 | 0x04 | 0x08 | 0x10 = 0x1E
+    crafted.push(0x1Fu8); crafted.push(0x8Bu8);
+    crafted.push(8u8);
+    crafted.push(0x1Eu8);
+    crafted.push(0u8); crafted.push(0u8); crafted.push(0u8); crafted.push(0u8);
+    crafted.push(0u8);
+    crafted.push(3u8);
+    // FEXTRA: xlen=3, 3 bytes
+    crafted.push(3u8); crafted.push(0u8);
+    crafted.push(0xAAu8); crafted.push(0xBBu8); crafted.push(0xCCu8);
+    // FNAME: "test.txt\0"
+    pushStrBytes(crafted, "test.txt");
+    crafted.push(0u8);
+    // FCOMMENT: "comment\0"
+    pushStrBytes(crafted, "comment");
+    crafted.push(0u8);
+    // FHCRC: 2 bytes
+    crafted.push(0x12u8); crafted.push(0x34u8);
+    // DEFLATE body + 8-byte trailer from base[10..]
+    for i in 10usize..base.len() { crafted.push(base[i]); }
+
+    let dec = assert.isOk(decompress(crafted), "decomp optional flags");
+    assert.eqBytes(dec, "payload with optional header fields".bytes(), "optional flags rt");
+}
+
+@test
+func testCorruptionAndHeaderErrors() {
+    let base = compress("checksum and header verification payload".bytes());
+
+    // Too short (< 18 bytes)
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(base[0usize..10usize]), "too short")), "too short");
+
+    // Bad magic
+    var bad_magic = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_magic.push(base[i]); }
+    bad_magic[0usize] = 0x00u8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_magic), "bad magic")), "bad magic");
+
+    // Unsupported method
+    var bad_cm = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_cm.push(base[i]); }
+    bad_cm[2usize] = 9u8;
+    assert.isTrue(isUnsupportedMethod(assert.isErr(decompress(bad_cm), "bad cm")), "bad cm");
+
+    // Truncated FNAME (no NUL terminator)
+    var bad_fname: [20]u8 = [0x41u8; 20];
+    bad_fname[0usize] = 0x1Fu8; bad_fname[1usize] = 0x8Bu8; bad_fname[2usize] = 8u8; bad_fname[3usize] = 0x08u8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_fname), "unterm fname")), "unterm fname");
+
+    // Corrupt DEFLATE body (reserved block type 3 at byte 10)
+    var bad_body = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_body.push(base[i]); }
+    bad_body[10usize] = 0x07u8;
+    assert.isTrue(isCorruptStream(assert.isErr(decompress(bad_body), "corrupt body")), "corrupt body");
+
+    // CRC mismatch (flip bit in trailer CRC at len-8)
+    var bad_crc = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_crc.push(base[i]); }
+    let crc_pos = bad_crc.len() - 8usize;
+    bad_crc[crc_pos] = bad_crc[crc_pos] ^ 0xFFu8;
+    assert.isTrue(isCrcMismatch(assert.isErr(decompress(bad_crc), "crc mismatch")), "crc mismatch");
+
+    // Size mismatch (flip bit in trailer ISIZE at len-4)
+    var bad_sz = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_sz.push(base[i]); }
+    let sz_pos = bad_sz.len() - 4usize;
+    bad_sz[sz_pos] = bad_sz[sz_pos] ^ 0x01u8;
+    assert.isTrue(isSizeMismatch(assert.isErr(decompress(bad_sz), "size mismatch")), "size mismatch");
+}

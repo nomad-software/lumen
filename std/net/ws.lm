@@ -1,0 +1,208 @@
+// RFC 6455 WebSocket handshake and framing.
+// Implements `Sec-WebSocket-Accept` key derivation, HTTP upgrade request/response builders,
+// and binary wire encoding/decoding for masked and unmasked WebSocket frames.
+
+import std.crypto.sha1;
+import std.encoding.base64;
+
+// WebSocket frame opcodes defined by RFC 6455 §5.2.
+pub enum Opcode {
+    // Continuation frame (`0x0`) for fragmented messages.
+    Continuation,
+    // UTF-8 text data frame (`0x1`).
+    Text,
+    // Binary data frame (`0x2`).
+    Binary,
+    // Connection close control frame (`0x8`).
+    Close,
+    // Ping control frame (`0x9`).
+    Ping,
+    // Pong control frame (`0xA`).
+    Pong,
+}
+
+// Errors returned when decoding a WebSocket frame from wire bytes.
+pub enum Error {
+    // Input buffer ended before the frame header, mask key, or payload completed.
+    UnexpectedEof,
+    // The 4-bit opcode field contained a reserved or unrecognized value.
+    InvalidOpcode,
+    // The decoded 64-bit payload length exceeded the 64 MiB decoder limit.
+    PayloadTooLarge,
+}
+
+// A single decoded or ready-to-encode WebSocket frame.
+pub struct Frame {
+    // True if this is the final fragment of a message (FIN bit).
+    pub fin: bool,
+    // Frame opcode identifying data or control type.
+    pub opcode: Opcode,
+    // True if the payload is XOR-masked on the wire (required for client-to-server frames).
+    pub masked: bool,
+    // Four-byte masking key applied when `masked` is `true`.
+    pub mask_key: [4]u8,
+    // Unmasked payload bytes.
+    pub payload: List!(u8),
+}
+
+func opcodeToByte(op: Opcode) -> u8 {
+    return match op {
+        Opcode.Continuation => 0x0u8,
+        Opcode.Text => 0x1u8,
+        Opcode.Binary => 0x2u8,
+        Opcode.Close => 0x8u8,
+        Opcode.Ping => 0x9u8,
+        Opcode.Pong => 0xAu8,
+    };
+}
+
+func byteToOpcode(b: u8) -> Result!(Opcode, Error) {
+    if b == 0x0u8 { return Ok(Opcode.Continuation); }
+    if b == 0x1u8 { return Ok(Opcode.Text); }
+    if b == 0x2u8 { return Ok(Opcode.Binary); }
+    if b == 0x8u8 { return Ok(Opcode.Close); }
+    if b == 0x9u8 { return Ok(Opcode.Ping); }
+    if b == 0xAu8 { return Ok(Opcode.Pong); }
+    return Err(Error.InvalidOpcode);
+}
+
+// Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` value as
+// `base64(SHA-1(client_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
+pub func acceptKey(client_key: in str) -> String {
+    var combined = String.from(client_key);
+    combined.pushStr("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let h = sha1.digest(combined.bytes());
+    return base64.encodeStd(h);
+}
+
+// Builds an HTTP/1.1 WebSocket client upgrade request for `host` and `path` using `client_key`.
+pub func buildUpgradeRequest(host: in str, path: in str, client_key: in str) -> String {
+    var out = String.from("GET ");
+    out.pushStr(path);
+    out.pushStr(" HTTP/1.1\r\nHost: ");
+    out.pushStr(host);
+    out.pushStr("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    out.pushStr(client_key);
+    out.pushStr("\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    return out;
+}
+
+// Builds an HTTP/1.1 `101 Switching Protocols` server upgrade response for `client_key`.
+pub func buildUpgradeResponse(client_key: in str) -> String {
+    var out = String.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    out.pushStr(acceptKey(client_key));
+    out.pushStr("\r\n\r\n");
+    return out;
+}
+
+func copyBytes(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Constructs an unmasked final `Opcode.Text` frame containing UTF-8 string `s`.
+pub func textFrame(s: in str) -> Frame {
+    return Frame { fin: true, opcode: Opcode.Text, masked: false, mask_key: [0u8; 4], payload: copyBytes(s.bytes()) };
+}
+
+// Constructs an unmasked final `Opcode.Binary` frame containing `data`.
+pub func binaryFrame(data: in [u8]) -> Frame {
+    return Frame { fin: true, opcode: Opcode.Binary, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
+}
+
+// Constructs an unmasked final `Opcode.Ping` control frame carrying `data`.
+pub func pingFrame(data: in [u8]) -> Frame {
+    return Frame { fin: true, opcode: Opcode.Ping, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
+}
+
+// Constructs an unmasked final `Opcode.Pong` control frame carrying `data`.
+pub func pongFrame(data: in [u8]) -> Frame {
+    return Frame { fin: true, opcode: Opcode.Pong, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
+}
+
+// Constructs an unmasked final `Opcode.Close` control frame with big-endian status `code`.
+pub func closeFrame(code: u16) -> Frame {
+    var p = List.withCap!(u8)(2usize);
+    p.push(cast!(u8)(code >> 8u16));
+    p.push(cast!(u8)(code & 0xFFu16));
+    return Frame { fin: true, opcode: Opcode.Close, masked: false, mask_key: [0u8; 4], payload: p };
+}
+
+// Serializes `f` into RFC 6455 wire bytes, using 7-bit, 16-bit (126), or 64-bit (127)
+// payload length encoding and applying XOR masking when `f.masked` is `true`.
+pub func encodeFrame(f: in Frame) -> List!(u8) {
+    var out = List.withCap!(u8)(14usize + f.payload.len());
+    var b0 = opcodeToByte(f.opcode);
+    if f.fin { b0 = b0 | 0x80u8; }
+    out.push(b0);
+
+    var mask_bit: u8 = 0u8;
+    if f.masked { mask_bit = 0x80u8; }
+    let plen = f.payload.len();
+    if plen < 126usize {
+        out.push(mask_bit | cast!(u8)(plen));
+    } else if plen < 65536usize {
+        out.push(mask_bit | 126u8);
+        out.push(cast!(u8)((plen >> 8usize) & 0xFFusize));
+        out.push(cast!(u8)(plen & 0xFFusize));
+    } else {
+        out.push(mask_bit | 127u8);
+        let p64 = cast!(u64)(plen);
+        for i in 0usize..8usize {
+            out.push(cast!(u8)((p64 >> cast!(u64)((7usize - i) * 8usize)) & 0xFFu64));
+        }
+    }
+    if f.masked {
+        for i in 0usize..4usize { out.push(f.mask_key[i]); }
+        for i in 0usize..plen {
+            out.push(f.payload[i] ^ f.mask_key[i % 4usize]);
+        }
+    } else {
+        for i in 0usize..plen { out.push(f.payload[i]); }
+    }
+    return out;
+}
+
+// Decodes a single WebSocket frame from the start of `src`, returning `(frame, bytes_consumed)`.
+// Unmasks the payload automatically if the wire MASK bit is set.
+// Returns `Err(Error.UnexpectedEof)` on truncated input, `Err(Error.InvalidOpcode)` on unknown
+// opcodes, or `Err(Error.PayloadTooLarge)` if a 64-bit length exceeds 64 MiB.
+pub func decodeFrame(src: in [u8]) -> Result!((Frame, usize), Error) {
+    if src.len() < 2usize { return Err(Error.UnexpectedEof); }
+    let b0 = src[0usize];
+    let b1 = src[1usize];
+    let fin = (b0 & 0x80u8) != 0u8;
+    let op = byteToOpcode(b0 & 0x0Fu8)?;
+    let masked = (b1 & 0x80u8) != 0u8;
+    let len7 = cast!(usize)(b1 & 0x7Fu8);
+    var pos: usize = 2usize;
+    var plen: usize = len7;
+    if len7 == 126usize {
+        if pos + 2usize > src.len() { return Err(Error.UnexpectedEof); }
+        plen = (cast!(usize)(src[pos]) << 8usize) | cast!(usize)(src[pos + 1usize]);
+        pos += 2usize;
+    } else if len7 == 127usize {
+        if pos + 8usize > src.len() { return Err(Error.UnexpectedEof); }
+        var p64: u64 = 0u64;
+        for i in 0usize..8usize {
+            p64 = (p64 << 8u64) | cast!(u64)(src[pos + i]);
+        }
+        if p64 > 67108864u64 { return Err(Error.PayloadTooLarge); }
+        plen = cast!(usize)(p64);
+        pos += 8usize;
+    }
+    var mkey: [4]u8 = [0u8; 4];
+    if masked {
+        if pos + 4usize > src.len() { return Err(Error.UnexpectedEof); }
+        for i in 0usize..4usize { mkey[i] = src[pos + i]; }
+        pos += 4usize;
+    }
+    if pos + plen > src.len() { return Err(Error.UnexpectedEof); }
+    var payload = List.withCap!(u8)(plen);
+    for i in 0usize..plen {
+        if masked { payload.push(src[pos + i] ^ mkey[i % 4usize]); }
+        else { payload.push(src[pos + i]); }
+    }
+    return Ok((Frame { fin: fin, opcode: op, masked: masked, mask_key: mkey, payload: payload }, pos + plen));
+}

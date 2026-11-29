@@ -1,0 +1,22 @@
+// Target platform and CPU metadata.
+
+extern "C" {
+    func lm_rt_cpu_count() -> usize;
+    func lm_rt_os_name() -> str;
+    func lm_rt_arch_name() -> str;
+}
+
+// Returns the number of available logical CPU cores on the host machine.
+pub func cpuCount() -> usize {
+    return unsafe(lm_rt_cpu_count());
+}
+
+// Returns the target operating system name (e.g., `"linux"`, `"macos"`, `"windows"`).
+pub func osName() -> str {
+    return unsafe(lm_rt_os_name());
+}
+
+// Returns the target CPU architecture name (e.g., `"x86_64"`, `"aarch64"`).
+pub func archName() -> str {
+    return unsafe(lm_rt_arch_name());
+}

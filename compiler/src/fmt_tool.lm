@@ -1,0 +1,701 @@
+// Canonical source formatter (`lumen fmt`) sharing the trivia-preserving lexer & parser.
+
+import common.{
+    Span, StrPool, DiagList, strPoolNew, diagListNew, diagPrintAll, strEq, strClone, strIs
+};
+import token.{
+    Token, Comment,
+    TOK_EOF, TOK_ERROR, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
+    TOK_KW_FUNC, TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_INTERFACE, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST,
+    TOK_KW_LET, TOK_KW_VAR, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
+    TOK_KW_FOR, TOK_KW_IN, TOK_KW_BREAK, TOK_KW_CONTINUE, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
+    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_EXTERN, TOK_KW_EXPORT, TOK_KW_TRUE, TOK_KW_FALSE,
+    TOK_KW_SELF, TOK_KW_SELF_TY,
+    TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMI,
+    TOK_COLON, TOK_DOT, TOK_DOTDOT, TOK_AT, TOK_ARROW, TOK_FAT_ARROW, TOK_QUESTION,
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_PLUS_PCT, TOK_MINUS_PCT, TOK_STAR_PCT,
+    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE, TOK_SHL, TOK_SHR, TOK_BANG, TOK_ANDAND, TOK_OROR,
+    TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
+    TOK_EQ, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_PERCENT_EQ,
+    TOK_PLUS_PCT_EQ, TOK_MINUS_PCT_EQ, TOK_STAR_PCT_EQ,
+    TOK_AMP_EQ, TOK_PIPE_EQ, TOK_CARET_EQ, TOK_SHL_EQ, TOK_SHR_EQ
+};
+import lexer.{lexFileWithComments};
+import ast.{astStoreNew};
+import parser.{parseModule};
+import std.io;
+import std.fs;
+import std.path;
+import std.strings;
+import std.cmp.{ofStr, isLess};
+
+func sliceSrc(bs: in [u8], off: i32, len: i32) -> String {
+    if off < 0 || len <= 0 { return String.new(); }
+    let s = cast!(usize)(off);
+    let e = s + cast!(usize)(len);
+    if e > bs.len() { return String.new(); }
+    return String.fromUtf8(bs[s..e]).orPanic("fmt slice utf8");
+}
+
+func tokText(src_bs: in [u8], tok: Token) -> String {
+    return sliceSrc(src_bs, tok.span.offset, tok.span.len);
+}
+
+func isBinaryOp(k: i32) -> bool {
+    if k >= TOK_PLUS && k <= TOK_STAR_PCT { return true; }
+    if k >= TOK_AMP && k <= TOK_OROR && k != TOK_TILDE && k != TOK_BANG { return true; }
+    if k >= TOK_EQEQ && k <= TOK_GE { return true; }
+    if k >= TOK_EQ && k <= TOK_SHR_EQ { return true; }
+    return false;
+}
+
+func isUnaryContext(prev_kind: i32) -> bool {
+    if prev_kind < 0 { return true; }
+    if prev_kind == TOK_LPAREN || prev_kind == TOK_LBRACKET || prev_kind == TOK_LBRACE ||
+       prev_kind == TOK_COMMA || prev_kind == TOK_SEMI || prev_kind == TOK_COLON ||
+       prev_kind == TOK_DOTDOT || prev_kind == TOK_ARROW || prev_kind == TOK_FAT_ARROW ||
+       prev_kind == TOK_BANG || prev_kind == TOK_TILDE ||
+       prev_kind == TOK_KW_RETURN || prev_kind == TOK_KW_IF || prev_kind == TOK_KW_WHILE ||
+       prev_kind == TOK_KW_MATCH || prev_kind == TOK_KW_IN || prev_kind == TOK_KW_INOUT ||
+       prev_kind == TOK_KW_OWN || prev_kind == TOK_KW_ELSE {
+        return true;
+    }
+    return isBinaryOp(prev_kind);
+}
+
+func isWordLike(k: i32) -> bool {
+    if k == TOK_IDENT || k == TOK_UNDERSCORE || k == TOK_INT || k == TOK_FLOAT ||
+       k == TOK_CHAR || k == TOK_STRING || k == TOK_CSTRING {
+        return true;
+    }
+    return k >= TOK_KW_FUNC && k <= TOK_KW_SELF_TY;
+}
+
+func pushIndent(out: inout String, level: i32) {
+    var n = level;
+    if n < 0 { n = 0; }
+    for _ in 0..n {
+        out.pushStr("    ");
+    }
+}
+
+func trimRightLine(out: inout String) {
+    // Remove trailing spaces before inserting newline
+    let bs_len = out.len();
+    var cut = bs_len;
+    findTrimEnd(out.bytes(), cut);
+    if cut < bs_len {
+        out = sliceSrc(out.bytes(), 0, cast!(i32)(cut));
+    }
+}
+
+func findTrimEnd(bs: in [u8], cut: inout usize) {
+    while cut > 0usize && (bs[cut - 1usize] == 32u8 || bs[cut - 1usize] == 9u8) {
+        cut -= 1usize;
+    }
+}
+
+// =========================================================================
+// Import entry extraction & sorting
+// =========================================================================
+
+struct FmtImport {
+    is_std: bool,
+    sort_key: String,
+    rendered: String,
+    leading_comments: List!(String),
+    trailing_comment: String,
+}
+
+func sortStrList(xs: inout List!(String)) {
+    // Simple insertion sort (lexicographical)
+    for i in 1usize..xs.len() {
+        var j = i;
+        while j > 0usize {
+            var less = false;
+            less = ofStr(xs[j], xs[j - 1usize]).isLess();
+            if less {
+                xs.swap(j - 1usize, j);
+                j -= 1usize;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+func sortImports(xs: inout List!(FmtImport)) {
+    for i in 1usize..xs.len() {
+        var j = i;
+        while j > 0usize {
+            var less = false;
+            var k1 = String.new();
+            var k2 = String.new();
+            xs.withRef(j, func(it: in FmtImport) { k1 = String.from(it.sort_key); });
+            xs.withRef(j - 1usize, func(it: in FmtImport) { k2 = String.from(it.sort_key); });
+            less = ofStr(k1, k2).isLess();
+            if less {
+                xs.swap(j - 1usize, j);
+                j -= 1usize;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+func formatImportSlice(toks: in [Token], start_i: usize, end_i: usize, src_bs: in [u8],
+                       leading: own List!(String), trailing: in str) -> FmtImport {
+    // import a.b.c; or import a.b.{x, y};
+    var mod_path = String.new();
+    var items = List.new!(String)();
+    var i = start_i + 1usize; // skip 'import'
+    var in_braces = false;
+    while i < end_i {
+        let k = toks[i].kind;
+        if k == TOK_SEMI { break; }
+        if k == TOK_LBRACE { in_braces = true; i += 1usize; continue; }
+        if k == TOK_RBRACE { in_braces = false; i += 1usize; continue; }
+        if in_braces {
+            if k == TOK_IDENT {
+                items.push(tokText(src_bs, toks[i]));
+            }
+        } else {
+            if k == TOK_IDENT {
+                if mod_path.len() > 0usize { mod_path.push('.'); }
+                mod_path.pushStr(tokText(src_bs, toks[i]));
+            }
+        }
+        i += 1usize;
+    }
+    sortStrList(items);
+
+    let is_std = strings.startsWith(mod_path, "std.") || strEq(mod_path, "std");
+    var rendered = String.from("import ");
+    rendered.pushStr(mod_path);
+    if items.len() > 0usize {
+        rendered.pushStr(".{");
+        for idx in 0usize..items.len() {
+            if idx > 0usize { rendered.pushStr(", "); }
+            rendered.pushStr(items[idx]);
+        }
+        rendered.push('}');
+    }
+    rendered.push(';');
+
+    var key = String.from(mod_path);
+    if items.len() > 0usize {
+        key.push('.');
+        key.push('{');
+        for idx in 0usize..items.len() {
+            if idx > 0usize { key.push(','); }
+            key.pushStr(items[idx]);
+        }
+    }
+    return FmtImport {
+        is_std: is_std,
+        sort_key: key,
+        rendered: rendered,
+        leading_comments: leading,
+        trailing_comment: String.from(trailing),
+    };
+}
+
+func emitImportGroup(out: inout String, grp: in List!(FmtImport)) {
+    for i in 0usize..grp.len() {
+        grp.withRef(i, func(imp: in FmtImport) {
+            for c in 0usize..imp.leading_comments.len() {
+                out.pushStr(imp.leading_comments[c]);
+                out.push('\n');
+            }
+            out.pushStr(imp.rendered);
+            if imp.trailing_comment.len() > 0usize {
+                out.push(' ');
+                out.pushStr(imp.trailing_comment);
+            }
+            out.push('\n');
+        });
+    }
+}
+
+func needsSpaceBetween(prev: Token, cur: Token, prev_prev_kind: i32,
+                       prev_was_unary: bool, cur_is_unary: bool,
+                       next_kind: i32) -> bool {
+    let pk = prev.kind;
+    let ck = cur.kind;
+
+    // Never space after opening delimiters or before closing delimiters
+    if pk == TOK_LPAREN || pk == TOK_LBRACKET { return false; }
+    if ck == TOK_RPAREN || ck == TOK_RBRACKET { return false; }
+
+    // Never space before comma, semicolon, question mark
+    if ck == TOK_COMMA || ck == TOK_SEMI || ck == TOK_QUESTION { return false; }
+
+    // Dot and range operators: no spaces around `.` and `..`
+    if pk == TOK_DOT || ck == TOK_DOT || pk == TOK_DOTDOT || ck == TOK_DOTDOT { return false; }
+
+    // Attribute `@test`: no space after `@`
+    if pk == TOK_AT { return false; }
+
+    // Generic instantiation `Foo!(T)`: no space before `!` when followed by `(` and no space between `!` and `(`
+    if ck == TOK_BANG && next_kind == TOK_LPAREN { return false; }
+    if pk == TOK_BANG && ck == TOK_LPAREN { return false; }
+
+    // Function / macro / call / index parens & brackets: no space before `(` or `[` after ident / `)` / `]` / `Self` / `self` / `func` / `unsafe`
+    if ck == TOK_LPAREN {
+        if pk == TOK_IDENT || pk == TOK_RPAREN || pk == TOK_RBRACKET ||
+           pk == TOK_KW_SELF || pk == TOK_KW_SELF_TY || pk == TOK_KW_FUNC ||
+           pk == TOK_KW_UNSAFE || pk == TOK_KW_IMPL {
+            return false;
+        }
+    }
+    if ck == TOK_LBRACKET {
+        if pk == TOK_IDENT || pk == TOK_RPAREN || pk == TOK_RBRACKET || pk == TOK_KW_SELF {
+            return false;
+        }
+    }
+
+    // Type array/slice `[N]T` or `[T]`: no space between `]` and element type
+    if pk == TOK_RBRACKET && (isWordLike(ck) || ck == TOK_STAR || ck == TOK_LBRACKET || ck == TOK_LPAREN) {
+        if ck == TOK_KW_IN || ck == TOK_KW_ELSE { return true; }
+        // Keep space if `]` ends an index expr followed by keyword? Wait: `xs[0] == 1` has `==`, handled below.
+        // `[u8]` followed by `)` is handled above; `[4]u8` has `u8` (TOK_IDENT) right after `]`.
+        return false;
+    }
+
+    // Never space after unary `-`, `!`, `~`, `*`
+    if prev_was_unary { return false; }
+
+    // Colon: no space before `:`, single space after `:`
+    if ck == TOK_COLON { return false; }
+    if pk == TOK_COLON { return true; }
+
+    // Comma & Semicolon: single space after (on same line)
+    if pk == TOK_COMMA || pk == TOK_SEMI { return true; }
+
+    // Arrows `->` and `=>`: space on both sides
+    if pk == TOK_ARROW || ck == TOK_ARROW || pk == TOK_FAT_ARROW || ck == TOK_FAT_ARROW {
+        return true;
+    }
+
+    // Opening brace `{`: space before `{` (except after `{` handled on line breaks)
+    if ck == TOK_LBRACE {
+        if pk == TOK_LBRACE { return false; }
+        return true;
+    }
+    // Single-line block `{ stmt }`: space after `{` and before `}` unless empty `{}`
+    if pk == TOK_LBRACE {
+        if ck == TOK_RBRACE { return false; }
+        return true;
+    }
+    if ck == TOK_RBRACE { return true; }
+
+    // Binary & assignment operators: space on both sides (when not unary!)
+    if !cur_is_unary && isBinaryOp(ck) { return true; }
+    if isBinaryOp(pk) && !prev_was_unary { return true; }
+
+    // Unary operator after word-like token (e.g., `return -x`, `in *const u8`): needs space!
+    if cur_is_unary && (isWordLike(pk) || pk == TOK_RPAREN || pk == TOK_RBRACKET) {
+        return true;
+    }
+
+    // Two adjacent word-like tokens (keywords, idents, literals): single space
+    if isWordLike(pk) && isWordLike(ck) { return true; }
+
+    // Word after `)` (e.g., `if (a) b`, `cast!(u8)(x)` handled above)
+    if pk == TOK_RPAREN && isWordLike(ck) { return true; }
+
+    let _ = prev_prev_kind;
+    return false;
+}
+
+pub func formatSource(src: in str, diags: inout DiagList) -> Result!(String, String) {
+    var pool = strPoolNew();
+    var comments = List.new!(Comment)();
+    let toks = lexFileWithComments(0, src, pool, diags, comments);
+    if diags.error_count > 0 {
+        return Err(String.from("syntax error during lexing"));
+    }
+    // Validate syntax via shared parser
+    var ast = astStoreNew();
+    let _ = parseModule(0, "fmt", toks, ast, pool, diags);
+    if diags.error_count > 0 {
+        return Err(String.from("syntax error during parsing"));
+    }
+
+    return Ok(formatTokens(src.bytes(), toks, comments, pool));
+}
+
+func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], pool: in StrPool) -> String {
+    var out = String.withCap(src_bs.len() + 64usize);
+    var ti: usize = 0usize;
+    var ci: usize = 0usize;
+
+    // 1. Emit top-of-file module header comments (before first token, separated by a blank line from first import/decl)
+    if toks.len() > 0usize && toks[0usize].kind != TOK_EOF {
+        let first_tok_line = toks[0usize].span.line;
+        // Find comments before first token; if there is a blank line between comment block and first token, emit header now.
+        var last_hdr_c = ci;
+        while last_hdr_c < comments.len() && comments[last_hdr_c].span.offset < toks[0usize].span.offset {
+            last_hdr_c += 1usize;
+        }
+        // Check if first token is an import: if there's a blank line before imports, those top comments are file/module doc comments!
+        if toks[0usize].kind == TOK_KW_IMPORT && last_hdr_c > ci {
+            // Find last blank line break among leading comments before first import
+            var split_c = ci;
+            var prev_line: i32 = -1;
+            var k = ci;
+            while k < last_hdr_c {
+                let cl = comments[k].span.line;
+                if prev_line > 0 && cl > prev_line + 1 {
+                    split_c = k;
+                }
+                prev_line = cl;
+                k += 1usize;
+            }
+            if prev_line > 0 && first_tok_line > prev_line + 1 {
+                split_c = last_hdr_c;
+            }
+            if split_c > ci {
+                var p_ln: i32 = -1;
+                while ci < split_c {
+                    let cm = comments[ci];
+                    if p_ln > 0 && cm.span.line > p_ln + 1 { out.push('\n'); }
+                    out.pushStr(strClone(pool, cm.text_id));
+                    out.push('\n');
+                    p_ln = cm.span.line;
+                    ci += 1usize;
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    // 2. Collect, group, and sort top-of-file imports (std.* first, then project modules)
+    var std_imps = List.new!(FmtImport)();
+    var proj_imps = List.new!(FmtImport)();
+    var has_imports = false;
+    var last_imp_line: i32 = 0;
+
+    while ti < toks.len() && toks[ti].kind == TOK_KW_IMPORT {
+        has_imports = true;
+        var lead_cmts = List.new!(String)();
+        while ci < comments.len() && comments[ci].span.offset < toks[ti].span.offset {
+            lead_cmts.push(strClone(pool, comments[ci].text_id));
+            ci += 1usize;
+        }
+        let imp_start = ti;
+        while ti < toks.len() && toks[ti].kind != TOK_SEMI && toks[ti].kind != TOK_EOF {
+            ti += 1usize;
+        }
+        if ti < toks.len() && toks[ti].kind == TOK_SEMI {
+            last_imp_line = toks[ti].span.line;
+            ti += 1usize;
+        }
+        var trail_cmt = String.new();
+        if ci < comments.len() && comments[ci].is_trailing && comments[ci].span.line == last_imp_line {
+            trail_cmt = strClone(pool, comments[ci].text_id);
+            ci += 1usize;
+        }
+        let fi = formatImportSlice(toks, imp_start, ti, src_bs, lead_cmts, trail_cmt);
+        if fi.is_std { std_imps.push(fi); }
+        else { proj_imps.push(fi); }
+    }
+
+    if has_imports {
+        sortImports(std_imps);
+        sortImports(proj_imps);
+        if std_imps.len() > 0usize {
+            emitImportGroup(out, std_imps);
+            if proj_imps.len() > 0usize { out.push('\n'); }
+        }
+        if proj_imps.len() > 0usize {
+            emitImportGroup(out, proj_imps);
+        }
+        if ti < toks.len() && toks[ti].kind != TOK_EOF {
+            out.push('\n');
+        }
+    }
+
+    // 3. Format remaining tokens & comments losslessly with canonical spacing, braces, indentation, and trailing commas
+    var indent: i32 = 0;
+    var paren_depth: i32 = 0;
+    var at_line_start = true;
+    var prev_tok = Token { kind: -1, span: Span { file_id: 0, offset: 0, len: 0, line: 0, col: 0 }, text_id: 0, int_val: 0u64, float_val: 0.0, char_val: 0u32, suffix: 0, int_overflow: false };
+    var prev_prev_kind: i32 = -1;
+    var prev_was_unary = false;
+    var last_emitted_line: i32 = last_imp_line;
+
+    while ti < toks.len() {
+        let tok = toks[ti];
+        let is_eof = (tok.kind == TOK_EOF);
+
+        // Emit all comments appearing before this token
+        while ci < comments.len() && (is_eof || comments[ci].span.offset < tok.span.offset) {
+            let cm = comments[ci];
+            ci += 1usize;
+            if cm.is_trailing && !at_line_start && cm.span.line == last_emitted_line {
+                out.push(' ');
+                out.pushStr(strClone(pool, cm.text_id));
+                out.push('\n');
+                at_line_start = true;
+                last_emitted_line = cm.span.line;
+            } else {
+                if !at_line_start {
+                    trimRightLine(out);
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                if last_emitted_line > 0 && cm.span.line > last_emitted_line + 1 {
+                    // Preserve at most one blank line (not immediately after '{')
+                    if prev_tok.kind != TOK_LBRACE && out.len() > 0usize && !strings.endsWith(out, "\n\n") {
+                        out.push('\n');
+                    }
+                }
+                var c_ind = indent;
+                if !is_eof && tok.kind == TOK_RBRACE && c_ind > 0 {
+                    // Comment right before '}' stays at body indent (indent), unless it's at file level
+                    c_ind = indent;
+                }
+                pushIndent(out, c_ind);
+                out.pushStr(strClone(pool, cm.text_id));
+                out.push('\n');
+                at_line_start = true;
+                last_emitted_line = cm.span.line;
+            }
+        }
+
+        if is_eof { break; }
+
+        var next_kind: i32 = TOK_EOF;
+        var next_line: i32 = tok.span.line;
+        if ti + 1usize < toks.len() {
+            next_kind = toks[ti + 1usize].kind;
+            next_line = toks[ti + 1usize].span.line;
+        }
+
+        // Trailing comma rule: remove trailing comma on single-line lists; preserve on multi-line lists
+        if tok.kind == TOK_COMMA && (next_kind == TOK_RPAREN || next_kind == TOK_RBRACKET || next_kind == TOK_RBRACE) {
+            if next_line == tok.span.line {
+                // Single-line trailing comma -> omit
+                ti += 1usize;
+                continue;
+            }
+        }
+
+        // Brace placement rule: keep opening `{` on the same line as preceding header/keyword
+        let keep_brace_same_line = (tok.kind == TOK_LBRACE && prev_tok.kind >= 0 && !at_line_start &&
+            (prev_tok.kind == TOK_RPAREN || prev_tok.kind == TOK_IDENT || prev_tok.kind == TOK_KW_ELSE ||
+             prev_tok.kind == TOK_KW_SCOPE || prev_tok.kind == TOK_KW_SPAWN || prev_tok.kind == TOK_KW_UNSAFE ||
+             prev_tok.kind == TOK_FAT_ARROW || prev_tok.kind == TOK_STRING || prev_tok.kind == TOK_RBRACKET ||
+             prev_tok.kind == TOK_KW_SELF_TY));
+
+        // Decide whether to start a new line before this token
+        var need_newline = false;
+        var need_blank_line = false;
+        if !at_line_start && prev_tok.kind >= 0 && !keep_brace_same_line {
+            if tok.span.line > prev_tok.span.line {
+                need_newline = true;
+                if tok.span.line > prev_tok.span.line + 1 {
+                    need_blank_line = true;
+                }
+            } else if prev_tok.kind == TOK_SEMI && paren_depth == 0 && tok.kind != TOK_RBRACE {
+                // Keep single-line `{ return x; }` compact if original was single-line; otherwise keep same-line
+                need_newline = false;
+            }
+        }
+
+        // Handle blank line when already at line start (e.g., after a comment or previous line)
+        if at_line_start && last_emitted_line > 0 && tok.span.line > last_emitted_line + 1 {
+            if prev_tok.kind != TOK_LBRACE && tok.kind != TOK_RBRACE && out.len() > 0usize && !strings.endsWith(out, "\n\n") {
+                out.push('\n');
+            }
+        }
+
+        if need_newline {
+            trimRightLine(out);
+            out.push('\n');
+            if need_blank_line && prev_tok.kind != TOK_LBRACE && tok.kind != TOK_RBRACE && !strings.endsWith(out, "\n\n") {
+                out.push('\n');
+            }
+            at_line_start = true;
+        }
+
+        // Adjust indent before emitting closing delimiters
+        if tok.kind == TOK_RBRACE && indent > 0 { indent -= 1; }
+        if (tok.kind == TOK_RPAREN || tok.kind == TOK_RBRACKET) && paren_depth > 0 { paren_depth -= 1; }
+
+        if at_line_start {
+            var line_ind = indent;
+            if paren_depth > 0 && tok.kind != TOK_RBRACE {
+                line_ind += 1;
+            }
+            pushIndent(out, line_ind);
+        }
+
+        // Determine unary status for current token
+        var cur_is_unary = false;
+        if tok.kind == TOK_MINUS || tok.kind == TOK_BANG || tok.kind == TOK_TILDE || tok.kind == TOK_STAR {
+            if tok.kind == TOK_BANG && next_kind == TOK_LPAREN {
+                cur_is_unary = false;
+            } else if isUnaryContext(prev_tok.kind) {
+                cur_is_unary = true;
+            }
+        }
+
+        // Emit horizontal spacing between tokens on the same line
+        if !at_line_start && prev_tok.kind >= 0 {
+            if needsSpaceBetween(prev_tok, tok, prev_prev_kind, prev_was_unary, cur_is_unary, next_kind) {
+                out.push(' ');
+            }
+        }
+
+        out.pushStr(tokText(src_bs, tok));
+        at_line_start = false;
+        last_emitted_line = tok.span.line;
+
+        // Adjust indent after opening delimiters
+        if tok.kind == TOK_LBRACE { indent += 1; }
+        if tok.kind == TOK_LPAREN || tok.kind == TOK_LBRACKET { paren_depth += 1; }
+
+        prev_prev_kind = prev_tok.kind;
+        prev_tok = tok;
+        prev_was_unary = cur_is_unary;
+        ti += 1usize;
+    }
+
+    if !at_line_start {
+        trimRightLine(out);
+        out.push('\n');
+    }
+    // Collapse any trailing blank lines to a single trailing newline
+    while out.len() >= 2usize && strings.endsWith(out, "\n\n") {
+        out = sliceSrc(out.bytes(), 0, cast!(i32)(out.len() - 1usize));
+    }
+    if out.len() > 0usize && !strings.endsWith(out, "\n") {
+        out.push('\n');
+    }
+    return out;
+}
+
+// =========================================================================
+// CLI entry point for `lumen fmt [-w | --check] [path...]`
+// =========================================================================
+
+func collectLmFiles(target: in str, out: inout List!(String)) {
+    if fs.isFile(target) {
+        if strings.endsWith(target, ".lm") {
+            out.push(String.from(target));
+        }
+        return;
+    }
+    if fs.isDir(target) {
+        match fs.walkDir(target) {
+            Ok(entries) => {
+                for i in 0usize..entries.len() {
+                    let p = String.from(entries[i]);
+                    if fs.isFile(p) && strings.endsWith(p, ".lm") {
+                        out.push(p);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+pub func runFmtCommand(paths: in [String], write_in_place: bool, check_only: bool) -> i32 {
+    if paths.len() == 0usize {
+        // Read stdin
+        var st = io.stdin();
+        match io.readAll!(io.Stdin)(st) {
+            Ok(raw) => {
+                var src = String.new();
+                match String.fromUtf8(raw) {
+                    Ok(s) => { src = s; }
+                    Err(_) => {
+                        io.eprintf("error: stdin is not valid UTF-8\n");
+                        return 1;
+                    }
+                }
+                var diags = diagListNew();
+                match formatSource(src, diags) {
+                    Ok(formatted) => {
+                        if check_only {
+                            if !strEq(src, formatted) {
+                                io.println("<stdin>");
+                                return 1;
+                            }
+                            return 0;
+                        }
+                        io.print(formatted);
+                        return 0;
+                    }
+                    Err(msg) => {
+                        io.eprintf("error: %s\n", msg);
+                        return 1;
+                    }
+                }
+            }
+            Err(_) => {
+                io.eprintf("error: failed to read stdin\n");
+                return 1;
+            }
+        }
+    }
+
+    var files = List.new!(String)();
+    for i in 0usize..paths.len() {
+        if !fs.exists(paths[i]) {
+            io.eprintf("error: path does not exist: '%s'\n", paths[i]);
+            return 1;
+        }
+        collectLmFiles(paths[i], files);
+    }
+    sortStrList(files);
+
+    var any_unformatted = false;
+    var any_error = false;
+    for i in 0usize..files.len() {
+        let fp = String.from(files[i]);
+        match fs.readToString(fp) {
+            Err(_) => {
+                io.eprintf("error: cannot read '%s'\n", fp);
+                any_error = true;
+            }
+            Ok(src) => {
+                var diags = diagListNew();
+                match formatSource(src, diags) {
+                    Err(msg) => {
+                        io.eprintf("error: cannot format '%s': %s\n", fp, msg);
+                        any_error = true;
+                    }
+                    Ok(formatted) => {
+                        let changed = !strEq(src, formatted);
+                        if check_only {
+                            if changed {
+                                io.println(fp);
+                                any_unformatted = true;
+                            }
+                        } else if write_in_place {
+                            if changed {
+                                match fs.writeFile(fp, formatted) {
+                                    Ok(_) => {}
+                                    Err(_) => {
+                                        io.eprintf("error: cannot write '%s'\n", fp);
+                                        any_error = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            io.print(formatted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if any_error || any_unformatted { return 1; }
+    return 0;
+}

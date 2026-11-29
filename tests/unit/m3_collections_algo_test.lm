@@ -1,0 +1,280 @@
+import std.testing.assert;
+import std.collections;
+import std.collections.{
+    isEmpty, insert, len, contains, get, with, remove,
+    unionWith, isSubsetOf, intersectWith, diffWith,
+    pushBack, pushFront, front, back, rotateLeft, rotateRight, popFront, popBack,
+    push, peek, pop, set, toggle, test, countOnes, firstSet,
+    minKey, maxKey, lowerBound
+};
+import std.iter;
+import std.algorithm.iter.{MapIter, FilterIter, FilterMapIter, FlatMapIter, ScanIter, map, filter, filterMap, flatMap, scan, sumI64, productI64};
+import std.algorithm.search;
+import std.algorithm.sort;
+import std.algorithm.mutate;
+import std.algorithm.sets;
+import std.algorithm.cmp.{editDistance, clamp};
+import std.math.big;
+import std.math.big.{add, sub, mul, divRem, toStr, isNeg, isZero};
+import std.rand;
+import std.rand.{nextU64, nextF64, shuffle};
+import std.cmp.{Ordering};
+
+func isEvenI64(x: in i64) -> bool { return (x % 2i64) == 0i64; }
+func doubleI64(x: own i64) -> i64 { return x * 2i64; }
+func ltFive(x: in i64) -> bool { return x < 5i64; }
+func evenHalf(x: own i64) -> Option!(i64) {
+    if (x % 2i64) == 0i64 { return Some(x / 2i64); }
+    return None;
+}
+func expandPair(x: own i64) -> iter.RangeIter {
+    return iter.range(x, x + 2i64);
+}
+func scanSum(acc: inout i64, x: own i64) -> Option!(i64) {
+    acc += x;
+    return Some(acc);
+}
+
+@test
+func testMapAndSet() {
+    var m = collections.mapNew!(String, i64)();
+    assert.isTrue(m.isEmpty(), "map starts empty");
+    let _ = m.insert(String.from("alpha"), 10i64);
+    let _ = m.insert(String.from("beta"), 20i64);
+    let prev = m.insert(String.from("alpha"), 99i64);
+    assert.eqI64(prev.orPanic("prev"), 10i64, "map replace returns old");
+    assert.eqUsize(m.len(), 2usize, "map len");
+    assert.isTrue(m.contains(String.from("beta")), "map contains");
+    assert.eqI64(m.get(String.from("alpha")).orPanic("get"), 99i64, "map get");
+
+    let ok = m.with(String.from("beta"), func(v: inout i64) { v += 5i64; });
+    assert.isTrue(ok, "map with");
+    assert.eqI64(m.get(String.from("beta")).orPanic("get beta"), 25i64, "map mutated");
+
+    let rem = m.remove(String.from("alpha"));
+    assert.eqI64(rem.orPanic("rem"), 99i64, "map remove");
+    assert.eqUsize(m.len(), 1usize, "map len after remove");
+
+    var s1 = collections.setNew!(i64)();
+    var s2 = collections.setNew!(i64)();
+    assert.isTrue(s1.insert(1i64), "set insert 1");
+    assert.isFalse(s1.insert(1i64), "set dup 1");
+    let _ = s1.insert(2i64);
+    let _ = s2.insert(2i64);
+    let _ = s2.insert(3i64);
+    s1.unionWith(s2);
+    assert.eqUsize(s1.len(), 3usize, "union len");
+    assert.isTrue(s2.isSubsetOf(s1), "subset");
+    s1.intersectWith(s2);
+    assert.eqUsize(s1.len(), 2usize, "intersect len");
+    s1.diffWith(s2);
+    assert.isTrue(s1.isEmpty(), "diff empty");
+}
+
+@test
+func testDequeHeapBitSet() {
+    var dq = collections.dequeNew!(i64)();
+    dq.pushBack(2i64);
+    dq.pushFront(1i64);
+    dq.pushBack(3i64);
+    assert.eqI64(dq.front().orPanic("front"), 1i64, "dq front");
+    assert.eqI64(dq.back().orPanic("back"), 3i64, "dq back");
+    dq.rotateLeft(1usize);
+    assert.eqI64(dq.popFront().orPanic("pf"), 2i64, "dq rot left");
+    dq.rotateRight(1usize);
+    assert.eqI64(dq.popFront().orPanic("pf2"), 1i64, "dq rot right");
+    assert.eqI64(dq.popBack().orPanic("pb"), 3i64, "dq popBack");
+    assert.isTrue(dq.isEmpty(), "dq empty");
+
+    var h = collections.binaryHeapNew!(i64)();
+    h.push(5i64);
+    h.push(20i64);
+    h.push(3i64);
+    h.push(15i64);
+    assert.eqI64(h.peek().orPanic("peek"), 20i64, "heap peek");
+    assert.eqI64(h.pop().orPanic("pop1"), 20i64, "heap pop 1");
+    assert.eqI64(h.pop().orPanic("pop2"), 15i64, "heap pop 2");
+    assert.eqI64(h.pop().orPanic("pop3"), 5i64, "heap pop 3");
+    assert.eqI64(h.pop().orPanic("pop4"), 3i64, "heap pop 4");
+    assert.isTrue(h.pop().isNone(), "heap empty");
+
+    var bs = collections.bitSetNew();
+    bs.set(3usize);
+    bs.set(70usize);
+    bs.toggle(3usize);
+    assert.isFalse(bs.test(3usize), "bit cleared");
+    assert.isTrue(bs.test(70usize), "bit 70 set");
+    assert.eqUsize(bs.countOnes(), 1usize, "countOnes");
+    assert.eqUsize(bs.firstSet().orPanic("firstSet"), 70usize, "firstSet");
+}
+
+@test
+func testBTreeLruPool() {
+    var bt = collections.btreeMapNew!(i64, String)();
+    let _ = bt.insert(30i64, String.from("thirty"));
+    let _ = bt.insert(10i64, String.from("ten"));
+    let _ = bt.insert(20i64, String.from("twenty"));
+    assert.eqI64(bt.minKey().orPanic("min"), 10i64, "btree min");
+    assert.eqI64(bt.maxKey().orPanic("max"), 30i64, "btree max");
+    assert.eqStr(bt.get(20i64).orPanic("get 20"), "twenty", "btree get");
+    assert.eqUsize(bt.lowerBound(15i64), 1usize, "btree lowerBound");
+    let _ = bt.remove(20i64);
+    assert.isFalse(bt.contains(20i64), "btree removed");
+
+    var bts = collections.btreeSetNew!(i64)();
+    let _ = bts.insert(5i64);
+    let _ = bts.insert(1i64);
+    let _ = bts.insert(9i64);
+    assert.eqI64(bts.minKey().orPanic("smin"), 1i64, "bset min");
+    assert.eqI64(bts.maxKey().orPanic("smax"), 9i64, "bset max");
+
+    var lru = collections.lruCacheNew!(String, i64)(2usize);
+    let _ = lru.insert(String.from("a"), 1i64);
+    let _ = lru.insert(String.from("b"), 2i64);
+    let _ = lru.get(String.from("a")); // refreshes "a"
+    let _ = lru.insert(String.from("c"), 3i64); // evicts "b"
+    assert.isTrue(lru.contains(String.from("a")), "lru keeps a");
+    assert.isFalse(lru.contains(String.from("b")), "lru evicted b");
+    assert.isTrue(lru.contains(String.from("c")), "lru has c");
+
+    var pool = collections.poolNew!(String)();
+    let h1 = pool.insert(String.from("one"));
+    let h2 = pool.insert(String.from("two"));
+    assert.eqStr(pool.get(h1).orPanic("p1"), "one", "pool get");
+    let _ = pool.remove(h1);
+    assert.isFalse(pool.contains(h1), "stale handle false");
+    let h3 = pool.insert(String.from("three"));
+    assert.isFalse(pool.contains(h1), "stale handle rejected after slot reuse");
+    assert.eqStr(pool.get(h3).orPanic("p3"), "three", "pool reused");
+    assert.eqStr(pool.get(h2).orPanic("p2"), "two", "pool h2 intact");
+}
+
+@test
+func testIterAndAlgoIter() {
+    let evens = iter.collectList!(i64, MapIter!(i64, i64, FilterIter!(i64, iter.RangeIter)))(
+        map!(i64, i64, FilterIter!(i64, iter.RangeIter))(
+            filter!(i64, iter.RangeIter)(iter.range(0i64, 6i64), isEvenI64),
+            doubleI64
+        )
+    );
+    assert.eqUsize(evens.len(), 3usize, "evens len");
+    assert.eqI64(evens[0usize], 0i64, "e0");
+    assert.eqI64(evens[1usize], 4i64, "e1");
+    assert.eqI64(evens[2usize], 8i64, "e2");
+
+    let s = sumI64!(iter.TakeWhileIter!(i64, iter.RangeIter))(
+        iter.takeWhile!(i64, iter.RangeIter)(iter.range(1i64, 10i64), ltFive)
+    );
+    assert.eqI64(s, 10i64, "1+2+3+4 = 10");
+
+    let p = productI64!(iter.RangeIter)(iter.range(1i64, 6i64));
+    assert.eqI64(p, 120i64, "5! = 120");
+
+    let rev_s = iter.collectString!(iter.ReverseIter!(char, iter.StrCharsIter))(
+        iter.reverse!(char, iter.StrCharsIter)(iter.strChars("hello"))
+    );
+    assert.eqStr(rev_s, "olleh", "reverse strChars");
+
+    let scanned = iter.collectList!(i64, ScanIter!(i64, i64, i64, iter.RangeIter))(
+        scan!(i64, i64, i64, iter.RangeIter)(iter.range(1i64, 5i64), 0i64, scanSum)
+    );
+    assert.eqI64(scanned[3usize], 10i64, "scan prefix sum");
+
+    let fm = iter.collectList!(i64, FilterMapIter!(i64, i64, iter.RangeIter))(
+        filterMap!(i64, i64, iter.RangeIter)(iter.range(1i64, 7i64), evenHalf)
+    );
+    assert.eqUsize(fm.len(), 3usize, "filterMap len");
+    assert.eqI64(fm[2usize], 3i64, "filterMap[2]");
+
+    let flat = iter.collectList!(i64, FlatMapIter!(i64, i64, iter.RangeIter, iter.RangeIter))(
+        flatMap!(i64, i64, iter.RangeIter, iter.RangeIter)(iter.range(0i64, 2i64), expandPair)
+    );
+    assert.eqUsize(flat.len(), 4usize, "flatMap len");
+
+    // Sets algebra
+    let u = iter.collectList!(i64, sets.UnionIter!(i64, iter.RangeIter, iter.RangeIter))(
+        sets.union!(i64, iter.RangeIter, iter.RangeIter)(iter.range(1i64, 4i64), iter.range(3i64, 6i64))
+    );
+    assert.eqUsize(u.len(), 5usize, "union 1..4 U 3..6 = 5 elems");
+
+    let inter = iter.collectList!(i64, sets.IntersectionIter!(i64, iter.RangeIter, iter.RangeIter))(
+        sets.intersection!(i64, iter.RangeIter, iter.RangeIter)(iter.range(1i64, 5i64), iter.range(3i64, 7i64))
+    );
+    assert.eqUsize(inter.len(), 2usize, "intersection len");
+    assert.eqI64(inter[0usize], 3i64, "inter[0]");
+    assert.eqI64(inter[1usize], 4i64, "inter[1]");
+}
+
+@test
+func testSearchSortMutateCmp() {
+    var xs = List.new!(i64)();
+    xs.push(5i64); xs.push(1i64); xs.push(4i64); xs.push(2i64); xs.push(8i64); xs.push(2i64);
+    assert.isFalse(sort.isSorted!(i64)(xs), "unsorted");
+    sort.ascending!(i64)(xs);
+    assert.isTrue(sort.isSorted!(i64)(xs), "sorted");
+    assert.eqI64(xs[0usize], 1i64, "s0");
+    assert.eqI64(xs[5usize], 8i64, "s5");
+
+    let bs = search.binarySearch!(i64)(xs, 4i64);
+    assert.eqUsize(assert.isOk!(usize, usize)(bs, "bsearch 4"), 3usize, "bsearch idx");
+    let (lo, hi) = search.equalRange!(i64)(xs, 2i64);
+    assert.eqUsize(lo, 1usize, "eq lo");
+    assert.eqUsize(hi, 3usize, "eq hi");
+
+    mutate.dedup!(i64)(xs);
+    assert.eqUsize(xs.len(), 5usize, "dedup len");
+    mutate.rotate!(i64)(xs, 2usize);
+    assert.eqI64(xs[0usize], 4i64, "rotated");
+    mutate.reverse!(i64)(xs);
+    assert.eqI64(xs[0usize], 2i64, "reversed");
+
+    var perm = List.new!(i64)();
+    perm.push(1i64); perm.push(2i64); perm.push(3i64);
+    var pcount: usize = 1usize;
+    while sort.nextPermutation!(i64)(perm) { pcount += 1usize; }
+    assert.eqUsize(pcount, 6usize, "3! = 6 permutations");
+
+    assert.eqUsize(editDistance("kitten", "sitting"), 3usize, "levenshtein");
+    assert.eqI64(clamp!(i64)(15i64, 0i64, 10i64), 10i64, "clamp");
+}
+
+@test
+func testBigIntAndRand() {
+    let a = big.fromStr("123456789012345678901234567890").orPanic("a");
+    let b = big.fromStr("987654321098765432109876543210").orPanic("b");
+    let sum = a.add(b);
+    assert.eqStr(sum.toStr(), "1111111110111111111011111111100", "bigint add");
+
+    let diff = a.sub(b);
+    assert.isTrue(diff.isNeg(), "bigint neg");
+    assert.eqStr(diff.toStr(), "-864197532086419753208641975320", "bigint sub");
+
+    let p = big.fromU64(1000000007u64);
+    let prod = p.mul(p);
+    assert.eqStr(prod.toStr(), "1000000014000000049", "bigint mul");
+
+    let (q, r) = prod.divRem(p).orPanic("divRem");
+    assert.eqStr(q.toStr(), "1000000007", "bigint div");
+    assert.isTrue(r.isZero(), "bigint rem");
+
+    let mp = big.modPow(big.fromU64(2u64), big.fromU64(100u64), big.fromU64(1000000007u64)).orPanic("modPow");
+    assert.eqStr(mp.toStr(), "976371285", "2^100 mod 1e9+7");
+
+    let g = big.gcd(big.fromI64(48i64), big.fromI64(18i64));
+    assert.eqStr(g.toStr(), "6", "bigint gcd");
+
+    var rng = rand.fromSeed(42u64);
+    let r1 = rng.nextU64();
+    let r2 = rng.nextU64();
+    assert.isTrue(r1 != r2, "rng advances");
+    var rng2 = rand.fromSeed(42u64);
+    assert.isTrue(rng2.nextU64() == r1, "rng deterministic");
+    let f = rng.nextF64();
+    assert.isTrue(f >= 0.0 && f < 1.0, "rng f64 in [0,1)");
+    var shuf = List.new!(i64)();
+    for i in 0i64..10i64 { shuf.push(i); }
+    rng.shuffle!(i64)(shuf);
+    sort.ascending!(i64)(shuf);
+    assert.eqI64(shuf[0usize], 0i64, "shuffle preserves elems");
+    assert.eqI64(shuf[9usize], 9i64, "shuffle preserves elems end");
+}

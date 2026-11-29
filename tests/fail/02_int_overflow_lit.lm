@@ -1,0 +1,5 @@
+// EXPECT_ERROR: out of range
+func main() {
+    let x: u8 = 256;
+    let _ = x;
+}

@@ -1,0 +1,3563 @@
+// Language Server Protocol (`lumen lsp`) over JSON-RPC 2.0 stdin/stdout.
+// Reuses lexer, parser, module loader, sema, borrow checker, fmt_tool, and doc_tool directly.
+
+import common.{
+    Span, StrId, StrPool, SourceMgr, DiagList, Diag, SliceRange,
+    strPoolNew, srcMgrNew, srcMgrAddMemory, diagListNew, strEq, strClone, strPushTo, spanZero, emptyRange
+};
+import ast.{
+    AstStore, AstMod, Decl, Expr, Pat, FieldDecl, VariantDecl, FnSig, Param, TypeExpr, ImportDecl,
+    astStoreNew,
+    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    PAT_IDENT, PAT_VARIANT, PAT_STRUCT,
+    EXPR_IDENT, EXPR_SELF, EXPR_FIELD, EXPR_CALL, EXPR_STRUCT_LIT, EXPR_GENERIC_INST,
+    CALL_UFCS, CALL_NORMAL, CALL_FMT_BUILTIN,
+    DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN,
+    TYEXPR_PATH
+};
+import module.{ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphApplyMappings, modGraphFind};
+import types.{
+    TypeId, SymId, TypeCtx, SymInfo, tyCtxNew, typeToStr, typeEq,
+    TY_ERROR, TY_STR, TY_CSTR, TY_ARRAY, TY_SLICE, TY_PTR, TY_STRUCT, TY_ENUM, TY_PARAM, TY_IFACE,
+    BTY_OPTION, BTY_RESULT, BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA,
+    BTY_ATOMIC, BTY_MUTEX, BTY_SENDER, BTY_RECEIVER,
+    SYM_FUNC, SYM_EXTERN_FUNC, SYM_STRUCT, SYM_ENUM, SYM_INTERFACE, SYM_TYPE_ALIAS, SYM_CONST, SYM_VAR, SYM_PARAM
+};
+import sema.{Sema, ModScopeEntry, Conformance, semaNew, semaCheck};
+import borrow.{borrowCheck};
+import fmt_tool.{formatSource};
+import doc_tool.{extractDocForLine, formatDeclHeader, formatFnSig, formatTypeExpr};
+import std.io;
+import std.io.{read, write, flush};
+import std.os;
+import std.fmt;
+import std.fs;
+import std.path;
+import std.parse;
+import std.strings;
+import std.time;
+import std.net.url;
+import std.json;
+import std.json.{
+    JsonDoc, jsonDocNew, root, setRoot,
+    addNull, addBool, addInt, addStr, addArray, addObject,
+    arrayPush, objectSet, kind, asInt, asStr, objectGet, getStrField, getIntField, getBoolField, arrayLen, arrayGet
+};
+
+// =========================================================================
+// URI <-> filesystem path conversion
+// =========================================================================
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    if lo >= hi || hi > bs.len() { return String.new(); }
+    return String.fromUtf8(bs[lo..hi]).orPanic("lsp slice");
+}
+
+func uriToPath(uri: in str) -> String {
+    if strings.startsWith(uri, "file://") {
+        let rest = sliceStr(uri.bytes(), 7usize, uri.len());
+        match url.decodeQuery(rest) {
+            Ok(p) => { return p; }
+            Err(_) => { return rest; }
+        }
+    }
+    return String.from(uri);
+}
+
+func pathToUri(p: in str) -> String {
+    if strings.startsWith(p, "file://") { return String.from(p); }
+    var out = String.from("file://");
+    if !strings.startsWith(p, "/") {
+        match os.cwd() {
+            Ok(c) => {
+                out.pushStr(path.join(c, p));
+                return out;
+            }
+            Err(_) => {}
+        }
+    }
+    out.pushStr(p);
+    return out;
+}
+
+// =========================================================================
+// JSON-RPC 2.0 Framing over stdin/stdout (Content-Length headers)
+// =========================================================================
+
+func readStdinByte(st: inout io.Stdin) -> Option!(u8) {
+    var b: [1]u8 = [0u8];
+    match st.read(b) {
+        Ok(n) => {
+            if n == 0usize { return None; }
+            return Some(b[0usize]);
+        }
+        Err(_) => { return None; }
+    }
+}
+
+func readLspMessage(st: inout io.Stdin) -> Option!(String) {
+    var content_len: usize = 0usize;
+    var has_len = false;
+    var line = List.new!(u8)();
+    while true {
+        match readStdinByte(st) {
+            None => { return None; }
+            Some(b) => {
+                if b == 10u8 { // '\n'
+                    if line.len() > 0usize && line[line.len() - 1usize] == 13u8 {
+                        let _ = line.pop();
+                    }
+                    if line.len() == 0usize {
+                        // End of headers
+                        if has_len { break; }
+                        continue;
+                    }
+                    let hstr = String.fromUtf8(line).orPanic("lsp hdr");
+                    line.clear();
+                    var hk = String.new();
+                    var hv = String.new();
+                    let ok = strings.splitOnce(hstr, ":", func(a: in str, b: in str) {
+                        hk = strings.toAsciiLower(strings.trim(a));
+                        hv = strings.trim(b);
+                    });
+                    if ok && strEq(hk, "content-length") {
+                        match parse.toU64(hv) {
+                            Ok(v) => { content_len = cast!(usize)(v); has_len = true; }
+                            Err(_) => {}
+                        }
+                    }
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    }
+    if content_len == 0usize { return Some(String.new()); }
+    var body = List.withCap!(u8)(content_len);
+    for _ in 0usize..content_len { body.push(0u8); }
+    var got: usize = 0usize;
+    while got < content_len {
+        match st.read(body[got..content_len]) {
+            Ok(n) => {
+                if n == 0usize { return None; }
+                got += n;
+            }
+            Err(_) => { return None; }
+        }
+    }
+    match String.fromUtf8(body) {
+        Ok(s) => { return Some(s); }
+        Err(_) => { return None; }
+    }
+}
+
+func writeLspMessage(so: inout io.Stdout, payload: in str) {
+    var frame = String.from("Content-Length: ");
+    frame.pushStr(fmt.u64Str(cast!(u64)(payload.len())));
+    frame.pushStr("\r\n\r\n");
+    frame.pushStr(payload);
+    let _ = io.writeAll!(io.Stdout)(so, frame.bytes());
+    let _ = so.flush();
+}
+
+// =========================================================================
+// Open Document Tracking & Compiler Analysis Context
+// =========================================================================
+
+struct OpenDoc {
+    uri: String,
+    file_path: String,
+    content: String,
+    last_good_content: String,
+}
+
+struct LspState {
+    std_dir: String,
+    cli_mod_maps: List!(ModMapping),
+    docs: List!(OpenDoc),
+    shutdown_requested: bool,
+    has_cache: bool,
+    cache_uri: String,
+    cache_dirty: bool,
+    last_analyze_ms: u64,
+    cache: Analysis,
+}
+
+func emptyAnalysis() -> Analysis {
+    var pool = strPoolNew();
+    var sm = srcMgrNew();
+    var diags = diagListNew();
+    var ast = astStoreNew();
+    var mg = modGraphNew();
+    var tc = tyCtxNew();
+    var s = semaNew(tc, pool);
+    return Analysis {
+        pool: pool, sm: sm, diags: diags, ast: ast, mg: mg, tc: tc, sema: s, root_fid: -1, loaded: false,
+    };
+}
+
+func findDoc(st: in LspState, uri: in str) -> Option!(usize) {
+    for i in 0usize..st.docs.len() {
+        var hit = false;
+        st.docs.withRef(i, func(d: in OpenDoc) {
+            if strEq(d.uri, uri) { hit = true; }
+        });
+        if hit { return Some(i); }
+    }
+    return None;
+}
+
+func upsertDoc(st: inout LspState, uri: in str, content: in str) {
+    let fp = uriToPath(uri);
+    var prev_good = String.new();
+    match findDoc(st, uri) {
+        Some(idx) => {
+            st.docs.withRef(idx, func(d: in OpenDoc) {
+                prev_good = String.from(d.last_good_content);
+            });
+            let entry = OpenDoc {
+                uri: String.from(uri),
+                file_path: fp,
+                content: String.from(content),
+                last_good_content: prev_good,
+            };
+            let _ = st.docs.replace(idx, entry);
+        }
+        None => {
+            let entry = OpenDoc {
+                uri: String.from(uri),
+                file_path: fp,
+                content: String.from(content),
+                last_good_content: String.from(content),
+            };
+            st.docs.push(entry);
+        }
+    }
+}
+
+func saveLastGoodContent(st: inout LspState, uri: in str, content: in str) {
+    match findDoc(st, uri) {
+        Some(idx) => {
+            var fp = String.new();
+            var cur = String.new();
+            st.docs.withRef(idx, func(d: in OpenDoc) {
+                fp = String.from(d.file_path);
+                cur = String.from(d.content);
+            });
+            let entry = OpenDoc {
+                uri: String.from(uri),
+                file_path: fp,
+                content: cur,
+                last_good_content: String.from(content),
+            };
+            let _ = st.docs.replace(idx, entry);
+        }
+        None => {}
+    }
+}
+
+func getLastGoodContent(st: in LspState, uri: in str) -> Option!((String, String)) {
+    match findDoc(st, uri) {
+        Some(idx) => {
+            var fp = String.new();
+            var good = String.new();
+            st.docs.withRef(idx, func(d: in OpenDoc) {
+                fp = String.from(d.file_path);
+                good = String.from(d.last_good_content);
+            });
+            if good.len() > 0usize {
+                return Some((fp, good));
+            }
+            return None;
+        }
+        None => { return None; }
+    }
+}
+
+func removeDoc(st: inout LspState, uri: in str) {
+    match findDoc(st, uri) {
+        Some(idx) => { let _ = st.docs.take(idx); }
+        None => {}
+    }
+}
+
+func getDocContent(st: in LspState, uri: in str) -> Option!((String, String)) {
+    match findDoc(st, uri) {
+        Some(idx) => {
+            var fp = String.new();
+            var content = String.new();
+            st.docs.withRef(idx, func(d: in OpenDoc) {
+                fp = String.from(d.file_path);
+                content = String.from(d.content);
+            });
+            return Some((fp, content));
+        }
+        None => {
+            let fp = uriToPath(uri);
+            match fs.readToString(fp) {
+                Ok(c) => { return Some((fp, c)); }
+                Err(_) => { return None; }
+            }
+        }
+    }
+}
+
+struct Analysis {
+    pool: StrPool,
+    sm: SourceMgr,
+    diags: DiagList,
+    ast: AstStore,
+    mg: ModGraph,
+    tc: TypeCtx,
+    sema: Sema,
+    root_fid: i32,
+    loaded: bool,
+}
+
+func analyzeContent(st: in LspState, fp: in str, content: in str) -> Analysis {
+    var pool = strPoolNew();
+    var sm = srcMgrNew();
+    // Preload all open documents into SourceMgr so cross-file edits are live
+    for i in 0usize..st.docs.len() {
+        st.docs.withRef(i, func(d: in OpenDoc) {
+            if !strEq(d.file_path, fp) {
+                let _ = srcMgrAddMemory(sm, d.file_path, d.content);
+            }
+        });
+    }
+    let root_fid = srcMgrAddMemory(sm, fp, content);
+
+    var diags = diagListNew();
+    var ast = astStoreNew();
+    var mg = modGraphNew();
+    mg.std_dir = String.from(st.std_dir);
+    match manifestLoad(fp) {
+        Ok(mf) => { modGraphApplyMappings(mg, mf.modules); }
+        Err(_) => {}
+    }
+    modGraphApplyMappings(mg, st.cli_mod_maps);
+    let loaded = modGraphLoadSingle(mg, fp, ast, sm, pool, diags);
+    var tc = tyCtxNew();
+    var s = semaNew(tc, pool);
+    if loaded && mg.root_mod >= 0 {
+        let ok = semaCheck(s, mg, tc, ast, pool, diags);
+        if ok {
+            let _ = borrowCheck(mg, tc, ast, pool, diags);
+        }
+    }
+    return Analysis {
+        pool: pool, sm: sm, diags: diags, ast: ast, mg: mg, tc: tc, sema: s, root_fid: root_fid, loaded: loaded,
+    };
+}
+
+func analyzeUri(st: in LspState, uri: in str) -> Option!(Analysis) {
+    match getDocContent(st, uri) {
+        Some(pr) => {
+            let (fp, content) = pr;
+            return Some(analyzeContent(st, fp, content));
+        }
+        None => { return None; }
+    }
+}
+
+func refreshCacheAndPublish(st: inout LspState, so: inout io.Stdout, uri: in str, do_publish: bool) -> bool {
+    let t0 = time.now();
+    match analyzeUri(st, uri) {
+        Some(an) => {
+            let dur = time.elapsed(t0);
+            st.last_analyze_ms = dur.nanos / 1000000u64;
+            if do_publish {
+                publishDiagnostics(so, uri, an);
+            }
+            if an.loaded && an.mg.root_mod >= 0 {
+                match getDocContent(st, uri) {
+                    Some(pr) => {
+                        let (_, txt) = pr;
+                        saveLastGoodContent(st, uri, txt);
+                    }
+                    None => {}
+                }
+                st.cache = an;
+                st.cache_uri = String.from(uri);
+                st.has_cache = true;
+                st.cache_dirty = false;
+                return true;
+            }
+            // Keep previous good cache for same URI if parse failed mid-edit
+            if st.has_cache && strEq(st.cache_uri, uri) {
+                return true;
+            }
+            st.cache = an;
+            st.cache_uri = String.from(uri);
+            st.has_cache = true;
+            st.cache_dirty = true;
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+// Ensure st.cache holds an Analysis for `uri`.
+// If `allow_stale` is true (e.g. completion/signatureHelp while typing in a large project),
+// reuses st.cache without re-running full analysis!
+func ensureCacheForUri(st: inout LspState, uri: in str, allow_stale: bool) -> bool {
+    if st.has_cache && strEq(st.cache_uri, uri) {
+        if !st.cache_dirty || allow_stale {
+            return true;
+        }
+    }
+    let t0 = time.now();
+    match analyzeUri(st, uri) {
+        Some(an) => {
+            let dur = time.elapsed(t0);
+            st.last_analyze_ms = dur.nanos / 1000000u64;
+            if an.loaded && an.mg.root_mod >= 0 {
+                st.cache = an;
+                st.cache_uri = String.from(uri);
+                st.has_cache = true;
+                st.cache_dirty = false;
+                return true;
+            }
+            if st.has_cache && strEq(st.cache_uri, uri) {
+                return true;
+            }
+            st.cache = an;
+            st.cache_uri = String.from(uri);
+            st.has_cache = true;
+            st.cache_dirty = true;
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+// =========================================================================
+// JSON Builders for LSP Objects
+// =========================================================================
+
+func addPos(doc: inout JsonDoc, line0: i64, col0: i64) -> usize {
+    let o = doc.addObject();
+    var l = line0; if l < 0i64 { l = 0i64; }
+    var c = col0; if c < 0i64 { c = 0i64; }
+    let li = doc.addInt(l);
+    let ci = doc.addInt(c);
+    doc.objectSet(o, "line", li);
+    doc.objectSet(o, "character", ci);
+    return o;
+}
+
+func addRange(doc: inout JsonDoc, sline0: i64, scol0: i64, eline0: i64, ecol0: i64) -> usize {
+    let o = doc.addObject();
+    let s = addPos(doc, sline0, scol0);
+    let e = addPos(doc, eline0, ecol0);
+    doc.objectSet(o, "start", s);
+    doc.objectSet(o, "end", e);
+    return o;
+}
+
+func addSpanRange(doc: inout JsonDoc, sp: Span) -> usize {
+    var l0 = cast!(i64)(sp.line) - 1i64;
+    var c0 = cast!(i64)(sp.col) - 1i64;
+    if l0 < 0i64 { l0 = 0i64; }
+    if c0 < 0i64 { c0 = 0i64; }
+    var len = cast!(i64)(sp.len);
+    if len < 1i64 { len = 1i64; }
+    return addRange(doc, l0, c0, l0, c0 + len);
+}
+
+func setRpcId(out_doc: inout JsonDoc, resp_obj: usize, req_doc: in JsonDoc, req_root: usize) {
+    match req_doc.objectGet(req_root, "id") {
+        Some(id_node) => {
+            match req_doc.asInt(id_node) {
+                Some(iv) => {
+                    let v = out_doc.addInt(iv);
+                    out_doc.objectSet(resp_obj, "id", v);
+                }
+                None => {
+                    match req_doc.asStr(id_node) {
+                        Some(sv) => {
+                            let v = out_doc.addStr(sv);
+                            out_doc.objectSet(resp_obj, "id", v);
+                        }
+                        None => {
+                            let v = out_doc.addNull();
+                            out_doc.objectSet(resp_obj, "id", v);
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            let v = out_doc.addNull();
+            out_doc.objectSet(resp_obj, "id", v);
+        }
+    }
+}
+
+func publishDiagnostics(so: inout io.Stdout, uri: in str, an: in Analysis) {
+    var doc = jsonDocNew();
+    let root_o = doc.addObject();
+    let jv = doc.addStr("2.0");
+    let jm = doc.addStr("textDocument/publishDiagnostics");
+    let params_o = doc.addObject();
+    let uri_v = doc.addStr(uri);
+    let diag_arr = doc.addArray();
+
+    for i in 0usize..an.diags.items.len() {
+        let dg = an.diags.items[i];
+        if dg.span.file_id >= 0 && dg.span.file_id != an.root_fid && an.root_fid >= 0 {
+            continue;
+        }
+        let d_o = doc.addObject();
+        let r_o = addSpanRange(doc, dg.span);
+        let sev_v = doc.addInt(1i64);
+        let src_v = doc.addStr("lumen");
+        let msg_v = doc.addStr(strClone(an.pool, dg.msg_id));
+        doc.objectSet(d_o, "range", r_o);
+        doc.objectSet(d_o, "severity", sev_v);
+        doc.objectSet(d_o, "source", src_v);
+        doc.objectSet(d_o, "message", msg_v);
+        doc.arrayPush(diag_arr, d_o);
+    }
+
+    doc.objectSet(params_o, "uri", uri_v);
+    doc.objectSet(params_o, "diagnostics", diag_arr);
+    doc.objectSet(root_o, "jsonrpc", jv);
+    doc.objectSet(root_o, "method", jm);
+    doc.objectSet(root_o, "params", params_o);
+    doc.setRoot(root_o);
+    writeLspMessage(so, json.stringify(doc));
+}
+
+func clearDiagnostics(so: inout io.Stdout, uri: in str) {
+    var doc = jsonDocNew();
+    let root_o = doc.addObject();
+    let jv = doc.addStr("2.0");
+    let jm = doc.addStr("textDocument/publishDiagnostics");
+    let params_o = doc.addObject();
+    let uri_v = doc.addStr(uri);
+    let empty_arr = doc.addArray();
+    doc.objectSet(params_o, "uri", uri_v);
+    doc.objectSet(params_o, "diagnostics", empty_arr);
+    doc.objectSet(root_o, "jsonrpc", jv);
+    doc.objectSet(root_o, "method", jm);
+    doc.objectSet(root_o, "params", params_o);
+    doc.setRoot(root_o);
+    writeLspMessage(so, json.stringify(doc));
+}
+
+// =========================================================================
+// Cursor Span Matching & Symbol / Hover / Definition Resolution
+// =========================================================================
+
+func spanContains(sp: Span, fid: i32, line1: i32, col1: i32) -> bool {
+    if sp.file_id != fid || sp.line != line1 { return false; }
+    var slen = sp.len;
+    if slen < 1 { slen = 1; }
+    return col1 >= sp.col && col1 <= sp.col + slen;
+}
+
+func getModComments(ast: in AstStore, mod_id: i32) -> SliceRange {
+    if mod_id >= 0 && cast!(usize)(mod_id) < ast.mods.len() {
+        return ast.mods[cast!(usize)(mod_id)].comments;
+    }
+    return emptyRange();
+}
+
+func formatSymHover(an: in Analysis, sym_id: SymId) -> String {
+    if sym_id < 0 || cast!(usize)(sym_id) >= an.tc.syms.len() { return String.new(); }
+    let si = an.tc.syms[cast!(usize)(sym_id)];
+    var sig = String.new();
+    var doc_txt = String.new();
+    if si.decl_id >= 0 && cast!(usize)(si.decl_id) < an.ast.decls.len() {
+        sig = formatDeclHeader(an.ast, an.pool, si.decl_id);
+        let d = an.ast.decls[cast!(usize)(si.decl_id)];
+        doc_txt = extractDocForLine(an.ast.comments, getModComments(an.ast, si.mod_id), an.pool, d.span.line, false);
+    } else {
+        strPushTo(an.pool, si.name_id, sig);
+        if si.ty >= 0 {
+            sig.pushStr(": ");
+            var tbuf = String.new();
+            typeToStr(an.tc, an.pool, si.ty, tbuf);
+            sig.pushStr(tbuf);
+        }
+    }
+    var md = String.from("```lumen\n");
+    md.pushStr(sig);
+    md.pushStr("\n```");
+    if doc_txt.len() > 0usize {
+        md.pushStr("\n\n");
+        md.pushStr(doc_txt);
+    }
+    return md;
+}
+
+func findFieldDeclAtExpr(an: in Analysis, e: Expr) -> Option!((FieldDecl, i32)) {
+    if e.kind != EXPR_FIELD || e.a < 0 || e.field_idx < 0 { return None; }
+    var lhs_ty = an.ast.exprs[cast!(usize)(e.a)].resolved_ty;
+    if lhs_ty < 0 || cast!(usize)(lhs_ty) >= an.tc.types.len() { return None; }
+    if an.tc.types[cast!(usize)(lhs_ty)].kind == TY_PTR && an.tc.types[cast!(usize)(lhs_ty)].elem >= 0 {
+        lhs_ty = an.tc.types[cast!(usize)(lhs_ty)].elem;
+    }
+    let lti = an.tc.types[cast!(usize)(lhs_ty)];
+    if lti.kind != TY_STRUCT || lti.sym < 0 { return None; }
+    let ssi = an.tc.syms[cast!(usize)(lti.sym)];
+    if ssi.decl_id < 0 { return None; }
+    let d = an.ast.decls[cast!(usize)(ssi.decl_id)];
+    if e.field_idx >= d.list1.count { return None; }
+    let fd = an.ast.fields[cast!(usize)(d.list1.start + e.field_idx)];
+    return Some((fd, ssi.mod_id));
+}
+
+func wordAtLineColBytes(lbs: in [u8], col1: i32) -> String {
+    if lbs.len() == 0usize { return String.new(); }
+    var pos: usize = 0usize;
+    if col1 > 1 { pos = cast!(usize)(col1 - 1); }
+    if pos >= lbs.len() { pos = lbs.len() - 1usize; }
+    if !isIdentByte(lbs[pos]) {
+        if pos > 0usize && isIdentByte(lbs[pos - 1usize]) {
+            pos -= 1usize;
+        } else {
+            return String.new();
+        }
+    }
+    var s = pos;
+    while s > 0usize && isIdentByte(lbs[s - 1usize]) { s -= 1usize; }
+    var e = pos + 1usize;
+    while e < lbs.len() && isIdentByte(lbs[e]) { e += 1usize; }
+    return sliceStr(lbs, s, e);
+}
+
+func getWordAt(an: in Analysis, fid: i32, line1: i32, col1: i32) -> String {
+    let content = getFileContent(an.sm, fid);
+    if content.len() == 0usize { return String.new(); }
+    let line_str = getLineSlice(content, line1);
+    return wordAtLineColBytes(line_str.bytes(), col1);
+}
+
+func findModAliasTarget(an: in Analysis, mod_id: i32, alias_name: in str) -> i32 {
+    if mod_id < 0 || alias_name.len() == 0usize { return -1; }
+    for i in 0usize..an.sema.scope_entries.len() {
+        let e = an.sema.scope_entries[i];
+        if e.mod_id == mod_id && e.target_mod >= 0 && strEq(strClone(an.pool, e.name_id), alias_name) {
+            return e.target_mod;
+        }
+    }
+    return -1;
+}
+
+func resolveTypeExprSym(an: in Analysis, te: TypeExpr) -> SymId {
+    if te.kind != TYEXPR_PATH || te.segs.count <= 0 { return -1; }
+    let target_name = strClone(an.pool, an.ast.ints[cast!(usize)(te.segs.start + te.segs.count - 1)]);
+    var target_mod: i32 = -1;
+    if te.segs.count >= 2 && an.mg.root_mod >= 0 {
+        let mod_alias = strClone(an.pool, an.ast.ints[cast!(usize)(te.segs.start)]);
+        target_mod = findModAliasTarget(an, an.mg.root_mod, mod_alias);
+    }
+    if target_mod >= 0 {
+        for si in 0usize..an.tc.syms.len() {
+            let sym = an.tc.syms[si];
+            if sym.mod_id == target_mod &&
+               (sym.kind == SYM_STRUCT || sym.kind == SYM_ENUM || sym.kind == SYM_INTERFACE || sym.kind == SYM_TYPE_ALIAS) &&
+               strEq(strClone(an.pool, sym.name_id), target_name) {
+                return sym.id;
+            }
+        }
+    }
+    // Prefer symbol in root_mod scope first
+    if an.mg.root_mod >= 0 {
+        for i in 0usize..an.sema.scope_entries.len() {
+            let e = an.sema.scope_entries[i];
+            if e.mod_id == an.mg.root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), target_name) {
+                let sym = an.tc.syms[cast!(usize)(e.sym)];
+                if sym.kind == SYM_STRUCT || sym.kind == SYM_ENUM || sym.kind == SYM_INTERFACE || sym.kind == SYM_TYPE_ALIAS {
+                    return sym.id;
+                }
+            }
+        }
+    }
+    for si in 0usize..an.tc.syms.len() {
+        let sym = an.tc.syms[si];
+        if (sym.kind == SYM_STRUCT || sym.kind == SYM_ENUM || sym.kind == SYM_INTERFACE || sym.kind == SYM_TYPE_ALIAS) &&
+           sym.span.line > 0 && strEq(strClone(an.pool, sym.name_id), target_name) {
+            return sym.id;
+        }
+    }
+    return -1;
+}
+
+func unwrapCallCallee(an: in Analysis, callee_id: i32) -> i32 {
+    if callee_id < 0 { return -1; }
+    let c = an.ast.exprs[cast!(usize)(callee_id)];
+    if c.kind == EXPR_GENERIC_INST && c.a >= 0 {
+        return c.a;
+    }
+    return callee_id;
+}
+
+func resolveHoverAt(an: in Analysis, line1: i32, col1: i32) -> Option!(String) {
+    // 1. Check calls where cursor is on the UFCS/direct callee identifier or field
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_CALL && e.resolved_sym >= 0 && e.a >= 0 {
+            let cal = an.ast.exprs[cast!(usize)(e.a)];
+            if spanContains(cal.span, an.root_fid, line1, col1) {
+                return Some(formatSymHover(an, e.resolved_sym));
+            }
+        }
+    }
+
+    // 2. Check innermost matching expression at cursor
+    var best_expr: i32 = -1;
+    var best_len: i32 = 2147483647;
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if spanContains(e.span, an.root_fid, line1, col1) {
+            if e.span.len <= best_len {
+                best_len = e.span.len;
+                best_expr = cast!(i32)(i);
+            }
+        }
+    }
+    if best_expr >= 0 {
+        let e = an.ast.exprs[cast!(usize)(best_expr)];
+        if e.kind == EXPR_FIELD {
+            match findFieldDeclAtExpr(an, e) {
+                Some(pr) => {
+                    let (fd, fmod) = pr;
+                    var sig = String.new();
+                    if fd.is_pub { sig.pushStr("pub "); }
+                    strPushTo(an.pool, fd.name_id, sig);
+                    sig.pushStr(": ");
+                    sig.pushStr(formatTypeExpr(an.ast, an.pool, fd.type_expr));
+                    let fdoc = extractDocForLine(an.ast.comments, getModComments(an.ast, fmod), an.pool, fd.span.line, true);
+                    var md = String.from("```lumen\n");
+                    md.pushStr(sig);
+                    md.pushStr("\n```");
+                    if fdoc.len() > 0usize { md.pushStr("\n\n"); md.pushStr(fdoc); }
+                    return Some(md);
+                }
+                None => {}
+            }
+        }
+        if e.resolved_sym >= 0 {
+            return Some(formatSymHover(an, e.resolved_sym));
+        }
+        if e.resolved_ty >= 0 {
+            var tbuf = String.new();
+            typeToStr(an.tc, an.pool, e.resolved_ty, tbuf);
+            var md = String.from("```lumen\n");
+            md.pushStr(tbuf);
+            md.pushStr("\n```");
+            return Some(md);
+        }
+    }
+
+    // 3. Check parameters & declarations in root module
+    for i in 0usize..an.ast.params.len() {
+        let p = an.ast.params[i];
+        if p.sym_id >= 0 && spanContains(p.span, an.root_fid, line1, col1) {
+            return Some(formatSymHover(an, p.sym_id));
+        }
+    }
+    if an.mg.root_mod >= 0 {
+        let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+        for i in 0..rm.decls.count {
+            let did = an.ast.ints[cast!(usize)(rm.decls.start + i)];
+            let d = an.ast.decls[cast!(usize)(did)];
+            if d.span.line == line1 && d.sym_id >= 0 {
+                return Some(formatSymHover(an, d.sym_id));
+            }
+        }
+    }
+    return None;
+}
+
+func resolveDefinitionAt(an: in Analysis, line1: i32, col1: i32) -> Option!(Span) {
+    let word = getWordAt(an, an.root_fid, line1, col1);
+
+    // 1. Check imports on this line (jump to specific imported symbol if cursor is on it, else module file)
+    if an.mg.root_mod >= 0 {
+        let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+        for i in 0..rm.imports.count {
+            let imp = an.ast.imports[cast!(usize)(rm.imports.start + i)];
+            if imp.span.line == line1 {
+                var mname = String.new();
+                for j in 0..imp.path.count {
+                    if j > 0 { mname.push('.'); }
+                    strPushTo(an.pool, an.ast.ints[cast!(usize)(imp.path.start + j)], mname);
+                }
+                for mi in 0usize..an.ast.mods.len() {
+                    let am = an.ast.mods[mi];
+                    if am.file_id >= 0 && strEq(strClone(an.pool, am.name_id), mname) {
+                        // If cursor is on an item in `import mod.{item1, item2}`, jump to that item's declaration!
+                        if word.len() > 0usize && imp.items.count > 0 {
+                            for ii in 0..imp.items.count {
+                                let iname = strClone(an.pool, an.ast.ints[cast!(usize)(imp.items.start + ii)]);
+                                if strEq(iname, word) {
+                                    for sei in 0usize..an.sema.scope_entries.len() {
+                                        let se = an.sema.scope_entries[sei];
+                                        if se.mod_id == cast!(i32)(mi) && !se.is_import && se.sym >= 0 &&
+                                           strEq(strClone(an.pool, se.name_id), word) {
+                                            let sp = an.tc.syms[cast!(usize)(se.sym)].span;
+                                            if sp.line > 0 { return Some(sp); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Some(Span { file_id: am.file_id, offset: 0, len: 1, line: 1, col: 1 });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check calls whose callee matches cursor (handles UFCS, generic `fn!(T)()`, module calls `mod.fn()`, and fmt builtins!)
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_CALL && e.a >= 0 {
+            let cal_id = unwrapCallCallee(an, e.a);
+            let cal = an.ast.exprs[cast!(usize)(cal_id)];
+            // If `mod.fn(...)` and cursor is specifically on `mod`, jump to module file
+            if cal.kind == EXPR_FIELD && cal.a >= 0 && an.mg.root_mod >= 0 {
+                let base_e = an.ast.exprs[cast!(usize)(cal.a)];
+                if base_e.kind == EXPR_IDENT && spanContains(base_e.span, an.root_fid, line1, col1) {
+                    let tm = findModAliasTarget(an, an.mg.root_mod, strClone(an.pool, base_e.text_id));
+                    if tm >= 0 && cast!(usize)(tm) < an.ast.mods.len() {
+                        let am = an.ast.mods[cast!(usize)(tm)];
+                        if am.file_id >= 0 {
+                            return Some(Span { file_id: am.file_id, offset: 0, len: 1, line: 1, col: 1 });
+                        }
+                    }
+                }
+            }
+            if spanContains(cal.span, an.root_fid, line1, col1) || spanContains(an.ast.exprs[cast!(usize)(e.a)].span, an.root_fid, line1, col1) {
+                if e.resolved_sym >= 0 {
+                    let sp = an.tc.syms[cast!(usize)(e.resolved_sym)].span;
+                    if sp.line > 0 { return Some(sp); }
+                }
+                // Compiler fmt builtins (`io.printf`, `io.eprintf`, `fmt.sprintf`, `fmt.bprintf`, `fmt.fprintf`) -> jump to std.io / std.fmt!
+                if e.call_kind == CALL_FMT_BUILTIN && cal.kind == EXPR_FIELD && cal.a >= 0 && an.mg.root_mod >= 0 {
+                    let base_e = an.ast.exprs[cast!(usize)(cal.a)];
+                    if base_e.kind == EXPR_IDENT {
+                        let tm = findModAliasTarget(an, an.mg.root_mod, strClone(an.pool, base_e.text_id));
+                        if tm >= 0 && cast!(usize)(tm) < an.ast.mods.len() {
+                            let am = an.ast.mods[cast!(usize)(tm)];
+                            if am.file_id >= 0 {
+                                return Some(Span { file_id: am.file_id, offset: 0, len: 1, line: 1, col: 1 });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check innermost expression at cursor (identifiers, module aliases, struct fields, struct literals)
+    var best_expr: i32 = -1;
+    var best_len: i32 = 2147483647;
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if spanContains(e.span, an.root_fid, line1, col1) {
+            if e.span.len <= best_len {
+                best_len = e.span.len;
+                best_expr = cast!(i32)(i);
+            }
+        }
+    }
+    if best_expr >= 0 {
+        let e = an.ast.exprs[cast!(usize)(best_expr)];
+        if e.kind == EXPR_FIELD {
+            match findFieldDeclAtExpr(an, e) {
+                Some(pr) => {
+                    let (fd, _) = pr;
+                    return Some(fd.span);
+                }
+                None => {}
+            }
+        }
+        if e.kind == EXPR_STRUCT_LIT && e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym >= 0 {
+                let sp = an.tc.syms[cast!(usize)(ti.sym)].span;
+                if sp.line > 0 { return Some(sp); }
+            }
+        }
+        if e.resolved_sym >= 0 {
+            let sp = an.tc.syms[cast!(usize)(e.resolved_sym)].span;
+            if sp.line > 0 { return Some(sp); }
+        }
+        // Module alias identifier (`os`, `io`, `fs`, `desktop`, `instance`, ...)
+        if e.kind == EXPR_IDENT && an.mg.root_mod >= 0 {
+            let tm = findModAliasTarget(an, an.mg.root_mod, strClone(an.pool, e.text_id));
+            if tm >= 0 && cast!(usize)(tm) < an.ast.mods.len() {
+                let am = an.ast.mods[cast!(usize)(tm)];
+                if am.file_id >= 0 {
+                    return Some(Span { file_id: am.file_id, offset: 0, len: 1, line: 1, col: 1 });
+                }
+            }
+        }
+    }
+
+    // 4. Check struct literals whose header is on `line1` (multi-line struct literal `instance.Instance { ... }`)
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_STRUCT_LIT && e.span.file_id == an.root_fid && e.span.line == line1 &&
+           e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym >= 0 {
+                let ssi = an.tc.syms[cast!(usize)(ti.sym)];
+                if ssi.span.line > 0 && strEq(strClone(an.pool, ssi.name_id), word) {
+                    return Some(ssi.span);
+                }
+            }
+        }
+    }
+
+    // 5. Check innermost pattern (`PAT_VARIANT`, `PAT_STRUCT`)
+    var best_pat: i32 = -1;
+    var best_pat_len: i32 = 2147483647;
+    for i in 0usize..an.ast.pats.len() {
+        let p = an.ast.pats[i];
+        if (p.kind == PAT_VARIANT || p.kind == PAT_STRUCT) && spanContains(p.span, an.root_fid, line1, col1) {
+            if p.span.len <= best_pat_len {
+                best_pat_len = p.span.len;
+                best_pat = cast!(i32)(i);
+            }
+        }
+    }
+    if best_pat >= 0 {
+        let p = an.ast.pats[cast!(usize)(best_pat)];
+        if p.kind == PAT_VARIANT && p.resolved_ty >= 0 && cast!(usize)(p.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(p.resolved_ty)];
+            if ti.kind == TY_ENUM && ti.sym >= 0 {
+                let esi = an.tc.syms[cast!(usize)(ti.sym)];
+                if p.variant_idx >= 0 && p.variant_idx < esi.variants.count {
+                    let rv = an.tc.variants[cast!(usize)(esi.variants.start + p.variant_idx)];
+                    if rv.span.line > 0 && strEq(strClone(an.pool, rv.name_id), word) {
+                        return Some(rv.span);
+                    }
+                }
+                if esi.span.line > 0 { return Some(esi.span); }
+            }
+        } else if p.kind == PAT_STRUCT && p.resolved_ty >= 0 && cast!(usize)(p.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(p.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym >= 0 {
+                let sp = an.tc.syms[cast!(usize)(ti.sym)].span;
+                if sp.line > 0 { return Some(sp); }
+            }
+        }
+    }
+
+    // 6. Check TypeExpr paths (module-aware lookup for `fs.Error`, `io.Error`, `instance.Instance`, etc.)
+    for i in 0usize..an.ast.texprs.len() {
+        let te = an.ast.texprs[i];
+        if te.kind == TYEXPR_PATH && te.segs.count > 0 && spanContains(te.span, an.root_fid, line1, col1) {
+            // If cursor is on the module prefix of `mod.Type`, jump to module file
+            if te.segs.count >= 2 && an.mg.root_mod >= 0 {
+                let mod_alias = strClone(an.pool, an.ast.ints[cast!(usize)(te.segs.start)]);
+                if strEq(mod_alias, word) {
+                    let tm = findModAliasTarget(an, an.mg.root_mod, mod_alias);
+                    if tm >= 0 && cast!(usize)(tm) < an.ast.mods.len() {
+                        let am = an.ast.mods[cast!(usize)(tm)];
+                        if am.file_id >= 0 {
+                            return Some(Span { file_id: am.file_id, offset: 0, len: 1, line: 1, col: 1 });
+                        }
+                    }
+                }
+            }
+            let sym_id = resolveTypeExprSym(an, te);
+            if sym_id >= 0 {
+                let sp = an.tc.syms[cast!(usize)(sym_id)].span;
+                if sp.line > 0 { return Some(sp); }
+            }
+        }
+    }
+    return None;
+}
+
+func buildDocumentSymbols(doc: inout JsonDoc, an: in Analysis) -> usize {
+    let arr = doc.addArray();
+    if an.mg.root_mod < 0 { return arr; }
+    let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+    for i in 0..rm.decls.count {
+        let did = an.ast.ints[cast!(usize)(rm.decls.start + i)];
+        let d = an.ast.decls[cast!(usize)(did)];
+        if d.kind == DECL_IMPL || d.kind == DECL_EXTERN { continue; }
+        var skind: i64 = 12i64; // Function
+        var sname = strClone(an.pool, d.name_id);
+        if d.kind == DECL_FUNC {
+            skind = 12i64;
+            let sig = an.ast.fn_sigs[cast!(usize)(d.a)];
+            sname = strClone(an.pool, sig.name_id);
+        } else if d.kind == DECL_STRUCT { skind = 23i64; }
+        else if d.kind == DECL_ENUM { skind = 10i64; }
+        else if d.kind == DECL_INTERFACE { skind = 11i64; }
+        else if d.kind == DECL_CONST { skind = 14i64; }
+        else if d.kind == DECL_TYPE_ALIAS { skind = 26i64; }
+
+        let sym_o = doc.addObject();
+        let nm = doc.addStr(sname);
+        let kd = doc.addInt(skind);
+        let rg = addSpanRange(doc, d.span);
+        let srg = addSpanRange(doc, d.span);
+        doc.objectSet(sym_o, "name", nm);
+        doc.objectSet(sym_o, "kind", kd);
+        doc.objectSet(sym_o, "range", rg);
+        doc.objectSet(sym_o, "selectionRange", srg);
+
+        // Children for struct fields, enum variants, interface methods
+        if d.kind == DECL_STRUCT && d.list1.count > 0 {
+            let ch = doc.addArray();
+            for fi in 0..d.list1.count {
+                let f = an.ast.fields[cast!(usize)(d.list1.start + fi)];
+                let fo = doc.addObject();
+                let fnm = doc.addStr(strClone(an.pool, f.name_id));
+                let fkd = doc.addInt(8i64); // Field
+                let frg = addSpanRange(doc, f.span);
+                let fsrg = addSpanRange(doc, f.span);
+                doc.objectSet(fo, "name", fnm);
+                doc.objectSet(fo, "kind", fkd);
+                doc.objectSet(fo, "range", frg);
+                doc.objectSet(fo, "selectionRange", fsrg);
+                doc.arrayPush(ch, fo);
+            }
+            doc.objectSet(sym_o, "children", ch);
+        } else if d.kind == DECL_ENUM && d.list1.count > 0 {
+            let ch = doc.addArray();
+            for vi in 0..d.list1.count {
+                let v = an.ast.variants[cast!(usize)(d.list1.start + vi)];
+                let vo = doc.addObject();
+                let vnm = doc.addStr(strClone(an.pool, v.name_id));
+                let vkd = doc.addInt(22i64); // EnumMember
+                let vrg = addSpanRange(doc, v.span);
+                let vsrg = addSpanRange(doc, v.span);
+                doc.objectSet(vo, "name", vnm);
+                doc.objectSet(vo, "kind", vkd);
+                doc.objectSet(vo, "range", vrg);
+                doc.objectSet(vo, "selectionRange", vsrg);
+                doc.arrayPush(ch, vo);
+            }
+            doc.objectSet(sym_o, "children", ch);
+        } else if d.kind == DECL_INTERFACE && d.list1.count > 0 {
+            let ch = doc.addArray();
+            for mi in 0..d.list1.count {
+                let sid = an.ast.ints[cast!(usize)(d.list1.start + mi)];
+                let msig = an.ast.fn_sigs[cast!(usize)(sid)];
+                let mo = doc.addObject();
+                let mnm = doc.addStr(strClone(an.pool, msig.name_id));
+                let mkd = doc.addInt(6i64); // Method
+                let mrg = addSpanRange(doc, msig.span);
+                let msrg = addSpanRange(doc, msig.span);
+                doc.objectSet(mo, "name", mnm);
+                doc.objectSet(mo, "kind", mkd);
+                doc.objectSet(mo, "range", mrg);
+                doc.objectSet(mo, "selectionRange", msrg);
+                doc.arrayPush(ch, mo);
+            }
+            doc.objectSet(sym_o, "children", ch);
+        }
+
+        doc.arrayPush(arr, sym_o);
+    }
+    return arr;
+}
+
+func countLines(s: in str) -> i64 {
+    var n: i64 = 1i64;
+    countLineBytes(s.bytes(), n);
+    return n;
+}
+
+func countLineBytes(bs: in [u8], n: inout i64) {
+    for i in 0usize..bs.len() {
+        if bs[i] == 10u8 { n += 1i64; }
+    }
+}
+
+func extractUriParam(req: in JsonDoc, params_id: usize) -> Option!(String) {
+    match req.objectGet(params_id, "textDocument") {
+        Some(td) => { return req.getStrField(td, "uri"); }
+        None => { return None; }
+    }
+}
+
+func extractPosParam(req: in JsonDoc, params_id: usize) -> Option!((i32, i32)) {
+    match req.objectGet(params_id, "position") {
+        Some(pos) => {
+            match req.getIntField(pos, "line") {
+                Some(l) => {
+                    match req.getIntField(pos, "character") {
+                        Some(c) => { return Some((cast!(i32)(l) + 1, cast!(i32)(c) + 1)); }
+                        None => { return None; }
+                    }
+                }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+// =========================================================================
+// Text & Identifier Helpers for Completion, Signature Help, References, Rename
+// =========================================================================
+
+func isIdentByte(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8;
+}
+
+func isIdentStartByte(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8;
+}
+
+func asciiLowerByte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8; }
+    return b;
+}
+
+func startsWithIgnoreCaseBytes(sb: in [u8], pb: in [u8]) -> bool {
+    for i in 0usize..pb.len() {
+        if asciiLowerByte(sb[i]) != asciiLowerByte(pb[i]) { return false; }
+    }
+    return true;
+}
+
+func startsWithIgnoreCase(s: in str, prefix: in str) -> bool {
+    if prefix.len() == 0usize { return true; }
+    if s.len() < prefix.len() { return false; }
+    return startsWithIgnoreCaseBytes(s.bytes(), prefix.bytes());
+}
+
+func lineColToOffsetBytes(bs: in [u8], line1: i32, col1: i32) -> usize {
+    var cur_line: i32 = 1;
+    var i: usize = 0usize;
+    while i < bs.len() && cur_line < line1 {
+        if bs[i] == 10u8 { cur_line += 1; }
+        i += 1usize;
+    }
+    var cur_col: i32 = 1;
+    while i < bs.len() && bs[i] != 10u8 && bs[i] != 13u8 && cur_col < col1 {
+        i += 1usize;
+        cur_col += 1;
+    }
+    return i;
+}
+
+func lineColToOffset(content: in str, line1: i32, col1: i32) -> usize {
+    return lineColToOffsetBytes(content.bytes(), line1, col1);
+}
+
+func getLineSliceBytes(bs: in [u8], line1: i32) -> String {
+    var cur_line: i32 = 1;
+    var i: usize = 0usize;
+    while i < bs.len() && cur_line < line1 {
+        if bs[i] == 10u8 { cur_line += 1; }
+        i += 1usize;
+    }
+    let start = i;
+    while i < bs.len() && bs[i] != 10u8 && bs[i] != 13u8 {
+        i += 1usize;
+    }
+    return sliceStr(bs, start, i);
+}
+
+func getLineSlice(content: in str, line1: i32) -> String {
+    return getLineSliceBytes(content.bytes(), line1);
+}
+
+func getLinePrefix(content: in str, line1: i32, col1: i32) -> String {
+    let line_str = getLineSlice(content, line1);
+    var end_c: usize = 0usize;
+    if col1 > 1 { end_c = cast!(usize)(col1 - 1); }
+    if end_c > line_str.len() { end_c = line_str.len(); }
+    return sliceStr(line_str.bytes(), 0usize, end_c);
+}
+
+func insertAtOffsetBytes(bs: in [u8], off: usize, ins: in str) -> String {
+    var p = off;
+    if p > bs.len() { p = bs.len(); }
+    var out = String.new();
+    out.pushStr(sliceStr(bs, 0usize, p));
+    out.pushStr(ins);
+    out.pushStr(sliceStr(bs, p, bs.len()));
+    return out;
+}
+
+func insertAtOffset(content: in str, off: usize, ins: in str) -> String {
+    return insertAtOffsetBytes(content.bytes(), off, ins);
+}
+
+func findIdentColBytes(lbs: in [u8], min_col1: i32, max_col1: i32, ibs: in [u8], prefer_last: bool) -> Option!(i32) {
+    var start_idx: usize = 0usize;
+    if min_col1 > 1 { start_idx = cast!(usize)(min_col1 - 1); }
+    if start_idx > lbs.len() { start_idx = 0usize; }
+    var end_limit = lbs.len();
+    if max_col1 > 0 && cast!(usize)(max_col1) < end_limit {
+        end_limit = cast!(usize)(max_col1);
+    }
+    var best: i32 = -1;
+    var i = start_idx;
+    while i + ibs.len() <= end_limit {
+        var ok = true;
+        if i > 0usize && isIdentByte(lbs[i - 1usize]) { ok = false; }
+        if ok && i + ibs.len() < lbs.len() && isIdentByte(lbs[i + ibs.len()]) { ok = false; }
+        if ok {
+            for j in 0usize..ibs.len() {
+                if lbs[i + j] != ibs[j] { ok = false; break; }
+            }
+        }
+        if ok {
+            best = cast!(i32)(i) + 1;
+            if !prefer_last { return Some(best); }
+        }
+        i += 1usize;
+    }
+    if best > 0 { return Some(best); }
+    return None;
+}
+
+// Find exact 1-based column of identifier `ident` on `line1` within `[min_col1, max_col1]` (0 = unbounded).
+func findIdentColOnLine(content: in str, line1: i32, min_col1: i32, max_col1: i32, ident: in str, prefer_last: bool) -> Option!(i32) {
+    if ident.len() == 0usize { return None; }
+    let line_str = getLineSlice(content, line1);
+    return findIdentColBytes(line_str.bytes(), min_col1, max_col1, ident.bytes(), prefer_last);
+}
+
+struct CompLineCtx {
+    prefix: String,
+    pref_start: usize,
+    is_import: bool,
+    import_has_dot: bool,
+    import_mod_path: String,
+    is_dot: bool,
+    lhs_ident: String,
+    lhs_chain: String,
+}
+
+func parseCompLineCtxBytes(lpbs: in [u8], line_prefix: in str) -> CompLineCtx {
+    var pref_start = lpbs.len();
+    while pref_start > 0usize && isIdentByte(lpbs[pref_start - 1usize]) {
+        pref_start -= 1usize;
+    }
+    let prefix = sliceStr(lpbs, pref_start, lpbs.len());
+
+    let trimmed_lp = strings.trim(line_prefix);
+    if strings.startsWith(trimmed_lp, "import ") {
+        var dot_idx = pref_start;
+        while dot_idx > 0usize && (lpbs[dot_idx - 1usize] == 32u8 || lpbs[dot_idx - 1usize] == 9u8) {
+            dot_idx -= 1usize;
+        }
+        if dot_idx > 0usize && lpbs[dot_idx - 1usize] == 46u8 {
+            var seg_start = dot_idx - 1usize;
+            while seg_start > 0usize && (isIdentByte(lpbs[seg_start - 1usize]) || lpbs[seg_start - 1usize] == 46u8) {
+                seg_start -= 1usize;
+            }
+            let mod_path = sliceStr(lpbs, seg_start, dot_idx - 1usize);
+            return CompLineCtx {
+                prefix: prefix, pref_start: pref_start,
+                is_import: true, import_has_dot: true, import_mod_path: mod_path,
+                is_dot: false, lhs_ident: String.new(), lhs_chain: String.new(),
+            };
+        }
+        return CompLineCtx {
+            prefix: prefix, pref_start: pref_start,
+            is_import: true, import_has_dot: false, import_mod_path: String.new(),
+            is_dot: false, lhs_ident: String.new(), lhs_chain: String.new(),
+        };
+    }
+
+    var before = pref_start;
+    while before > 0usize && (lpbs[before - 1usize] == 32u8 || lpbs[before - 1usize] == 9u8) {
+        before -= 1usize;
+    }
+    let is_dot = before > 0usize && lpbs[before - 1usize] == 46u8;
+    var lhs_ident = String.new();
+    var lhs_chain = String.new();
+    if is_dot {
+        var lhs_end = before - 1usize;
+        while lhs_end > 0usize && (lpbs[lhs_end - 1usize] == 32u8 || lpbs[lhs_end - 1usize] == 9u8) {
+            lhs_end -= 1usize;
+        }
+        // Strip trailing ')' for `(*ptr).`
+        if lhs_end > 0usize && lpbs[lhs_end - 1usize] == 41u8 {
+            var pstart = lhs_end - 1usize;
+            while pstart > 0usize && (isIdentByte(lpbs[pstart - 1usize]) || lpbs[pstart - 1usize] == 46u8 || lpbs[pstart - 1usize] == 42u8 || lpbs[pstart - 1usize] == 32u8) {
+                pstart -= 1usize;
+            }
+            if pstart > 0usize && lpbs[pstart - 1usize] == 40u8 {
+                lhs_end -= 1usize;
+                while lhs_end > pstart && lpbs[lhs_end - 1usize] == 32u8 { lhs_end -= 1usize; }
+            }
+        }
+        var lhs_start = lhs_end;
+        while lhs_start > 0usize && isIdentByte(lpbs[lhs_start - 1usize]) {
+            lhs_start -= 1usize;
+        }
+        lhs_ident = sliceStr(lpbs, lhs_start, lhs_end);
+
+        var chain_start = lhs_end;
+        while chain_start > 0usize && (isIdentByte(lpbs[chain_start - 1usize]) || lpbs[chain_start - 1usize] == 46u8) {
+            chain_start -= 1usize;
+        }
+        lhs_chain = sliceStr(lpbs, chain_start, lhs_end);
+    }
+
+    return CompLineCtx {
+        prefix: prefix, pref_start: pref_start,
+        is_import: false, import_has_dot: false, import_mod_path: String.new(),
+        is_dot: is_dot, lhs_ident: lhs_ident, lhs_chain: lhs_chain,
+    };
+}
+
+struct SigLineCtx {
+    found: bool,
+    open_pos: i32,
+    commas: i64,
+    callee_name: String,
+    has_dot: bool,
+    mod_or_recv: String,
+}
+
+func parseSigLineCtxBytes(bs: in [u8]) -> SigLineCtx {
+    var depth: i32 = 0;
+    var commas: i64 = 0i64;
+    var open_pos: i32 = -1;
+    var in_str = false;
+    var idx = bs.len();
+    while idx > 0usize {
+        idx -= 1usize;
+        let ch = bs[idx];
+        if ch == 34u8 {
+            in_str = !in_str;
+            continue;
+        }
+        if in_str { continue; }
+        if ch == 41u8 || ch == 93u8 || ch == 125u8 {
+            depth += 1;
+        } else if ch == 40u8 {
+            if depth == 0 {
+                open_pos = cast!(i32)(idx);
+                break;
+            }
+            depth -= 1;
+        } else if ch == 91u8 || ch == 123u8 {
+            if depth > 0 { depth -= 1; }
+        } else if ch == 44u8 && depth == 0 {
+            commas += 1i64;
+        }
+    }
+    if open_pos <= 0 {
+        return SigLineCtx { found: false, open_pos: -1, commas: 0i64, callee_name: String.new(), has_dot: false, mod_or_recv: String.new() };
+    }
+
+    var callee_end = cast!(usize)(open_pos);
+    while callee_end > 0usize && (bs[callee_end - 1usize] == 32u8 || bs[callee_end - 1usize] == 9u8) {
+        callee_end -= 1usize;
+    }
+    if callee_end > 0usize && bs[callee_end - 1usize] == 41u8 {
+        var gd: i32 = 0;
+        var k = callee_end;
+        while k > 0usize {
+            k -= 1usize;
+            if bs[k] == 41u8 { gd += 1; }
+            else if bs[k] == 40u8 {
+                gd -= 1;
+                if gd == 0 {
+                    if k > 0usize && bs[k - 1usize] == 33u8 {
+                        callee_end = k - 1usize;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    var callee_start = callee_end;
+    while callee_start > 0usize && isIdentByte(bs[callee_start - 1usize]) {
+        callee_start -= 1usize;
+    }
+    let callee_name = sliceStr(bs, callee_start, callee_end);
+    if callee_name.len() == 0usize {
+        return SigLineCtx { found: false, open_pos: -1, commas: 0i64, callee_name: String.new(), has_dot: false, mod_or_recv: String.new() };
+    }
+
+    var mod_or_recv = String.new();
+    var has_dot = false;
+    if callee_start > 0usize && bs[callee_start - 1usize] == 46u8 {
+        has_dot = true;
+        var r_end = callee_start - 1usize;
+        var r_start = r_end;
+        while r_start > 0usize && isIdentByte(bs[r_start - 1usize]) {
+            r_start -= 1usize;
+        }
+        mod_or_recv = sliceStr(bs, r_start, r_end);
+    }
+
+    return SigLineCtx {
+        found: true,
+        open_pos: open_pos,
+        commas: commas,
+        callee_name: callee_name,
+        has_dot: has_dot,
+        mod_or_recv: mod_or_recv,
+    };
+}
+
+func getFileContent(sm: in SourceMgr, fid: i32) -> String {
+    if fid < 0 || cast!(usize)(fid) >= sm.contents.len() { return String.new(); }
+    var res = String.new();
+    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
+        res = String.from(c);
+    });
+    return res;
+}
+
+func getFilePath(sm: in SourceMgr, fid: i32) -> String {
+    if fid < 0 || cast!(usize)(fid) >= sm.paths.len() { return String.new(); }
+    var res = String.new();
+    sm.paths.withRef(cast!(usize)(fid), func(p: in String) {
+        res = String.from(p);
+    });
+    return res;
+}
+
+// =========================================================================
+// Completion (`textDocument/completion`)
+// =========================================================================
+
+func seenContains(seen: in List!(String), label: in str) -> bool {
+    for i in 0usize..seen.len() {
+        var hit = false;
+        seen.withRef(i, func(s: in String) {
+            if strEq(s, label) { hit = true; }
+        });
+        if hit { return true; }
+    }
+    return false;
+}
+
+func pushCompItem(doc: inout JsonDoc, items: usize, seen: inout List!(String), prefix: in str,
+                  label: in str, kind_i: i64, detail: in str, doc_md: in str) {
+    if label.len() == 0usize { return; }
+    if seen.len() >= 200usize { return; }
+    if !startsWithIgnoreCase(label, prefix) { return; }
+    if seenContains(seen, label) { return; }
+    seen.push(String.from(label));
+
+    let it = doc.addObject();
+    let lv = doc.addStr(label);
+    let kv = doc.addInt(kind_i);
+    doc.objectSet(it, "label", lv);
+    doc.objectSet(it, "kind", kv);
+    if detail.len() > 0usize {
+        let dv = doc.addStr(detail);
+        doc.objectSet(it, "detail", dv);
+    }
+    if doc_md.len() > 0usize {
+        let dc = doc.addObject();
+        let dk = doc.addStr("markdown");
+        let dm = doc.addStr(doc_md);
+        doc.objectSet(dc, "kind", dk);
+        doc.objectSet(dc, "value", dm);
+        doc.objectSet(it, "documentation", dc);
+    }
+    doc.arrayPush(items, it);
+}
+
+func symCompletionKind(sk: i32) -> i64 {
+    if sk == SYM_FUNC || sk == SYM_EXTERN_FUNC { return 3i64; } // Function
+    if sk == SYM_STRUCT { return 22i64; } // Struct
+    if sk == SYM_ENUM { return 13i64; } // Enum
+    if sk == SYM_INTERFACE { return 8i64; } // Interface
+    if sk == SYM_CONST { return 21i64; } // Constant
+    if sk == SYM_TYPE_ALIAS { return 22i64; } // Struct/Type
+    if sk == SYM_VAR || sk == SYM_PARAM { return 6i64; } // Variable
+    return 1i64;
+}
+
+func symDetailAndDoc(an: in Analysis, sym_id: SymId) -> (String, String) {
+    if sym_id < 0 || cast!(usize)(sym_id) >= an.tc.syms.len() {
+        return (String.new(), String.new());
+    }
+    let si = an.tc.syms[cast!(usize)(sym_id)];
+    var det = String.new();
+    var doc_txt = String.new();
+    if si.decl_id >= 0 && cast!(usize)(si.decl_id) < an.ast.decls.len() {
+        det = formatDeclHeader(an.ast, an.pool, si.decl_id);
+        let d = an.ast.decls[cast!(usize)(si.decl_id)];
+        doc_txt = extractDocForLine(an.ast.comments, getModComments(an.ast, si.mod_id), an.pool, d.span.line, false);
+    } else if si.ty >= 0 {
+        typeToStr(an.tc, an.pool, si.ty, det);
+    }
+    return (det, doc_txt);
+}
+
+func pushBuiltinStaticCompletions(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                                  prefix: in str, type_name: in str) -> bool {
+    if strEq(type_name, "String") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new() -> String", "Create an empty `String`.");
+        pushCompItem(doc, items, seen, prefix, "newIn", 3i64, "func newIn(a: Allocator) -> String", "Create an empty `String` using a custom allocator.");
+        pushCompItem(doc, items, seen, prefix, "withCap", 3i64, "func withCap(cap: usize) -> String", "Create a `String` with pre-allocated capacity.");
+        pushCompItem(doc, items, seen, prefix, "from", 3i64, "func from(s: in str) -> String", "Create a `String` from a `str` slice.");
+        pushCompItem(doc, items, seen, prefix, "fromIn", 3i64, "func fromIn(s: in str, a: Allocator) -> String", "Create a `String` from `str` in an allocator.");
+        pushCompItem(doc, items, seen, prefix, "fromUtf8", 3i64, "func fromUtf8(bs: in [u8]) -> Result!(String, Utf8Error)", "Decode UTF-8 bytes into a `String`.");
+        return true;
+    }
+    if strEq(type_name, "List") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new!(T)() -> List!(T)", "Create an empty `List!(T)`.");
+        pushCompItem(doc, items, seen, prefix, "newIn", 3i64, "func newIn!(T)(a: Allocator) -> List!(T)", "Create an empty `List!(T)` using an allocator.");
+        pushCompItem(doc, items, seen, prefix, "withCap", 3i64, "func withCap!(T)(cap: usize) -> List!(T)", "Create a `List!(T)` with initial capacity.");
+        return true;
+    }
+    if strEq(type_name, "Alloc") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new!(T)(val: own T) -> Alloc!(T)", "Allocate a heap-owned value.");
+        pushCompItem(doc, items, seen, prefix, "newIn", 3i64, "func newIn!(T)(val: own T, a: Allocator) -> Alloc!(T)", "Allocate in a custom allocator.");
+        return true;
+    }
+    if strEq(type_name, "Rc") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new!(T)(val: own T) -> Rc!(T)", "Create a reference-counted value.");
+        return true;
+    }
+    if strEq(type_name, "Allocator") {
+        pushCompItem(doc, items, seen, prefix, "global", 3i64, "func global() -> Allocator", "Return the global allocator.");
+        return true;
+    }
+    if strEq(type_name, "Arena") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new() -> Arena", "Create a new arena allocator.");
+        pushCompItem(doc, items, seen, prefix, "withCap", 3i64, "func withCap(cap: usize) -> Arena", "Create an arena with initial capacity.");
+        return true;
+    }
+    if strEq(type_name, "Atomic") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new!(T)(val: T) -> Atomic!(T)", "Create a new atomic value.");
+        return true;
+    }
+    if strEq(type_name, "Mutex") {
+        pushCompItem(doc, items, seen, prefix, "new", 3i64, "func new!(T)(val: own T) -> Mutex!(T)", "Create a mutex protecting `val`.");
+        return true;
+    }
+    if strEq(type_name, "char") {
+        pushCompItem(doc, items, seen, prefix, "fromU32", 3i64, "func fromU32(v: u32) -> Option!(char)", "Convert a Unicode scalar value to `char`.");
+        return true;
+    }
+    return false;
+}
+
+func pushBuiltinMethodCompletions(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                                  prefix: in str, an: in Analysis, ty: TypeId) {
+    if ty < 0 || cast!(usize)(ty) >= an.tc.types.len() { return; }
+    let ti = an.tc.types[cast!(usize)(ty)];
+    if ti.kind == TY_STR {
+        pushCompItem(doc, items, seen, prefix, "len", 2i64, "func len(self: in str) -> usize", "Byte length of the string slice.");
+        pushCompItem(doc, items, seen, prefix, "isEmpty", 2i64, "func isEmpty(self: in str) -> bool", "Returns true if length is 0.");
+        pushCompItem(doc, items, seen, prefix, "bytes", 2i64, "func bytes(self: in str) -> [u8]", "View UTF-8 bytes as a slice.");
+        return;
+    }
+    if ti.kind == TY_CSTR {
+        pushCompItem(doc, items, seen, prefix, "ptr", 2i64, "func ptr(self: in cstr) -> *const u8", "Raw pointer to NUL-terminated bytes.");
+        pushCompItem(doc, items, seen, prefix, "len", 2i64, "func len(self: in cstr) -> usize", "Byte length excluding NUL terminator.");
+        return;
+    }
+    if ti.kind == TY_SLICE || ti.kind == TY_ARRAY {
+        pushCompItem(doc, items, seen, prefix, "len", 2i64, "func len(self) -> usize", "Number of elements.");
+        pushCompItem(doc, items, seen, prefix, "isEmpty", 2i64, "func isEmpty(self) -> bool", "Returns true if empty.");
+        pushCompItem(doc, items, seen, prefix, "swap", 2i64, "func swap(self: inout, a: usize, b: usize)", "Swap two elements by index.");
+        pushCompItem(doc, items, seen, prefix, "splitAt", 2i64, "func splitAt(self, mid: usize)", "Split slice at `mid`.");
+        return;
+    }
+    if ti.kind == TY_PTR {
+        pushCompItem(doc, items, seen, prefix, "offset", 2i64, "func offset(self, n: isize)", "Offset raw pointer by `n` elements (unsafe).");
+        return;
+    }
+    if (ti.kind == TY_STRUCT || ti.kind == TY_ENUM) && ti.sym >= 0 && cast!(usize)(ti.sym) < an.tc.syms.len() {
+        let bid = an.tc.syms[cast!(usize)(ti.sym)].builtin_id;
+        if bid == BTY_STRING {
+            pushCompItem(doc, items, seen, prefix, "len", 2i64, "func len(self: in String) -> usize", "Byte length of the string.");
+            pushCompItem(doc, items, seen, prefix, "isEmpty", 2i64, "func isEmpty(self: in String) -> bool", "Returns true if empty.");
+            pushCompItem(doc, items, seen, prefix, "bytes", 2i64, "func bytes(self: in String) -> [u8]", "View underlying UTF-8 bytes.");
+            pushCompItem(doc, items, seen, prefix, "push", 2i64, "func push(self: inout String, c: char)", "Append a Unicode character.");
+            pushCompItem(doc, items, seen, prefix, "pushStr", 2i64, "func pushStr(self: inout String, s: in str)", "Append a string slice.");
+            pushCompItem(doc, items, seen, prefix, "clear", 2i64, "func clear(self: inout String)", "Clear contents without deallocating.");
+            pushCompItem(doc, items, seen, prefix, "clone", 2i64, "func clone(self: in String) -> String", "Clone into a new `String`.");
+        } else if bid == BTY_LIST {
+            pushCompItem(doc, items, seen, prefix, "len", 2i64, "func len(self: in List!(T)) -> usize", "Number of elements.");
+            pushCompItem(doc, items, seen, prefix, "isEmpty", 2i64, "func isEmpty(self: in List!(T)) -> bool", "Returns true if empty.");
+            pushCompItem(doc, items, seen, prefix, "push", 2i64, "func push(self: inout List!(T), val: own T)", "Append an element.");
+            pushCompItem(doc, items, seen, prefix, "tryPush", 2i64, "func tryPush(self: inout List!(T), val: own T) -> Result!(void, AllocError)", "Fallibly append an element.");
+            pushCompItem(doc, items, seen, prefix, "pop", 2i64, "func pop(self: inout List!(T)) -> Option!(T)", "Remove and return the last element.");
+            pushCompItem(doc, items, seen, prefix, "take", 2i64, "func take(self: inout List!(T), idx: usize) -> T", "Remove element at `idx` preserving order.");
+            pushCompItem(doc, items, seen, prefix, "swapRemove", 2i64, "func swapRemove(self: inout List!(T), idx: usize) -> T", "O(1) remove by swapping with last element.");
+            pushCompItem(doc, items, seen, prefix, "replace", 2i64, "func replace(self: inout List!(T), idx: usize, val: own T) -> T", "Replace element at `idx` and return old value.");
+            pushCompItem(doc, items, seen, prefix, "swap", 2i64, "func swap(self: inout List!(T), a: usize, b: usize)", "Swap two elements.");
+            pushCompItem(doc, items, seen, prefix, "truncate", 2i64, "func truncate(self: inout List!(T), new_len: usize)", "Shorten list to `new_len`.");
+            pushCompItem(doc, items, seen, prefix, "clear", 2i64, "func clear(self: inout List!(T))", "Remove all elements.");
+            pushCompItem(doc, items, seen, prefix, "get", 2i64, "func get(self: in List!(T), idx: usize) -> Option!(T)", "Get copy of element at `idx`.");
+            pushCompItem(doc, items, seen, prefix, "with", 2i64, "func with(self: inout List!(T), idx: usize, f: inout func(inout T))", "Mutate element at `idx` via closure.");
+            pushCompItem(doc, items, seen, prefix, "withRef", 2i64, "func withRef(self: in List!(T), idx: usize, f: inout func(in T))", "Borrow element at `idx` via closure.");
+            pushCompItem(doc, items, seen, prefix, "splitAt", 2i64, "func splitAt(self, mid: usize)", "Split list slice at `mid`.");
+        } else if bid == BTY_OPTION {
+            pushCompItem(doc, items, seen, prefix, "isSome", 2i64, "func isSome(self: in Option!(T)) -> bool", "Returns true if `Some`.");
+            pushCompItem(doc, items, seen, prefix, "isNone", 2i64, "func isNone(self: in Option!(T)) -> bool", "Returns true if `None`.");
+            pushCompItem(doc, items, seen, prefix, "unwrapOr", 2i64, "func unwrapOr(self: own Option!(T), default: own T) -> T", "Unwrap value or return default.");
+            pushCompItem(doc, items, seen, prefix, "orPanic", 2i64, "func orPanic(self: own Option!(T), msg: in str) -> T", "Unwrap value or panic with `msg`.");
+            pushCompItem(doc, items, seen, prefix, "map", 2i64, "func map(self: own Option!(T), f: inout func(own T) -> U) -> Option!(U)", "Transform inner value if `Some`.");
+        } else if bid == BTY_RESULT {
+            pushCompItem(doc, items, seen, prefix, "isOk", 2i64, "func isOk(self: in Result!(T, E)) -> bool", "Returns true if `Ok`.");
+            pushCompItem(doc, items, seen, prefix, "isErr", 2i64, "func isErr(self: in Result!(T, E)) -> bool", "Returns true if `Err`.");
+            pushCompItem(doc, items, seen, prefix, "unwrapOr", 2i64, "func unwrapOr(self: own Result!(T, E), default: own T) -> T", "Unwrap `Ok` value or return default.");
+            pushCompItem(doc, items, seen, prefix, "orPanic", 2i64, "func orPanic(self: own Result!(T, E), msg: in str) -> T", "Unwrap `Ok` value or panic.");
+            pushCompItem(doc, items, seen, prefix, "map", 2i64, "func map(self: own Result!(T, E), f: inout func(own T) -> U) -> Result!(U, E)", "Transform `Ok` value.");
+            pushCompItem(doc, items, seen, prefix, "mapErr", 2i64, "func mapErr(self: own Result!(T, E), f: inout func(own E) -> F) -> Result!(T, F)", "Transform `Err` value.");
+        } else if bid == BTY_ALLOC {
+            pushCompItem(doc, items, seen, prefix, "with", 2i64, "func with(self: inout Alloc!(T), f: inout func(inout T))", "Mutate inner value via closure.");
+            pushCompItem(doc, items, seen, prefix, "withRef", 2i64, "func withRef(self: in Alloc!(T), f: inout func(in T))", "Borrow inner value via closure.");
+            pushCompItem(doc, items, seen, prefix, "intoInner", 2i64, "func intoInner(self: own Alloc!(T)) -> T", "Consume box and return inner value.");
+        } else if bid == BTY_RC {
+            pushCompItem(doc, items, seen, prefix, "clone", 2i64, "func clone(self: in Rc!(T)) -> Rc!(T)", "Increment reference count and clone handle.");
+            pushCompItem(doc, items, seen, prefix, "with", 2i64, "func with(self: in Rc!(T), f: inout func(in T))", "Borrow shared value via closure.");
+        } else if bid == BTY_ALLOCATOR {
+            pushCompItem(doc, items, seen, prefix, "clone", 2i64, "func clone(self: in Allocator) -> Allocator", "Clone allocator handle.");
+        } else if bid == BTY_ARENA {
+            pushCompItem(doc, items, seen, prefix, "allocator", 2i64, "func allocator(self: in Arena) -> Allocator", "Get an `Allocator` backed by this arena.");
+            pushCompItem(doc, items, seen, prefix, "reset", 2i64, "func reset(self: inout Arena)", "Reset arena memory.");
+        } else if bid == BTY_ATOMIC {
+            pushCompItem(doc, items, seen, prefix, "load", 2i64, "func load(self: in Atomic!(T)) -> T", "Atomically load value.");
+            pushCompItem(doc, items, seen, prefix, "store", 2i64, "func store(self: in Atomic!(T), val: T)", "Atomically store value.");
+            pushCompItem(doc, items, seen, prefix, "swap", 2i64, "func swap(self: in Atomic!(T), val: T) -> T", "Atomically swap value.");
+            pushCompItem(doc, items, seen, prefix, "compareExchange", 2i64, "func compareExchange(self: in Atomic!(T), cur: T, new: T) -> Result!(T, T)", "Atomic compare-and-exchange.");
+            pushCompItem(doc, items, seen, prefix, "fetchAdd", 2i64, "func fetchAdd(self: in Atomic!(T), n: T) -> T", "Atomically add and return previous value.");
+            pushCompItem(doc, items, seen, prefix, "fetchSub", 2i64, "func fetchSub(self: in Atomic!(T), n: T) -> T", "Atomically subtract and return previous value.");
+        } else if bid == BTY_MUTEX {
+            pushCompItem(doc, items, seen, prefix, "lock", 2i64, "func lock(self: in Mutex!(T), f: inout func(inout T))", "Lock mutex and run closure.");
+        } else if bid == BTY_SENDER {
+            pushCompItem(doc, items, seen, prefix, "send", 2i64, "func send(self: in Sender!(T), val: own T) -> Result!(void, SendError!(T))", "Send a value on the channel.");
+            pushCompItem(doc, items, seen, prefix, "clone", 2i64, "func clone(self: in Sender!(T)) -> Sender!(T)", "Clone sender handle.");
+        } else if bid == BTY_RECEIVER {
+            pushCompItem(doc, items, seen, prefix, "recv", 2i64, "func recv(self: in Receiver!(T)) -> Option!(T)", "Receive a value from the channel.");
+            pushCompItem(doc, items, seen, prefix, "clone", 2i64, "func clone(self: in Receiver!(T)) -> Receiver!(T)", "Clone receiver handle.");
+        }
+    }
+}
+
+func ufcsSelfMatches(tc: in TypeCtx, param_ty: TypeId, recv_ty: TypeId) -> bool {
+    if param_ty < 0 || recv_ty < 0 { return false; }
+    if cast!(usize)(param_ty) >= tc.types.len() || cast!(usize)(recv_ty) >= tc.types.len() { return false; }
+    if typeEq(tc, param_ty, recv_ty) { return true; }
+    let pti = tc.types[cast!(usize)(param_ty)];
+    let rti = tc.types[cast!(usize)(recv_ty)];
+    if pti.kind == TY_PARAM { return true; }
+    if (pti.kind == TY_STRUCT || pti.kind == TY_ENUM) && pti.kind == rti.kind && pti.sym >= 0 && pti.sym == rti.sym {
+        return true;
+    }
+    if pti.kind == TY_SLICE && (rti.kind == TY_SLICE || rti.kind == TY_ARRAY) {
+        return true;
+    }
+    if pti.kind == TY_STR && rti.kind == TY_STRUCT && rti.sym >= 0 && tc.syms[cast!(usize)(rti.sym)].builtin_id == BTY_STRING {
+        return true;
+    }
+    return false;
+}
+
+func pushUfcsMethodsForType(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                            prefix: in str, an: in Analysis, recv_ty: TypeId, root_mod: i32) {
+    if recv_ty < 0 || cast!(usize)(recv_ty) >= an.tc.types.len() { return; }
+    let rti = an.tc.types[cast!(usize)(recv_ty)];
+    var recv_mod: i32 = -1;
+    if (rti.kind == TY_STRUCT || rti.kind == TY_ENUM) && rti.sym >= 0 && cast!(usize)(rti.sym) < an.tc.syms.len() {
+        recv_mod = an.tc.syms[cast!(usize)(rti.sym)].mod_id;
+    }
+
+    for i in 0usize..an.sema.scope_entries.len() {
+        let e = an.sema.scope_entries[i];
+        let in_root = e.mod_id == root_mod;
+        let in_recv_mod = recv_mod >= 0 && e.mod_id == recv_mod && !e.is_import;
+        if !in_root && !in_recv_mod { continue; }
+        if e.sym < 0 || cast!(usize)(e.sym) >= an.tc.syms.len() { continue; }
+        let si = an.tc.syms[cast!(usize)(e.sym)];
+        if si.kind != SYM_FUNC { continue; }
+        if !in_root && !si.is_pub { continue; }
+        if si.param_types.count == 0 || si.param_names.count == 0 { continue; }
+        let p0_name = an.tc.ints[cast!(usize)(si.param_names.start)];
+        if !strEq(strClone(an.pool, p0_name), "self") { continue; }
+        let p0_ty = an.tc.ints[cast!(usize)(si.param_types.start)];
+        if !ufcsSelfMatches(an.tc, p0_ty, recv_ty) { continue; }
+        let fname = strClone(an.pool, si.name_id);
+        let (det, ddoc) = symDetailAndDoc(an, e.sym);
+        pushCompItem(doc, items, seen, prefix, fname, 2i64, det, ddoc);
+    }
+}
+
+func pushModuleMembers(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                       prefix: in str, an: in Analysis, target_mod: i32, root_mod: i32) {
+    if target_mod >= 0 && cast!(usize)(target_mod) < an.ast.mods.len() {
+        let mname = strClone(an.pool, an.ast.mods[cast!(usize)(target_mod)].name_id);
+        if strEq(mname, "std.io") {
+            pushCompItem(doc, items, seen, prefix, "printf", 3i64, "func printf(fmt: in str, ...)", "Format and write to stdout (compile-time checked).");
+            pushCompItem(doc, items, seen, prefix, "eprintf", 3i64, "func eprintf(fmt: in str, ...)", "Format and write to stderr (compile-time checked).");
+        } else if strEq(mname, "std.fmt") {
+            pushCompItem(doc, items, seen, prefix, "sprintf", 3i64, "func sprintf(fmt: in str, ...) -> String", "Format into a new `String` (compile-time checked).");
+            pushCompItem(doc, items, seen, prefix, "bprintf", 3i64, "func bprintf(buf: inout [u8], fmt: in str, ...) -> Result!(usize, FmtError)", "Format into a byte buffer.");
+            pushCompItem(doc, items, seen, prefix, "fprintf", 3i64, "func fprintf(w: inout fmt.Writer, fmt: in str, ...) -> Result!(void, FmtError)", "Format into a `fmt.Writer`.");
+        }
+    }
+    for i in 0usize..an.sema.scope_entries.len() {
+        let e = an.sema.scope_entries[i];
+        if e.mod_id != target_mod || e.is_import || e.sym < 0 { continue; }
+        if cast!(usize)(e.sym) >= an.tc.syms.len() { continue; }
+        let si = an.tc.syms[cast!(usize)(e.sym)];
+        if target_mod != root_mod && !si.is_pub { continue; }
+        let name = strClone(an.pool, e.name_id);
+        let (det, ddoc) = symDetailAndDoc(an, e.sym);
+        pushCompItem(doc, items, seen, prefix, name, symCompletionKind(si.kind), det, ddoc);
+    }
+}
+
+func pushEnumVariants(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                      prefix: in str, an: in Analysis, enum_sym: SymId) {
+    if enum_sym < 0 || cast!(usize)(enum_sym) >= an.tc.syms.len() { return; }
+    let esi = an.tc.syms[cast!(usize)(enum_sym)];
+    let ename = strClone(an.pool, esi.name_id);
+    for vi in 0..esi.variants.count {
+        let rv = an.tc.variants[cast!(usize)(esi.variants.start + vi)];
+        let vname = strClone(an.pool, rv.name_id);
+        var det = String.from(ename);
+        det.push('.');
+        det.pushStr(vname);
+        if rv.payloads.count > 0 {
+            det.push('(');
+            for pi in 0..rv.payloads.count {
+                if pi > 0 { det.pushStr(", "); }
+                let pty = an.tc.ints[cast!(usize)(rv.payloads.start + pi)];
+                var tbuf = String.new();
+                typeToStr(an.tc, an.pool, pty, tbuf);
+                det.pushStr(tbuf);
+            }
+            det.push(')');
+        }
+        pushCompItem(doc, items, seen, prefix, vname, 20i64, det, "");
+    }
+}
+
+func pushReceiverCompletions(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                             prefix: in str, an: in Analysis, recv_ty: TypeId, root_mod: i32) {
+    if recv_ty < 0 || cast!(usize)(recv_ty) >= an.tc.types.len() { return; }
+    let ti = an.tc.types[cast!(usize)(recv_ty)];
+    if ti.kind == TY_ERROR { return; }
+
+    // 1. Struct fields
+    if ti.kind == TY_STRUCT && ti.sym >= 0 && cast!(usize)(ti.sym) < an.tc.syms.len() {
+        let ssi = an.tc.syms[cast!(usize)(ti.sym)];
+        for fi in 0..ssi.fields.count {
+            let fld = an.tc.fields[cast!(usize)(ssi.fields.start + fi)];
+            if !fld.is_pub && ssi.mod_id != root_mod { continue; }
+            let fname = strClone(an.pool, fld.name_id);
+            var fdet = String.new();
+            typeToStr(an.tc, an.pool, fld.ty, fdet);
+            var fdoc = String.new();
+            if ssi.decl_id >= 0 && cast!(usize)(ssi.decl_id) < an.ast.decls.len() {
+                let d = an.ast.decls[cast!(usize)(ssi.decl_id)];
+                if fi < d.list1.count {
+                    let fd = an.ast.fields[cast!(usize)(d.list1.start + fi)];
+                    fdoc = extractDocForLine(an.ast.comments, getModComments(an.ast, ssi.mod_id), an.pool, fd.span.line, true);
+                }
+            }
+            pushCompItem(doc, items, seen, prefix, fname, 5i64, fdet, fdoc);
+        }
+    }
+
+    // 2. Builtin methods
+    pushBuiltinMethodCompletions(doc, items, seen, prefix, an, recv_ty);
+
+    // 3. Interface methods (if TY_IFACE)
+    if ti.kind == TY_IFACE && ti.sym >= 0 && cast!(usize)(ti.sym) < an.tc.syms.len() {
+        let isi = an.tc.syms[cast!(usize)(ti.sym)];
+        for mi in 0..isi.iface_methods.count {
+            let msym = an.tc.ints[cast!(usize)(isi.iface_methods.start + mi)];
+            if msym >= 0 && cast!(usize)(msym) < an.tc.syms.len() {
+                let mname = strClone(an.pool, an.tc.syms[cast!(usize)(msym)].name_id);
+                let (mdet, mdoc) = symDetailAndDoc(an, msym);
+                pushCompItem(doc, items, seen, prefix, mname, 2i64, mdet, mdoc);
+            }
+        }
+    }
+
+    // 4. UFCS methods in scope / receiver module
+    pushUfcsMethodsForType(doc, items, seen, prefix, an, recv_ty, root_mod);
+}
+
+func pushImportDirCompletions(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                              prefix: in str, dir: in str) {
+    match fs.readDir(dir) {
+        Ok(entries) => {
+            for i in 0usize..entries.len() {
+                var ent = String.new();
+                entries.withRef(i, func(s: in String) { ent = String.from(s); });
+                if strings.startsWith(ent, ".") { continue; }
+                let full = path.join(dir, ent);
+                if strings.endsWith(ent, ".lm") && ent.len() > 3usize {
+                    let mname = sliceStr(ent.bytes(), 0usize, ent.len() - 3usize);
+                    if !strEq(mname, "mod") && !strings.endsWith(mname, "_test") {
+                        pushCompItem(doc, items, seen, prefix, mname, 9i64, "module", "");
+                    }
+                } else if fs.isDir(full) {
+                    pushCompItem(doc, items, seen, prefix, ent, 9i64, "module directory", "");
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+func pushKeywordsAndBuiltins(doc: inout JsonDoc, items: usize, seen: inout List!(String), prefix: in str) {
+    // Prelude types & builtins
+    pushCompItem(doc, items, seen, prefix, "Option", 13i64, "enum Option!(T)", "Optional value (`Some(T)` or `None`).");
+    pushCompItem(doc, items, seen, prefix, "Some", 20i64, "Option.Some(val)", "Present `Option` variant.");
+    pushCompItem(doc, items, seen, prefix, "None", 20i64, "Option.None", "Absent `Option` variant.");
+    pushCompItem(doc, items, seen, prefix, "Result", 13i64, "enum Result!(T, E)", "Success (`Ok(T)`) or error (`Err(E)`).");
+    pushCompItem(doc, items, seen, prefix, "Ok", 20i64, "Result.Ok(val)", "Success `Result` variant.");
+    pushCompItem(doc, items, seen, prefix, "Err", 20i64, "Result.Err(err)", "Error `Result` variant.");
+    pushCompItem(doc, items, seen, prefix, "String", 22i64, "struct String", "Owned UTF-8 string.");
+    pushCompItem(doc, items, seen, prefix, "List", 22i64, "struct List!(T)", "Owned growable array.");
+    pushCompItem(doc, items, seen, prefix, "Alloc", 22i64, "struct Alloc!(T)", "Heap-allocated owned value.");
+    pushCompItem(doc, items, seen, prefix, "Rc", 22i64, "struct Rc!(T)", "Reference-counted shared pointer.");
+    pushCompItem(doc, items, seen, prefix, "Allocator", 22i64, "struct Allocator", "Allocator handle.");
+    pushCompItem(doc, items, seen, prefix, "Arena", 22i64, "struct Arena", "Arena bump allocator.");
+    pushCompItem(doc, items, seen, prefix, "Atomic", 22i64, "struct Atomic!(T)", "Atomic cell.");
+    pushCompItem(doc, items, seen, prefix, "Mutex", 22i64, "struct Mutex!(T)", "Mutual exclusion lock.");
+    pushCompItem(doc, items, seen, prefix, "Sender", 22i64, "struct Sender!(T)", "Channel sender.");
+    pushCompItem(doc, items, seen, prefix, "Receiver", 22i64, "struct Receiver!(T)", "Channel receiver.");
+    pushCompItem(doc, items, seen, prefix, "Send", 8i64, "interface Send", "Safe to transfer across threads.");
+    pushCompItem(doc, items, seen, prefix, "Iterable", 8i64, "interface Iterable!(T)", "Iterable collection interface.");
+    pushCompItem(doc, items, seen, prefix, "Format", 8i64, "interface Format", "Custom formatting interface.");
+    pushCompItem(doc, items, seen, prefix, "panic", 3i64, "func panic(msg: in str) -> never", "Abort execution with message.");
+    pushCompItem(doc, items, seen, prefix, "cast", 3i64, "cast!(T)(expr)", "Explicit primitive type conversion.");
+    pushCompItem(doc, items, seen, prefix, "dispose", 3i64, "func dispose(val: own T)", "Explicitly drop a value.");
+    pushCompItem(doc, items, seen, prefix, "channel", 3i64, "func channel!(T)(cap: usize) -> (Sender!(T), Receiver!(T))", "Create a bounded channel.");
+
+    // Primitive types
+    pushCompItem(doc, items, seen, prefix, "bool", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "char", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "i8", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "i16", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "i32", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "i64", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "isize", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "u8", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "u16", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "u32", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "u64", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "usize", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "f32", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "f64", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "str", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "cstr", 14i64, "primitive type", "");
+    pushCompItem(doc, items, seen, prefix, "void", 14i64, "primitive type", "");
+
+    // Keywords
+    pushCompItem(doc, items, seen, prefix, "func", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "let", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "var", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "in", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "inout", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "own", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "copy", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "struct", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "enum", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "interface", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "impl", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "type", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "const", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "pub", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "import", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "extern", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "return", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "if", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "else", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "match", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "while", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "for", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "break", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "continue", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "true", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "false", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "self", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "Self", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "unsafe", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "scope", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "spawn", 14i64, "keyword", "");
+}
+
+func findEnclosingFuncRange(an: in Analysis, line1: i32) -> (i32, i32) {
+    if an.mg.root_mod < 0 { return (1, line1); }
+    let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+    var best_start: i32 = 1;
+    var next_start: i32 = 2147483647;
+    for i in 0..rm.decls.count {
+        let did = an.ast.ints[cast!(usize)(rm.decls.start + i)];
+        let d = an.ast.decls[cast!(usize)(did)];
+        if d.span.line <= line1 && d.span.line >= best_start {
+            best_start = d.span.line;
+        }
+        if d.span.line > line1 && d.span.line < next_start {
+            next_start = d.span.line;
+        }
+    }
+    return (best_start, next_start);
+}
+
+func lookupFallbackVarType(an: in Analysis, name: in str, line1: i32) -> TypeId {
+    let (fn_start, _) = findEnclosingFuncRange(an, line1);
+    var best_ty: TypeId = -1;
+    var best_line: i32 = -1;
+    for i in 0usize..an.tc.syms.len() {
+        let si = an.tc.syms[i];
+        if (si.kind == SYM_VAR || si.kind == SYM_PARAM) && si.span.file_id == an.root_fid {
+            if si.span.line >= fn_start && si.span.line <= line1 && si.span.line >= best_line {
+                if strEq(strClone(an.pool, si.name_id), name) && si.ty >= 0 {
+                    best_ty = si.ty;
+                    best_line = si.span.line;
+                }
+            }
+        }
+    }
+    if best_ty >= 0 { return best_ty; }
+    // Also check module consts
+    if an.mg.root_mod >= 0 {
+        for i in 0usize..an.sema.scope_entries.len() {
+            let e = an.sema.scope_entries[i];
+            if e.mod_id == an.mg.root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), name) {
+                let si = an.tc.syms[cast!(usize)(e.sym)];
+                if si.kind == SYM_CONST && si.ty >= 0 { return si.ty; }
+            }
+        }
+    }
+    return -1;
+}
+
+func unwrapPtrType(tc: in TypeCtx, ty: TypeId) -> TypeId {
+    if ty >= 0 && cast!(usize)(ty) < tc.types.len() {
+        let ti = tc.types[cast!(usize)(ty)];
+        if ti.kind == TY_PTR && ti.elem >= 0 {
+            return ti.elem;
+        }
+    }
+    return ty;
+}
+
+func resolveChainType(an: in Analysis, chain: in str, line1: i32) -> TypeId {
+    let parts = strings.split(chain, ".");
+    if parts.len() == 0usize { return -1; }
+    var seg0 = String.new();
+    parts.withRef(0usize, func(s: in String) { seg0 = String.from(s); });
+    if seg0.len() == 0usize { return -1; }
+    var cur_ty = lookupFallbackVarType(an, seg0, line1);
+    if cur_ty < 0 { return -1; }
+    for idx in 1usize..parts.len() {
+        cur_ty = unwrapPtrType(an.tc, cur_ty);
+        if cur_ty < 0 || cast!(usize)(cur_ty) >= an.tc.types.len() { return -1; }
+        let ti = an.tc.types[cast!(usize)(cur_ty)];
+        if ti.kind != TY_STRUCT || ti.sym < 0 || cast!(usize)(ti.sym) >= an.tc.syms.len() { return -1; }
+        var fld_name = String.new();
+        parts.withRef(idx, func(s: in String) { fld_name = String.from(s); });
+        let ssi = an.tc.syms[cast!(usize)(ti.sym)];
+        var next_ty: TypeId = -1;
+        for fi in 0..ssi.fields.count {
+            let fld = an.tc.fields[cast!(usize)(ssi.fields.start + fi)];
+            if strEq(strClone(an.pool, fld.name_id), fld_name) {
+                next_ty = fld.ty;
+                break;
+            }
+        }
+        if next_ty < 0 { return -1; }
+        cur_ty = next_ty;
+    }
+    return cur_ty;
+}
+
+func buildDotCompletionsFromAnalysis(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                                     prefix: in str, lhs_ident: in str, lhs_chain: in str,
+                                     an: in Analysis, line1: i32, probe_col1: i32,
+                                     check_expr_field: bool) -> bool {
+    if an.mg.root_mod < 0 { return false; }
+    let root_mod = an.mg.root_mod;
+
+    // 0. Check qualified enum `mod.Enum.` (e.g. `instance.ClaimError.`, `ui_window.BgRequest.`)
+    if lhs_chain.len() > 0usize {
+        let cparts = strings.split(lhs_chain, ".");
+        if cparts.len() == 2usize {
+            var m_alias = String.new();
+            var t_name = String.new();
+            cparts.withRef(0usize, func(s: in String) { m_alias = String.from(s); });
+            cparts.withRef(1usize, func(s: in String) { t_name = String.from(s); });
+            for i in 0usize..an.sema.scope_entries.len() {
+                let e = an.sema.scope_entries[i];
+                if e.mod_id == root_mod && e.target_mod >= 0 && strEq(strClone(an.pool, e.name_id), m_alias) {
+                    let tm = e.target_mod;
+                    for j in 0usize..an.sema.scope_entries.len() {
+                        let se = an.sema.scope_entries[j];
+                        if se.mod_id == tm && !se.is_import && se.sym >= 0 && strEq(strClone(an.pool, se.name_id), t_name) {
+                            var es = se.sym;
+                            let esi = an.tc.syms[cast!(usize)(es)];
+                            if esi.kind == SYM_TYPE_ALIAS && esi.ty >= 0 {
+                                let at = an.tc.types[cast!(usize)(esi.ty)];
+                                if at.kind == TY_ENUM && at.sym >= 0 { es = at.sym; }
+                            }
+                            if an.tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
+                                pushEnumVariants(doc, items, seen, prefix, an, es);
+                                return true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 1. Single-segment module alias (`io.`, `instance.`, `qguiapplication.`, ...) or local enum (`Shape.`)
+    if lhs_ident.len() > 0usize && strEq(lhs_ident, lhs_chain) {
+        let local_ty = lookupFallbackVarType(an, lhs_ident, line1);
+        if local_ty < 0 {
+            for i in 0usize..an.sema.scope_entries.len() {
+                let e = an.sema.scope_entries[i];
+                if e.mod_id == root_mod && e.target_mod >= 0 && strEq(strClone(an.pool, e.name_id), lhs_ident) {
+                    pushModuleMembers(doc, items, seen, prefix, an, e.target_mod, root_mod);
+                    return true;
+                }
+            }
+            if strEq(lhs_ident, "Option") && an.sema.sym_option >= 0 {
+                pushEnumVariants(doc, items, seen, prefix, an, an.sema.sym_option);
+                return true;
+            }
+            if strEq(lhs_ident, "Result") && an.sema.sym_result >= 0 {
+                pushEnumVariants(doc, items, seen, prefix, an, an.sema.sym_result);
+                return true;
+            }
+            for i in 0usize..an.sema.scope_entries.len() {
+                let e = an.sema.scope_entries[i];
+                if e.mod_id == root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), lhs_ident) {
+                    var es = e.sym;
+                    let esi = an.tc.syms[cast!(usize)(es)];
+                    if esi.kind == SYM_TYPE_ALIAS && esi.ty >= 0 {
+                        let at = an.tc.types[cast!(usize)(esi.ty)];
+                        if at.kind == TY_ENUM && at.sym >= 0 { es = at.sym; }
+                    }
+                    if an.tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
+                        pushEnumVariants(doc, items, seen, prefix, an, es);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. EXPR_FIELD at cursor (when freshly analyzed)
+    var recv_ty: TypeId = -1;
+    if check_expr_field {
+        var best_len: i32 = 2147483647;
+        for i in 0usize..an.ast.exprs.len() {
+            let e = an.ast.exprs[i];
+            if e.kind == EXPR_FIELD && e.a >= 0 && e.span.file_id == an.root_fid && e.span.line == line1 {
+                if probe_col1 >= e.span.col && probe_col1 <= e.span.col + e.span.len + 1 {
+                    let base_e = an.ast.exprs[cast!(usize)(e.a)];
+                    if base_e.resolved_ty >= 0 && an.tc.types[cast!(usize)(base_e.resolved_ty)].kind != TY_ERROR {
+                        if e.span.len <= best_len {
+                            best_len = e.span.len;
+                            recv_ty = base_e.resolved_ty;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Walk receiver chain (`claim.`, `claim.closed.`, `(*win_ptr).`)
+    if recv_ty < 0 && lhs_chain.len() > 0usize {
+        recv_ty = resolveChainType(an, lhs_chain, line1);
+    }
+    if recv_ty < 0 && lhs_ident.len() > 0usize {
+        recv_ty = lookupFallbackVarType(an, lhs_ident, line1);
+    }
+
+    if recv_ty >= 0 {
+        let unwrapped = unwrapPtrType(an.tc, recv_ty);
+        if unwrapped != recv_ty {
+            pushReceiverCompletions(doc, items, seen, prefix, an, unwrapped, root_mod);
+        }
+        pushReceiverCompletions(doc, items, seen, prefix, an, recv_ty, root_mod);
+        return true;
+    }
+    return false;
+}
+
+func buildCompletionList(doc: inout JsonDoc, st: in LspState, uri: in str, line1: i32, col1: i32) -> usize {
+    let res_o = doc.addObject();
+    let incomp = doc.addBool(false);
+    let items = doc.addArray();
+    doc.objectSet(res_o, "isIncomplete", incomp);
+    doc.objectSet(res_o, "items", items);
+
+    var fp = String.new();
+    var content = String.new();
+    match getDocContent(st, uri) {
+        Some(pr) => {
+            let (p, c) = pr;
+            fp = p;
+            content = c;
+        }
+        None => { return res_o; }
+    }
+
+    let line_prefix = getLinePrefix(content, line1, col1);
+    let lctx = parseCompLineCtxBytes(line_prefix.bytes(), line_prefix);
+    let prefix = String.from(lctx.prefix);
+    let pref_start = lctx.pref_start;
+
+    var seen = List.new!(String)();
+
+    // Check `import ...` completion
+    if lctx.is_import {
+        if lctx.import_has_dot {
+            let mod_path = String.from(lctx.import_mod_path);
+            if strEq(mod_path, "std") {
+                pushImportDirCompletions(doc, items, seen, prefix, st.std_dir);
+                return res_o;
+            } else if strings.startsWith(mod_path, "std.") {
+                let rel = strings.replaceAll(sliceStr(mod_path.bytes(), 4usize, mod_path.len()), ".", "/");
+                pushImportDirCompletions(doc, items, seen, prefix, path.join(st.std_dir, rel));
+                return res_o;
+            } else {
+                let base_dir = path.parent(fp);
+                let rel = strings.replaceAll(mod_path, ".", "/");
+                pushImportDirCompletions(doc, items, seen, prefix, path.join(base_dir, rel));
+                return res_o;
+            }
+        } else {
+            pushCompItem(doc, items, seen, prefix, "std", 9i64, "standard library", "");
+            pushImportDirCompletions(doc, items, seen, prefix, path.parent(fp));
+            return res_o;
+        }
+    }
+
+    let has_cached = st.has_cache && strEq(st.cache_uri, uri) && st.cache.mg.root_mod >= 0;
+    let is_large = st.last_analyze_ms >= 150u64;
+
+    if lctx.is_dot {
+        let lhs_ident = String.from(lctx.lhs_ident);
+        let lhs_chain = String.from(lctx.lhs_chain);
+
+        // Builtin static constructors (`String.`, `List.`, `Arena.`, etc.)
+        if lhs_ident.len() > 0usize && strEq(lhs_ident, lhs_chain) && pushBuiltinStaticCompletions(doc, items, seen, prefix, lhs_ident) {
+            return res_o;
+        }
+
+        // Fast path: resolve directly from cached Analysis (< 5 ms even on 200k-line projects!)
+        if has_cached {
+            let ok = buildDotCompletionsFromAnalysis(doc, items, seen, prefix, lhs_ident, lhs_chain, st.cache, line1, col1, false);
+            if ok || is_large {
+                return res_o;
+            }
+        }
+
+        // Slow path (small files only, or when cache didn't resolve a complex chained expression like `foo().bar.`):
+        var analysis_src = String.from(content);
+        var probe_col1 = col1;
+        if prefix.len() == 0usize {
+            let off = lineColToOffset(content, line1, col1);
+            analysis_src = insertAtOffset(content, off, "__lumen_cmp__");
+            probe_col1 = col1 + 1;
+        } else {
+            probe_col1 = cast!(i32)(pref_start) + 1;
+        }
+        let an = analyzeContent(st, fp, analysis_src);
+        if an.loaded && an.mg.root_mod >= 0 {
+            let _ = buildDotCompletionsFromAnalysis(doc, items, seen, prefix, lhs_ident, lhs_chain, an, line1, probe_col1, true);
+        }
+        return res_o;
+    }
+
+    // General identifier completion (not after '.') — use cached Analysis instantly!
+    if has_cached {
+        let root_mod = st.cache.mg.root_mod;
+        let (fn_start, _) = findEnclosingFuncRange(st.cache, line1);
+
+        // 1. Local variables & parameters in enclosing function
+        for i in 0usize..st.cache.tc.syms.len() {
+            let si = st.cache.tc.syms[i];
+            if (si.kind == SYM_VAR || si.kind == SYM_PARAM) && si.span.file_id == st.cache.root_fid {
+                if si.span.line >= fn_start && si.span.line <= line1 {
+                    let vname = strClone(st.cache.pool, si.name_id);
+                    var vdet = String.new();
+                    if si.ty >= 0 { typeToStr(st.cache.tc, st.cache.pool, si.ty, vdet); }
+                    pushCompItem(doc, items, seen, prefix, vname, 6i64, vdet, "");
+                }
+            }
+        }
+
+        // 2. Module scope symbols & imported module aliases
+        for i in 0usize..st.cache.sema.scope_entries.len() {
+            let e = st.cache.sema.scope_entries[i];
+            if e.mod_id != root_mod { continue; }
+            let ename = strClone(st.cache.pool, e.name_id);
+            if e.target_mod >= 0 {
+                pushCompItem(doc, items, seen, prefix, ename, 9i64, "module", "");
+            } else if e.sym >= 0 && cast!(usize)(e.sym) < st.cache.tc.syms.len() {
+                let si = st.cache.tc.syms[cast!(usize)(e.sym)];
+                let (det, ddoc) = symDetailAndDoc(st.cache, e.sym);
+                pushCompItem(doc, items, seen, prefix, ename, symCompletionKind(si.kind), det, ddoc);
+            }
+        }
+    }
+
+    // 3. Prelude, primitive types, and keywords
+    pushKeywordsAndBuiltins(doc, items, seen, prefix);
+    return res_o;
+}
+
+// =========================================================================
+// Signature Help (`textDocument/signatureHelp`)
+// =========================================================================
+
+func buildSignatureHelpWithAnalysis(doc: inout JsonDoc, an: in Analysis, content: in str, line1: i32, col1: i32) -> usize {
+    let line_prefix = getLinePrefix(content, line1, col1);
+    let sctx = parseSigLineCtxBytes(line_prefix.bytes());
+    if !sctx.found { return doc.addNull(); }
+    let open_pos = sctx.open_pos;
+    let commas = sctx.commas;
+    let callee_name = String.from(sctx.callee_name);
+    let has_dot = sctx.has_dot;
+    let mod_or_recv = String.from(sctx.mod_or_recv);
+
+    if an.mg.root_mod < 0 { return doc.addNull(); }
+    let root_mod = an.mg.root_mod;
+
+    var found_sym: SymId = -1;
+    var is_ufcs = false;
+
+    // Try direct AST EXPR_CALL match first
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_CALL && e.resolved_sym >= 0 && e.span.file_id == an.root_fid && e.span.line == line1 {
+            if e.span.col <= open_pos + 1 {
+                found_sym = e.resolved_sym;
+                if e.call_kind == CALL_UFCS { is_ufcs = true; }
+            }
+        }
+    }
+
+    // Fallback: resolve by name in module scope / imported module
+    if found_sym < 0 {
+        if has_dot && mod_or_recv.len() > 0usize {
+            // Check module alias
+            for i in 0usize..an.sema.scope_entries.len() {
+                let e = an.sema.scope_entries[i];
+                if e.mod_id == root_mod && e.target_mod >= 0 && strEq(strClone(an.pool, e.name_id), mod_or_recv) {
+                    let tm = e.target_mod;
+                    for j in 0usize..an.sema.scope_entries.len() {
+                        let se = an.sema.scope_entries[j];
+                        if se.mod_id == tm && !se.is_import && se.sym >= 0 && strEq(strClone(an.pool, se.name_id), callee_name) {
+                            let sk = an.tc.syms[cast!(usize)(se.sym)].kind;
+                            if sk == SYM_FUNC || sk == SYM_EXTERN_FUNC {
+                                found_sym = se.sym;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            // Check UFCS method on variable
+            if found_sym < 0 {
+                let rty = lookupFallbackVarType(an, mod_or_recv, line1);
+                if rty >= 0 {
+                    for i in 0usize..an.sema.scope_entries.len() {
+                        let e = an.sema.scope_entries[i];
+                        if e.mod_id == root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), callee_name) {
+                            let si = an.tc.syms[cast!(usize)(e.sym)];
+                            if si.kind == SYM_FUNC && si.param_types.count > 0 && si.param_names.count > 0 {
+                                let p0n = an.tc.ints[cast!(usize)(si.param_names.start)];
+                                let p0t = an.tc.ints[cast!(usize)(si.param_types.start)];
+                                if strEq(strClone(an.pool, p0n), "self") && ufcsSelfMatches(an.tc, p0t, rty) {
+                                    found_sym = e.sym;
+                                    is_ufcs = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0usize..an.sema.scope_entries.len() {
+                let e = an.sema.scope_entries[i];
+                if e.mod_id == root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), callee_name) {
+                    let sk = an.tc.syms[cast!(usize)(e.sym)].kind;
+                    if sk == SYM_FUNC || sk == SYM_EXTERN_FUNC {
+                        found_sym = e.sym;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if found_sym < 0 || cast!(usize)(found_sym) >= an.tc.syms.len() { return doc.addNull(); }
+    let si = an.tc.syms[cast!(usize)(found_sym)];
+    let (label, ddoc) = symDetailAndDoc(an, found_sym);
+    if label.len() == 0usize { return doc.addNull(); }
+
+    let sh = doc.addObject();
+    let sigs = doc.addArray();
+    let sig_o = doc.addObject();
+    let lv = doc.addStr(label);
+    doc.objectSet(sig_o, "label", lv);
+    if ddoc.len() > 0usize {
+        let d_o = doc.addObject();
+        let dk = doc.addStr("markdown");
+        let dv = doc.addStr(ddoc);
+        doc.objectSet(d_o, "kind", dk);
+        doc.objectSet(d_o, "value", dv);
+        doc.objectSet(sig_o, "documentation", d_o);
+    }
+
+    let params_arr = doc.addArray();
+    for pi in 0..si.param_names.count {
+        var plabel = String.new();
+        let pn = an.tc.ints[cast!(usize)(si.param_names.start + pi)];
+        strPushTo(an.pool, pn, plabel);
+        plabel.pushStr(": ");
+        if pi < si.param_modes.count {
+            let pm = an.tc.ints[cast!(usize)(si.param_modes.start + pi)];
+            if pm == MODE_IN { plabel.pushStr("in "); }
+            else if pm == MODE_INOUT { plabel.pushStr("inout "); }
+            else if pm == MODE_OWN { plabel.pushStr("own "); }
+        }
+        if pi < si.param_types.count {
+            let pt = an.tc.ints[cast!(usize)(si.param_types.start + pi)];
+            var tbuf = String.new();
+            typeToStr(an.tc, an.pool, pt, tbuf);
+            plabel.pushStr(tbuf);
+        }
+        let po = doc.addObject();
+        let plv = doc.addStr(plabel);
+        doc.objectSet(po, "label", plv);
+        doc.arrayPush(params_arr, po);
+    }
+    doc.objectSet(sig_o, "parameters", params_arr);
+    doc.arrayPush(sigs, sig_o);
+
+    var active_p = commas;
+    if is_ufcs { active_p += 1i64; }
+    let asig = doc.addInt(0i64);
+    let apar = doc.addInt(active_p);
+    doc.objectSet(sh, "signatures", sigs);
+    doc.objectSet(sh, "activeSignature", asig);
+    doc.objectSet(sh, "activeParameter", apar);
+    return sh;
+}
+
+// =========================================================================
+// Symbol Resolution, References (`gr`), Rename (`<F2>`), Implementations (`gi`)
+// =========================================================================
+
+func resolveFieldAt(an: in Analysis, line1: i32, col1: i32) -> Option!((SymId, i32, String)) {
+    // 1. Check EXPR_FIELD at cursor
+    var best_expr: i32 = -1;
+    var best_len: i32 = 2147483647;
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_FIELD && e.field_idx >= 0 && spanContains(e.span, an.root_fid, line1, col1) {
+            if e.span.len <= best_len {
+                best_len = e.span.len;
+                best_expr = cast!(i32)(i);
+            }
+        }
+    }
+    if best_expr >= 0 {
+        let e = an.ast.exprs[cast!(usize)(best_expr)];
+        if e.a >= 0 {
+            var lhs_ty = an.ast.exprs[cast!(usize)(e.a)].resolved_ty;
+            if lhs_ty >= 0 && cast!(usize)(lhs_ty) < an.tc.types.len() {
+                if an.tc.types[cast!(usize)(lhs_ty)].kind == TY_PTR && an.tc.types[cast!(usize)(lhs_ty)].elem >= 0 {
+                    lhs_ty = an.tc.types[cast!(usize)(lhs_ty)].elem;
+                }
+                let lti = an.tc.types[cast!(usize)(lhs_ty)];
+                if lti.kind == TY_STRUCT && lti.sym >= 0 {
+                    let ssi = an.tc.syms[cast!(usize)(lti.sym)];
+                    if e.field_idx < ssi.fields.count {
+                        let fld = an.tc.fields[cast!(usize)(ssi.fields.start + e.field_idx)];
+                        return Some((lti.sym, e.field_idx, strClone(an.pool, fld.name_id)));
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check FieldDecl in root module structs
+    if an.mg.root_mod >= 0 {
+        let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+        for i in 0..rm.decls.count {
+            let did = an.ast.ints[cast!(usize)(rm.decls.start + i)];
+            let d = an.ast.decls[cast!(usize)(did)];
+            if d.kind == DECL_STRUCT && d.sym_id >= 0 {
+                for fi in 0..d.list1.count {
+                    let fd = an.ast.fields[cast!(usize)(d.list1.start + fi)];
+                    if fd.span.file_id == an.root_fid && fd.span.line == line1 {
+                        return Some((d.sym_id, fi, strClone(an.pool, fd.name_id)));
+                    }
+                }
+            }
+        }
+    }
+    return None;
+}
+
+func resolveSymAt(an: in Analysis, line1: i32, col1: i32) -> SymId {
+    let word = getWordAt(an, an.root_fid, line1, col1);
+
+    // 1. Calls (UFCS / direct / generic `fn!(T)()`)
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_CALL && e.resolved_sym >= 0 && e.a >= 0 {
+            let cal_id = unwrapCallCallee(an, e.a);
+            let cal = an.ast.exprs[cast!(usize)(cal_id)];
+            if spanContains(cal.span, an.root_fid, line1, col1) || spanContains(an.ast.exprs[cast!(usize)(e.a)].span, an.root_fid, line1, col1) {
+                return e.resolved_sym;
+            }
+        }
+    }
+
+    // 2. Innermost expression
+    var best_expr: i32 = -1;
+    var best_len: i32 = 2147483647;
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if spanContains(e.span, an.root_fid, line1, col1) {
+            if e.resolved_sym >= 0 || (e.kind == EXPR_STRUCT_LIT && e.resolved_ty >= 0) {
+                if e.span.len <= best_len {
+                    best_len = e.span.len;
+                    best_expr = cast!(i32)(i);
+                }
+            }
+        }
+    }
+    if best_expr >= 0 {
+        let e = an.ast.exprs[cast!(usize)(best_expr)];
+        if e.resolved_sym >= 0 { return e.resolved_sym; }
+        if e.kind == EXPR_STRUCT_LIT && e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym >= 0 { return ti.sym; }
+        }
+    }
+
+    // 3. Multi-line struct literal header (`instance.Instance { ... }`)
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_STRUCT_LIT && e.span.file_id == an.root_fid && e.span.line == line1 &&
+           e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym >= 0 {
+                let ssi = an.tc.syms[cast!(usize)(ti.sym)];
+                if strEq(strClone(an.pool, ssi.name_id), word) { return ti.sym; }
+            }
+        }
+    }
+
+    // 4. Innermost pattern (`let x = ...`, `PAT_VARIANT`, `PAT_STRUCT`)
+    var best_pat: i32 = -1;
+    var best_pat_len: i32 = 2147483647;
+    for i in 0usize..an.ast.pats.len() {
+        let p = an.ast.pats[i];
+        if spanContains(p.span, an.root_fid, line1, col1) {
+            if p.resolved_sym >= 0 || ((p.kind == PAT_VARIANT || p.kind == PAT_STRUCT) && p.resolved_ty >= 0) {
+                if p.span.len <= best_pat_len {
+                    best_pat_len = p.span.len;
+                    best_pat = cast!(i32)(i);
+                }
+            }
+        }
+    }
+    if best_pat >= 0 {
+        let p = an.ast.pats[cast!(usize)(best_pat)];
+        if p.resolved_sym >= 0 { return p.resolved_sym; }
+        if (p.kind == PAT_VARIANT || p.kind == PAT_STRUCT) && p.resolved_ty >= 0 && cast!(usize)(p.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(p.resolved_ty)];
+            if (ti.kind == TY_ENUM || ti.kind == TY_STRUCT) && ti.sym >= 0 { return ti.sym; }
+        }
+    }
+
+    // 5. Function parameters
+    for i in 0usize..an.ast.params.len() {
+        let p = an.ast.params[i];
+        if p.sym_id >= 0 && spanContains(p.span, an.root_fid, line1, col1) {
+            return p.sym_id;
+        }
+    }
+
+    // 6. TypeExpr paths (module-aware)
+    for i in 0usize..an.ast.texprs.len() {
+        let te = an.ast.texprs[i];
+        if te.kind == TYEXPR_PATH && te.segs.count > 0 && spanContains(te.span, an.root_fid, line1, col1) {
+            let sym_id = resolveTypeExprSym(an, te);
+            if sym_id >= 0 { return sym_id; }
+        }
+    }
+
+    // 7. Top-level declarations in root module
+    if an.mg.root_mod >= 0 {
+        let rm = an.ast.mods[cast!(usize)(an.mg.root_mod)];
+        for i in 0..rm.decls.count {
+            let did = an.ast.ints[cast!(usize)(rm.decls.start + i)];
+            let d = an.ast.decls[cast!(usize)(did)];
+            if d.span.line == line1 && d.sym_id >= 0 {
+                return d.sym_id;
+            }
+        }
+    }
+    return -1;
+}
+
+func makeIdentSpan(an: in Analysis, sp: Span, ident: in str, prefer_last: bool) -> Span {
+    if sp.file_id < 0 || sp.line <= 0 { return sp; }
+    let content = getFileContent(an.sm, sp.file_id);
+    if content.len() == 0usize { return sp; }
+    var max_c: i32 = 0;
+    if prefer_last && sp.len > 0 {
+        // Bound search to span end (plus a small slack for `.field` spans starting on `.`)
+        let candidate_max = sp.col - 1 + sp.len + cast!(i32)(ident.len()) + 2;
+        if sp.len >= cast!(i32)(ident.len()) {
+            max_c = sp.col - 1 + sp.len;
+        } else {
+            max_c = candidate_max;
+        }
+    }
+    match findIdentColOnLine(content, sp.line, sp.col, max_c, ident, prefer_last) {
+        Some(c1) => {
+            return Span {
+                file_id: sp.file_id,
+                offset: sp.offset,
+                len: cast!(i32)(ident.len()),
+                line: sp.line,
+                col: c1,
+            };
+        }
+        None => {
+            match findIdentColOnLine(content, sp.line, sp.col, 0, ident, false) {
+                Some(c2) => {
+                    return Span {
+                        file_id: sp.file_id,
+                        offset: sp.offset,
+                        len: cast!(i32)(ident.len()),
+                        line: sp.line,
+                        col: c2,
+                    };
+                }
+                None => { return sp; }
+            }
+        }
+    }
+}
+
+func pushUniqueSpan(out: inout List!(Span), sp: Span) {
+    if sp.file_id < 0 || sp.line <= 0 { return; }
+    for i in 0usize..out.len() {
+        let ex = out[i];
+        if ex.file_id == sp.file_id && ex.line == sp.line && ex.col == sp.col {
+            return;
+        }
+    }
+    out.push(sp);
+}
+
+func collectFieldRefs(an: in Analysis, struct_sym: SymId, field_idx: i32, field_name: in str, include_decl: bool) -> List!(Span) {
+    var refs = List.new!(Span)();
+    if struct_sym < 0 || cast!(usize)(struct_sym) >= an.tc.syms.len() { return refs; }
+    let ssi = an.tc.syms[cast!(usize)(struct_sym)];
+    if include_decl && ssi.decl_id >= 0 && cast!(usize)(ssi.decl_id) < an.ast.decls.len() {
+        let d = an.ast.decls[cast!(usize)(ssi.decl_id)];
+        if field_idx >= 0 && field_idx < d.list1.count {
+            let fd = an.ast.fields[cast!(usize)(d.list1.start + field_idx)];
+            pushUniqueSpan(refs, makeIdentSpan(an, fd.span, field_name, false));
+        }
+    }
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.kind == EXPR_FIELD && e.field_idx == field_idx && e.a >= 0 {
+            var lhs_ty = an.ast.exprs[cast!(usize)(e.a)].resolved_ty;
+            if lhs_ty >= 0 && cast!(usize)(lhs_ty) < an.tc.types.len() {
+                if an.tc.types[cast!(usize)(lhs_ty)].kind == TY_PTR && an.tc.types[cast!(usize)(lhs_ty)].elem >= 0 {
+                    lhs_ty = an.tc.types[cast!(usize)(lhs_ty)].elem;
+                }
+                let lti = an.tc.types[cast!(usize)(lhs_ty)];
+                if lti.kind == TY_STRUCT && lti.sym == struct_sym {
+                    pushUniqueSpan(refs, makeIdentSpan(an, e.span, field_name, true));
+                }
+            }
+        } else if e.kind == EXPR_STRUCT_LIT && e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym == struct_sym {
+                for fi in 0..e.list2.count {
+                    let init_f = an.ast.field_inits[cast!(usize)(e.list2.start + fi)];
+                    if strEq(strClone(an.pool, init_f.name_id), field_name) {
+                        pushUniqueSpan(refs, makeIdentSpan(an, init_f.span, field_name, false));
+                    }
+                }
+            }
+        }
+    }
+    return refs;
+}
+
+func collectSymRefs(an: in Analysis, target_sym: SymId, include_decl: bool) -> List!(Span) {
+    var refs = List.new!(Span)();
+    if target_sym < 0 || cast!(usize)(target_sym) >= an.tc.syms.len() { return refs; }
+    let tsi = an.tc.syms[cast!(usize)(target_sym)];
+    let tname = strClone(an.pool, tsi.name_id);
+
+    // 1. Declaration span
+    if include_decl && tsi.span.file_id >= 0 && tsi.span.line > 0 {
+        pushUniqueSpan(refs, makeIdentSpan(an, tsi.span, tname, false));
+    }
+
+    // 2. Expressions referencing target_sym (including EXPR_STRUCT_LIT and generic calls)
+    for i in 0usize..an.ast.exprs.len() {
+        let e = an.ast.exprs[i];
+        if e.resolved_sym == target_sym {
+            if e.kind == EXPR_CALL && e.a >= 0 {
+                let cal_id = unwrapCallCallee(an, e.a);
+                let cal = an.ast.exprs[cast!(usize)(cal_id)];
+                pushUniqueSpan(refs, makeIdentSpan(an, cal.span, tname, true));
+            } else if e.kind == EXPR_STRUCT_LIT || e.kind == EXPR_FIELD {
+                pushUniqueSpan(refs, makeIdentSpan(an, e.span, tname, true));
+            } else {
+                pushUniqueSpan(refs, makeIdentSpan(an, e.span, tname, false));
+            }
+        } else if e.kind == EXPR_STRUCT_LIT && tsi.kind == SYM_STRUCT &&
+                  e.resolved_ty >= 0 && cast!(usize)(e.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(e.resolved_ty)];
+            if ti.kind == TY_STRUCT && ti.sym == target_sym {
+                pushUniqueSpan(refs, makeIdentSpan(an, e.span, tname, false));
+            }
+        }
+    }
+
+    // 3. Patterns referencing target_sym
+    for i in 0usize..an.ast.pats.len() {
+        let p = an.ast.pats[i];
+        if p.resolved_sym == target_sym && p.kind == PAT_IDENT {
+            pushUniqueSpan(refs, makeIdentSpan(an, p.span, tname, false));
+        } else if (p.kind == PAT_VARIANT || p.kind == PAT_STRUCT) &&
+                  p.resolved_ty >= 0 && cast!(usize)(p.resolved_ty) < an.tc.types.len() {
+            let ti = an.tc.types[cast!(usize)(p.resolved_ty)];
+            if (ti.kind == TY_ENUM || ti.kind == TY_STRUCT) && ti.sym == target_sym {
+                pushUniqueSpan(refs, makeIdentSpan(an, p.span, tname, false));
+            }
+        }
+    }
+
+    // 4. TypeExpr paths for nominal types / aliases
+    if tsi.kind == SYM_STRUCT || tsi.kind == SYM_ENUM || tsi.kind == SYM_INTERFACE || tsi.kind == SYM_TYPE_ALIAS {
+        for i in 0usize..an.ast.texprs.len() {
+            let te = an.ast.texprs[i];
+            if te.kind == TYEXPR_PATH && te.segs.count > 0 {
+                let last_seg = an.ast.ints[cast!(usize)(te.segs.start + te.segs.count - 1)];
+                if strEq(strClone(an.pool, last_seg), tname) {
+                    pushUniqueSpan(refs, makeIdentSpan(an, te.span, tname, true));
+                }
+            }
+        }
+    }
+
+    return refs;
+}
+
+struct RefLoc {
+    uri: String,
+    line0: i64,
+    col0: i64,
+    end_col0: i64,
+}
+
+func refLocExists(locs: in List!(RefLoc), uri: in str, line0: i64, col0: i64) -> bool {
+    for i in 0usize..locs.len() {
+        var hit = false;
+        locs.withRef(i, func(rl: in RefLoc) {
+            if rl.line0 == line0 && rl.col0 == col0 && strEq(rl.uri, uri) {
+                hit = true;
+            }
+        });
+        if hit { return true; }
+    }
+    return false;
+}
+
+func pushRefLoc(locs: inout List!(RefLoc), uri: in str, line0: i64, col0: i64, end_col0: i64) {
+    if refLocExists(locs, uri, line0, col0) { return; }
+    locs.push(RefLoc { uri: String.from(uri), line0: line0, col0: col0, end_col0: end_col0 });
+}
+
+func scanCodeIdentBytes(bs: in [u8], ident_bs: in [u8], mod_bs: in [u8],
+                        allow_bare: bool, uri: in str, out: inout List!(RefLoc)) {
+    var line0: i64 = 0i64;
+    var line_start: usize = 0usize;
+    var i: usize = 0usize;
+    var in_str = false;
+    var in_char = false;
+    var in_comment = false;
+
+    while i < bs.len() {
+        let ch = bs[i];
+        if ch == 10u8 { // '\n'
+            line0 += 1i64;
+            line_start = i + 1usize;
+            in_comment = false;
+            in_str = false;
+            in_char = false;
+            i += 1usize;
+            continue;
+        }
+        if in_comment { i += 1usize; continue; }
+        if in_str {
+            if ch == 92u8 && i + 1usize < bs.len() { i += 2usize; continue; }
+            if ch == 34u8 { in_str = false; }
+            i += 1usize;
+            continue;
+        }
+        if in_char {
+            if ch == 92u8 && i + 1usize < bs.len() { i += 2usize; continue; }
+            if ch == 39u8 { in_char = false; }
+            i += 1usize;
+            continue;
+        }
+        if ch == 47u8 && i + 1usize < bs.len() && bs[i + 1usize] == 47u8 { // //
+            in_comment = true;
+            i += 2usize;
+            continue;
+        }
+        if ch == 34u8 { in_str = true; i += 1usize; continue; }
+        if ch == 39u8 { in_char = true; i += 1usize; continue; }
+
+        if isIdentStartByte(ch) {
+            let start = i;
+            while i < bs.len() && isIdentByte(bs[i]) { i += 1usize; }
+            let tok_len = i - start;
+
+            // Check `mod_name.ident`
+            if mod_bs.len() > 0usize && tok_len == mod_bs.len() {
+                var same_mod = true;
+                for k in 0usize..mod_bs.len() {
+                    if bs[start + k] != mod_bs[k] { same_mod = false; break; }
+                }
+                if same_mod && i + 1usize + ident_bs.len() <= bs.len() && bs[i] == 46u8 {
+                    let id_start = i + 1usize;
+                    let id_end = id_start + ident_bs.len();
+                    if id_end == bs.len() || !isIdentByte(bs[id_end]) {
+                        var same_id = true;
+                        for k in 0usize..ident_bs.len() {
+                            if bs[id_start + k] != ident_bs[k] { same_id = false; break; }
+                        }
+                        if same_id {
+                            let c0 = cast!(i64)(id_start - line_start);
+                            pushRefLoc(out, uri, line0, c0, c0 + cast!(i64)(ident_bs.len()));
+                            i = id_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Check bare `ident` (when directly imported or field access `.ident`)
+            if tok_len == ident_bs.len() {
+                let preceded_by_dot = start > line_start && bs[start - 1usize] == 46u8;
+                if allow_bare && !preceded_by_dot {
+                    var same_id = true;
+                    for k in 0usize..ident_bs.len() {
+                        if bs[start + k] != ident_bs[k] { same_id = false; break; }
+                    }
+                    if same_id {
+                        let c0 = cast!(i64)(start - line_start);
+                        pushRefLoc(out, uri, line0, c0, c0 + cast!(i64)(ident_bs.len()));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1usize;
+    }
+}
+
+func smHasPath(sm: in SourceMgr, target_path: in str) -> bool {
+    for i in 0usize..sm.paths.len() {
+        var hit = false;
+        sm.paths.withRef(i, func(p: in String) {
+            if strEq(p, target_path) { hit = true; }
+        });
+        if hit { return true; }
+    }
+    return false;
+}
+
+func shortModName(full_name: in str) -> String {
+    let parts = strings.split(full_name, ".");
+    if parts.len() == 0usize { return String.from(full_name); }
+    var res = String.new();
+    parts.withRef(parts.len() - 1usize, func(s: in String) { res = String.from(s); });
+    return res;
+}
+
+func appendWorkspaceRefs(st: in LspState, an: in Analysis, target_sym: SymId, cur_uri: in str, out: inout List!(RefLoc)) {
+    if target_sym < 0 || cast!(usize)(target_sym) >= an.tc.syms.len() { return; }
+    let tsi = an.tc.syms[cast!(usize)(target_sym)];
+    // Only scan workspace for module-level symbols (not local vars/params)
+    if tsi.kind == SYM_VAR || tsi.kind == SYM_PARAM { return; }
+    if tsi.mod_id < 0 || cast!(usize)(tsi.mod_id) >= an.ast.mods.len() { return; }
+
+    let tname = strClone(an.pool, tsi.name_id);
+    let mod_full = strClone(an.pool, an.ast.mods[cast!(usize)(tsi.mod_id)].name_id);
+    var mod_short = shortModName(mod_full);
+    // Root module loaded via `modGraphLoadSingle` is named "main"; derive real import name from its filename!
+    if tsi.mod_id == an.mg.root_mod || strEq(mod_short, "main") {
+        let def_fp = getFilePath(an.sm, an.ast.mods[cast!(usize)(tsi.mod_id)].file_id);
+        let stem = path.fileStem(def_fp);
+        if stem.len() > 0usize {
+            if strEq(stem, "mod") {
+                mod_short = path.fileName(path.parent(def_fp));
+            } else {
+                mod_short = stem;
+            }
+        }
+    }
+    let cur_fp = uriToPath(cur_uri);
+    let scan_dir = path.parent(cur_fp);
+    if scan_dir.len() == 0usize { return; }
+
+    match fs.readDir(scan_dir) {
+        Ok(entries) => {
+            for ei in 0usize..entries.len() {
+                var ent = String.new();
+                entries.withRef(ei, func(s: in String) { ent = String.from(s); });
+                if !strings.endsWith(ent, ".lm") { continue; }
+                let full_p = path.join(scan_dir, ent);
+                if smHasPath(an.sm, full_p) { continue; }
+                let furi = pathToUri(full_p);
+                var fcontent = String.new();
+                match getDocContent(st, furi) {
+                    Some(pr) => {
+                        let (_, c) = pr;
+                        fcontent = c;
+                    }
+                    None => { continue; }
+                }
+                // Check whether this sibling file imports the defining module
+                var imp_mod_pat = String.from("import ");
+                imp_mod_pat.pushStr(mod_full);
+                var imp_short_pat = String.from("import ");
+                imp_short_pat.pushStr(mod_short);
+                let imports_mod = strings.contains(fcontent, imp_mod_pat) || strings.contains(fcontent, imp_short_pat);
+                if !imports_mod { continue; }
+                // Check if symbol is directly imported via `{..., tname, ...}`
+                let allow_bare = strings.contains(fcontent, "{") && strings.contains(fcontent, tname);
+                scanCodeIdentBytes(fcontent.bytes(), tname.bytes(), mod_short.bytes(), allow_bare, furi, out);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+func spansToRefLocs(an: in Analysis, spans: in List!(Span)) -> List!(RefLoc) {
+    var out = List.new!(RefLoc)();
+    for i in 0usize..spans.len() {
+        let sp = spans[i];
+        let fp = getFilePath(an.sm, sp.file_id);
+        if fp.len() == 0usize { continue; }
+        var l0 = cast!(i64)(sp.line) - 1i64;
+        var c0 = cast!(i64)(sp.col) - 1i64;
+        if l0 < 0i64 { l0 = 0i64; }
+        if c0 < 0i64 { c0 = 0i64; }
+        var slen = cast!(i64)(sp.len);
+        if slen < 1i64 { slen = 1i64; }
+        pushRefLoc(out, pathToUri(fp), l0, c0, c0 + slen);
+    }
+    return out;
+}
+
+func buildLocationsFromRefLocs(doc: inout JsonDoc, locs: in List!(RefLoc)) -> usize {
+    let arr = doc.addArray();
+    for i in 0usize..locs.len() {
+        var u = String.new();
+        var l0: i64 = 0i64;
+        var c0: i64 = 0i64;
+        var ec0: i64 = 0i64;
+        locs.withRef(i, func(rl: in RefLoc) {
+            u = String.from(rl.uri);
+            l0 = rl.line0;
+            c0 = rl.col0;
+            ec0 = rl.end_col0;
+        });
+        let loc = doc.addObject();
+        let lu = doc.addStr(u);
+        let lr = addRange(doc, l0, c0, l0, ec0);
+        doc.objectSet(loc, "uri", lu);
+        doc.objectSet(loc, "range", lr);
+        doc.arrayPush(arr, loc);
+    }
+    return arr;
+}
+
+func buildRenameFromRefLocs(doc: inout JsonDoc, locs: in List!(RefLoc), new_name: in str) -> usize {
+    if locs.len() == 0usize || new_name.len() == 0usize { return doc.addNull(); }
+    let ws_edit = doc.addObject();
+    let changes = doc.addObject();
+    var uris = List.new!(String)();
+    for i in 0usize..locs.len() {
+        var u = String.new();
+        locs.withRef(i, func(rl: in RefLoc) { u = String.from(rl.uri); });
+        if !seenContains(uris, u) { uris.push(u); }
+    }
+    for ui in 0usize..uris.len() {
+        var furi = String.new();
+        uris.withRef(ui, func(s: in String) { furi = String.from(s); });
+        let edits_arr = doc.addArray();
+        for li in 0usize..locs.len() {
+            var match_u = false;
+            var l0: i64 = 0i64;
+            var c0: i64 = 0i64;
+            var ec0: i64 = 0i64;
+            locs.withRef(li, func(rl: in RefLoc) {
+                if strEq(rl.uri, furi) {
+                    match_u = true;
+                    l0 = rl.line0;
+                    c0 = rl.col0;
+                    ec0 = rl.end_col0;
+                }
+            });
+            if !match_u { continue; }
+            let ed = doc.addObject();
+            let rg = addRange(doc, l0, c0, l0, ec0);
+            let nt = doc.addStr(new_name);
+            doc.objectSet(ed, "range", rg);
+            doc.objectSet(ed, "newText", nt);
+            doc.arrayPush(edits_arr, ed);
+        }
+        doc.objectSet(changes, furi, edits_arr);
+    }
+    doc.objectSet(ws_edit, "changes", changes);
+    return ws_edit;
+}
+
+func buildLocationsFromSpans(doc: inout JsonDoc, an: in Analysis, spans: in List!(Span)) -> usize {
+    let arr = doc.addArray();
+    for i in 0usize..spans.len() {
+        let sp = spans[i];
+        let fp = getFilePath(an.sm, sp.file_id);
+        if fp.len() == 0usize { continue; }
+        let loc = doc.addObject();
+        let lu = doc.addStr(pathToUri(fp));
+        let lr = addSpanRange(doc, sp);
+        doc.objectSet(loc, "uri", lu);
+        doc.objectSet(loc, "range", lr);
+        doc.arrayPush(arr, loc);
+    }
+    return arr;
+}
+
+func buildRenameEdit(doc: inout JsonDoc, an: in Analysis, target_sym: SymId, new_name: in str) -> usize {
+    if target_sym < 0 || cast!(usize)(target_sym) >= an.tc.syms.len() || new_name.len() == 0usize {
+        return doc.addNull();
+    }
+    let tsi = an.tc.syms[cast!(usize)(target_sym)];
+    if tsi.is_builtin { return doc.addNull(); }
+    let spans = collectSymRefs(an, target_sym, true);
+    if spans.len() == 0usize { return doc.addNull(); }
+
+    let ws_edit = doc.addObject();
+    let changes = doc.addObject();
+
+    // Collect distinct file_ids
+    var fids = List.new!(i32)();
+    for i in 0usize..spans.len() {
+        let fid = spans[i].file_id;
+        var has = false;
+        for j in 0usize..fids.len() {
+            if fids[j] == fid { has = true; break; }
+        }
+        if !has { fids.push(fid); }
+    }
+
+    for fi in 0usize..fids.len() {
+        let fid = fids[fi];
+        let fp = getFilePath(an.sm, fid);
+        if fp.len() == 0usize { continue; }
+        let furi = pathToUri(fp);
+        let edits_arr = doc.addArray();
+        for si in 0usize..spans.len() {
+            let sp = spans[si];
+            if sp.file_id != fid { continue; }
+            let ed = doc.addObject();
+            let rg = addSpanRange(doc, sp);
+            let nt = doc.addStr(new_name);
+            doc.objectSet(ed, "range", rg);
+            doc.objectSet(ed, "newText", nt);
+            doc.arrayPush(edits_arr, ed);
+        }
+        doc.objectSet(changes, furi, edits_arr);
+    }
+
+    doc.objectSet(ws_edit, "changes", changes);
+    return ws_edit;
+}
+
+func buildImplementations(doc: inout JsonDoc, an: in Analysis, target_sym: SymId) -> usize {
+    var spans = List.new!(Span)();
+    if target_sym >= 0 && cast!(usize)(target_sym) < an.tc.syms.len() {
+        for i in 0usize..an.sema.confs.len() {
+            let c = an.sema.confs[i];
+            if c.iface_sym == target_sym && c.span.file_id >= 0 && c.span.line > 0 {
+                pushUniqueSpan(spans, c.span);
+            }
+        }
+    }
+    return buildLocationsFromSpans(doc, an, spans);
+}
+
+// =========================================================================
+// Main LSP Event Loop (`lumen lsp`)
+// =========================================================================
+
+pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> i32 {
+    var st = LspState {
+        std_dir: String.from(std_dir),
+        cli_mod_maps: cli_mod_maps,
+        docs: List.new!(OpenDoc)(),
+        shutdown_requested: false,
+        has_cache: false,
+        cache_uri: String.new(),
+        cache_dirty: true,
+        last_analyze_ms: 0u64,
+        cache: emptyAnalysis(),
+    };
+    var si = io.stdin();
+    var so = io.stdout();
+
+    while true {
+        var raw_msg = String.new();
+        match readLspMessage(si) {
+            Some(m) => { raw_msg = m; }
+            None => { break; }
+        }
+        if raw_msg.len() == 0usize { continue; }
+        var req = jsonDocNew();
+        match json.parse(raw_msg) {
+            Ok(d) => { req = d; }
+            Err(_) => { continue; }
+        }
+        let r = req.root();
+        let method = req.getStrField(r, "method").unwrapOr(String.new());
+        let has_id = req.objectGet(r, "id").isSome();
+
+        if strEq(method, "initialize") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+
+            let res_o = resp.addObject();
+            let caps = resp.addObject();
+            let sync_v = resp.addInt(1i64); // Full document sync
+            let hov_v = resp.addBool(true);
+            let def_v = resp.addBool(true);
+            let ref_v = resp.addBool(true);
+            let imp_v = resp.addBool(true);
+            let ren_v = resp.addBool(true);
+            let fmt_v = resp.addBool(true);
+            let sym_v = resp.addBool(true);
+
+            let comp_o = resp.addObject();
+            let comp_trigs = resp.addArray();
+            let trig_dot = resp.addStr(".");
+            resp.arrayPush(comp_trigs, trig_dot);
+            let comp_res = resp.addBool(false);
+            resp.objectSet(comp_o, "triggerCharacters", comp_trigs);
+            resp.objectSet(comp_o, "resolveProvider", comp_res);
+
+            let sig_o = resp.addObject();
+            let sig_trigs = resp.addArray();
+            let trig_lp = resp.addStr("(");
+            let trig_cm = resp.addStr(",");
+            resp.arrayPush(sig_trigs, trig_lp);
+            resp.arrayPush(sig_trigs, trig_cm);
+            resp.objectSet(sig_o, "triggerCharacters", sig_trigs);
+
+            resp.objectSet(caps, "textDocumentSync", sync_v);
+            resp.objectSet(caps, "hoverProvider", hov_v);
+            resp.objectSet(caps, "definitionProvider", def_v);
+            resp.objectSet(caps, "referencesProvider", ref_v);
+            resp.objectSet(caps, "implementationProvider", imp_v);
+            resp.objectSet(caps, "renameProvider", ren_v);
+            resp.objectSet(caps, "documentFormattingProvider", fmt_v);
+            resp.objectSet(caps, "documentSymbolProvider", sym_v);
+            resp.objectSet(caps, "completionProvider", comp_o);
+            resp.objectSet(caps, "signatureHelpProvider", sig_o);
+
+            let info = resp.addObject();
+            let sname = resp.addStr("lumen-lsp");
+            let sver = resp.addStr("0.2.0");
+            resp.objectSet(info, "name", sname);
+            resp.objectSet(info, "version", sver);
+
+            resp.objectSet(res_o, "capabilities", caps);
+            resp.objectSet(res_o, "serverInfo", info);
+            resp.objectSet(ro, "result", res_o);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "shutdown") {
+            st.shutdown_requested = true;
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            let nv = resp.addNull();
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            resp.objectSet(ro, "result", nv);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "exit") {
+            if st.shutdown_requested { return 0; }
+            return 1;
+        } else if strEq(method, "textDocument/didOpen") {
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match req.objectGet(p, "textDocument") {
+                        Some(td) => {
+                            let uri = req.getStrField(td, "uri").unwrapOr(String.new());
+                            let text = req.getStrField(td, "text").unwrapOr(String.new());
+                            if uri.len() > 0usize {
+                                upsertDoc(st, uri, text);
+                                let _ = refreshCacheAndPublish(st, so, uri, true);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        } else if strEq(method, "textDocument/didChange") {
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match req.objectGet(p, "contentChanges") {
+                                Some(cc) => {
+                                    let n = req.arrayLen(cc);
+                                    if n > 0usize {
+                                        match req.arrayGet(cc, n - 1usize) {
+                                            Some(chg) => {
+                                                match req.getStrField(chg, "text") {
+                                                    Some(txt) => {
+                                                        upsertDoc(st, uri, txt);
+                                                        if st.has_cache && strEq(st.cache_uri, uri) {
+                                                            st.cache_dirty = true;
+                                                        }
+                                                        // Live diagnostics on every keystroke for fast projects;
+                                                        // defer heavy full re-analysis on large projects (>= 150ms) until save/query
+                                                        // so typing and autocomplete stay instant!
+                                                        if st.last_analyze_ms < 150u64 {
+                                                            let _ = refreshCacheAndPublish(st, so, uri, true);
+                                                        }
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        } else if strEq(method, "textDocument/didSave") {
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match req.getStrField(p, "text") {
+                                Some(txt) => { upsertDoc(st, uri, txt); }
+                                None => {}
+                            }
+                            let _ = refreshCacheAndPublish(st, so, uri, true);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        } else if strEq(method, "textDocument/didClose") {
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            removeDoc(st, uri);
+                            if st.has_cache && strEq(st.cache_uri, uri) {
+                                st.has_cache = false;
+                                st.cache_dirty = true;
+                            }
+                            clearDiagnostics(so, uri);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        } else if strEq(method, "textDocument/hover") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addNull();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    if ensureCacheForUri(st, uri, false) {
+                                        match resolveHoverAt(st.cache, l1, c1) {
+                                            Some(md) => {
+                                                let ho = resp.addObject();
+                                                let co = resp.addObject();
+                                                let mk = resp.addStr("markdown");
+                                                let mv = resp.addStr(md);
+                                                resp.objectSet(co, "kind", mk);
+                                                resp.objectSet(co, "value", mv);
+                                                resp.objectSet(ho, "contents", co);
+                                                res_node = ho;
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/definition") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addNull();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    if ensureCacheForUri(st, uri, false) {
+                                        match resolveDefinitionAt(st.cache, l1, c1) {
+                                            Some(sp) => {
+                                                if sp.file_id >= 0 && cast!(usize)(sp.file_id) < st.cache.sm.paths.len() {
+                                                    var target_path = String.new();
+                                                    st.cache.sm.paths.withRef(cast!(usize)(sp.file_id), func(tp: in String) {
+                                                        target_path = String.from(tp);
+                                                    });
+                                                    let loc = resp.addObject();
+                                                    let lu = resp.addStr(pathToUri(target_path));
+                                                    let lr = addSpanRange(resp, sp);
+                                                    resp.objectSet(loc, "uri", lu);
+                                                    resp.objectSet(loc, "range", lr);
+                                                    res_node = loc;
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/formatting") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            let edits = resp.addArray();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match getDocContent(st, uri) {
+                                Some(pr) => {
+                                    let (_, content) = pr;
+                                    var diags = diagListNew();
+                                    match formatSource(content, diags) {
+                                        Ok(formatted) => {
+                                            if !strEq(content, formatted) {
+                                                let ed = resp.addObject();
+                                                let lines = countLines(content);
+                                                let rg = addRange(resp, 0i64, 0i64, lines, 0i64);
+                                                let nt = resp.addStr(formatted);
+                                                resp.objectSet(ed, "range", rg);
+                                                resp.objectSet(ed, "newText", nt);
+                                                resp.arrayPush(edits, ed);
+                                            }
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", edits);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/documentSymbol") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addArray();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            if ensureCacheForUri(st, uri, false) {
+                                res_node = buildDocumentSymbols(resp, st.cache);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/completion") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addNull();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    let _ = ensureCacheForUri(st, uri, true);
+                                    res_node = buildCompletionList(resp, st, uri, l1, c1);
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/signatureHelp") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addNull();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    if ensureCacheForUri(st, uri, true) {
+                                        match getDocContent(st, uri) {
+                                            Some(pr) => {
+                                                let (_, content) = pr;
+                                                res_node = buildSignatureHelpWithAnalysis(resp, st.cache, content, l1, c1);
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/references") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addArray();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    var include_decl = true;
+                                    match req.objectGet(p, "context") {
+                                        Some(ctx_o) => {
+                                            include_decl = req.getBoolField(ctx_o, "includeDeclaration").unwrapOr(true);
+                                        }
+                                        None => {}
+                                    }
+                                    if ensureCacheForUri(st, uri, false) {
+                                        var rlocs = List.new!(RefLoc)();
+                                        match resolveFieldAt(st.cache, l1, c1) {
+                                            Some(fpr) => {
+                                                let (fsym, fidx, fname) = fpr;
+                                                let fspans = collectFieldRefs(st.cache, fsym, fidx, fname, include_decl);
+                                                rlocs = spansToRefLocs(st.cache, fspans);
+                                            }
+                                            None => {
+                                                let sym = resolveSymAt(st.cache, l1, c1);
+                                                if sym >= 0 {
+                                                    let spans = collectSymRefs(st.cache, sym, include_decl);
+                                                    rlocs = spansToRefLocs(st.cache, spans);
+                                                    appendWorkspaceRefs(st, st.cache, sym, uri, rlocs);
+                                                }
+                                            }
+                                        }
+                                        res_node = buildLocationsFromRefLocs(resp, rlocs);
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/implementation") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addArray();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    if ensureCacheForUri(st, uri, false) {
+                                        let sym = resolveSymAt(st.cache, l1, c1);
+                                        if sym >= 0 {
+                                            res_node = buildImplementations(resp, st.cache, sym);
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if strEq(method, "textDocument/rename") {
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            var res_node = resp.addNull();
+            match req.objectGet(r, "params") {
+                Some(p) => {
+                    match extractUriParam(req, p) {
+                        Some(uri) => {
+                            match extractPosParam(req, p) {
+                                Some(pos) => {
+                                    let (l1, c1) = pos;
+                                    let new_name = req.getStrField(p, "newName").unwrapOr(String.new());
+                                    if new_name.len() > 0usize && ensureCacheForUri(st, uri, false) {
+                                        let sym = resolveSymAt(st.cache, l1, c1);
+                                        if sym >= 0 && cast!(usize)(sym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(sym)].is_builtin {
+                                            let spans = collectSymRefs(st.cache, sym, true);
+                                            var rlocs = spansToRefLocs(st.cache, spans);
+                                            appendWorkspaceRefs(st, st.cache, sym, uri, rlocs);
+                                            res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            resp.objectSet(ro, "result", res_node);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        } else if has_id {
+            // Unknown request -> respond with null result so client never hangs
+            var resp = jsonDocNew();
+            let ro = resp.addObject();
+            let jv = resp.addStr("2.0");
+            let nv = resp.addNull();
+            resp.objectSet(ro, "jsonrpc", jv);
+            setRpcId(resp, ro, req, r);
+            resp.objectSet(ro, "result", nv);
+            resp.setRoot(ro);
+            writeLspMessage(so, json.stringify(resp));
+        }
+    }
+    return 0;
+}

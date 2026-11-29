@@ -1,0 +1,12 @@
+// EXPECT_ERROR: loop
+func consume(s: own String) {
+    let _ = s;
+}
+func main() {
+    let s = String.from("hi");
+    var i = 0;
+    while i < 2 {
+        consume(s);
+        i += 1;
+    }
+}

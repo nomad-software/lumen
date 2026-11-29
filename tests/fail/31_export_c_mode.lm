@@ -1,0 +1,5 @@
+// EXPECT_ERROR: reference modes
+export "C" func bad(x: in i32) -> i32 {
+    return x;
+}
+func main() {}

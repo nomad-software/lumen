@@ -1,0 +1,106 @@
+// Exhaustive unit tests for std.encoding.base32.
+
+import std.testing.assert;
+
+func isBufTooSmall(e: Error) -> bool {
+    return match e { BufferTooSmall => true, _ => false };
+}
+func isInvalidLength(e: Error) -> bool {
+    return match e { InvalidLength => true, _ => false };
+}
+func isInvalidByte(e: Error) -> bool {
+    return match e { InvalidByte => true, _ => false };
+}
+func isInvalidPadding(e: Error) -> bool {
+    return match e { InvalidPadding => true, _ => false };
+}
+
+@test
+func testRfc4648StdVectors() {
+    // RFC 4648 Section 10 BASE32 test vectors
+    assert.eqStr(encodeStd("".bytes()), "", "empty");
+    assert.eqStr(encodeStd("f".bytes()), "MY======", "f");
+    assert.eqStr(encodeStd("fo".bytes()), "MZXQ====", "fo");
+    assert.eqStr(encodeStd("foo".bytes()), "MZXW6===", "foo");
+    assert.eqStr(encodeStd("foob".bytes()), "MZXW6YQ=", "foob");
+    assert.eqStr(encodeStd("fooba".bytes()), "MZXW6YTB", "fooba");
+    assert.eqStr(encodeStd("foobar".bytes()), "MZXW6YTBOI======", "foobar");
+
+    assert.eqBytes(assert.isOk(decodeStd(""), "dec empty"), "".bytes(), "dec empty");
+    assert.eqBytes(assert.isOk(decodeStd("MY======"), "dec f"), "f".bytes(), "dec f");
+    assert.eqBytes(assert.isOk(decodeStd("MZXQ===="), "dec fo"), "fo".bytes(), "dec fo");
+    assert.eqBytes(assert.isOk(decodeStd("MZXW6==="), "dec foo"), "foo".bytes(), "dec foo");
+    assert.eqBytes(assert.isOk(decodeStd("MZXW6YQ="), "dec foob"), "foob".bytes(), "dec foob");
+    assert.eqBytes(assert.isOk(decodeStd("MZXW6YTB"), "dec fooba"), "fooba".bytes(), "dec fooba");
+    assert.eqBytes(assert.isOk(decodeStd("MZXW6YTBOI======"), "dec foobar"), "foobar".bytes(), "dec foobar");
+}
+
+@test
+func testRfc4648HexVectors() {
+    // RFC 4648 Section 10 BASE32-HEX test vectors
+    assert.eqStr(encodeHex("".bytes()), "", "hex empty");
+    assert.eqStr(encodeHex("f".bytes()), "CO======", "hex f");
+    assert.eqStr(encodeHex("fo".bytes()), "CPNG====", "hex fo");
+    assert.eqStr(encodeHex("foo".bytes()), "CPNMU===", "hex foo");
+    assert.eqStr(encodeHex("foob".bytes()), "CPNMUOG=", "hex foob");
+    assert.eqStr(encodeHex("fooba".bytes()), "CPNMUOJ1", "hex fooba");
+    assert.eqStr(encodeHex("foobar".bytes()), "CPNMUOJ1E8======", "hex foobar");
+
+    assert.eqBytes(assert.isOk(decodeHex(""), "dec hex empty"), "".bytes(), "dec hex empty");
+    assert.eqBytes(assert.isOk(decodeHex("CO======"), "dec hex f"), "f".bytes(), "dec hex f");
+    assert.eqBytes(assert.isOk(decodeHex("CPNG===="), "dec hex fo"), "fo".bytes(), "dec hex fo");
+    assert.eqBytes(assert.isOk(decodeHex("CPNMU==="), "dec hex foo"), "foo".bytes(), "dec hex foo");
+    assert.eqBytes(assert.isOk(decodeHex("CPNMUOG="), "dec hex foob"), "foob".bytes(), "dec hex foob");
+    assert.eqBytes(assert.isOk(decodeHex("CPNMUOJ1"), "dec hex fooba"), "fooba".bytes(), "dec hex fooba");
+    assert.eqBytes(assert.isOk(decodeHex("CPNMUOJ1E8======"), "dec hex foobar"), "foobar".bytes(), "dec hex foobar");
+}
+
+@test
+func testIntoAndAllBytesRoundTrip() {
+    var all = List.withCap!(u8)(256usize);
+    for i in 0usize..256usize { all.push(cast!(u8)(i)); }
+    assert.eqBytes(assert.isOk(decodeStd(encodeStd(all)), "std 256"), all, "std 256 rt");
+    assert.eqBytes(assert.isOk(decodeHex(encodeHex(all)), "hex 256"), all, "hex 256 rt");
+
+    let src: [5]u8 = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8];
+    var enc: [8]u8 = [0u8; 8];
+    var dec: [5]u8 = [0u8; 5];
+
+    let n1 = assert.isOk(encodeStdInto(src, enc), "encStdInto");
+    assert.eqUsize(n1, 8usize, "std len");
+    let d1 = assert.isOk(decodeStdInto(enc, dec), "decStdInto");
+    assert.eqUsize(d1, 5usize, "std dec len");
+    assert.eqBytes(dec, src, "std into rt");
+
+    let n2 = assert.isOk(encodeHexInto(src, enc), "encHexInto");
+    assert.eqUsize(n2, 8usize, "hex len");
+    let d2 = assert.isOk(decodeHexInto(enc, dec), "decHexInto");
+    assert.eqUsize(d2, 5usize, "hex dec len");
+    assert.eqBytes(dec, src, "hex into rt");
+}
+
+@test
+func testErrors() {
+    // InvalidLength (not multiple of 8)
+    assert.isTrue(isInvalidLength(assert.isErr(decodeStd("MY"), "len 2")), "len 2");
+    assert.isTrue(isInvalidLength(assert.isErr(decodeHex("CPNMU"), "hex len 5")), "hex len 5");
+
+    // InvalidPadding: 2 or 5 '=' chars, or non-zero trailing unused bits
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeStd("MZXW6Y=="), "pad 2")), "pad 2");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeStd("MZX====="), "pad 5")), "pad 5");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeStd("MZ======"), "nonzero bits 1b")), "nonzero 1b");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeHex("CP======"), "hex nonzero")), "hex nonzero");
+
+    // InvalidByte: out-of-alphabet characters, lowercase, or excessive padding
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("0189AAAA"), "0189 in std")), "0189 std");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("my======"), "lower in std")), "lower std");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeHex("WXYZAAAA"), "WXYZ in hex")), "WXYZ hex");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("M======="), "7 pads")), "7 pads");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("========"), "8 pads")), "8 pads");
+
+    // BufferTooSmall
+    var small_enc: [7]u8 = [0u8; 7];
+    assert.isTrue(isBufTooSmall(assert.isErr(encodeStdInto("f".bytes(), small_enc), "enc small")), "enc small");
+    var small_dec: [4]u8 = [0u8; 4];
+    assert.isTrue(isBufTooSmall(assert.isErr(decodeStdInto("MZXW6YTB".bytes(), small_dec), "dec small")), "dec small");
+}

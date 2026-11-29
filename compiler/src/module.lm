@@ -1,0 +1,548 @@
+// Module graph loader: file/dir resolution, recursive imports, circular import detection.
+
+import common.{Span, StrId, StrPool, SourceMgr, DiagList, SliceRange, emptyRange, spanZero, intern, strPushTo, strClone, strEq, srcMgrLoad, diagError};
+import ast.{AstStore, AstMod, ImportDecl, pushIntList};
+import lexer.{lexFile, lexFileWithComments};
+import parser.{parseModule};
+import std.encoding.toml;
+import std.encoding.toml.{getArray, getStr, keysWithPrefix};
+import std.fmt;
+import std.fs;
+import std.os;
+import std.path;
+import std.strings;
+
+pub struct ModMapping {
+    pub name: String,
+    pub dir: String,
+}
+
+pub struct Manifest {
+    pub found: bool,
+    pub dir: String,
+    pub modules: List!(ModMapping),
+    pub cc: String,
+    pub cflags: List!(String),
+    pub libdirs: List!(String),
+    pub libs: List!(String),
+}
+
+pub func manifestEmpty() -> Manifest {
+    return Manifest {
+        found: false,
+        dir: String.new(),
+        modules: List.new!(ModMapping)(),
+        cc: String.new(),
+        cflags: List.new!(String)(),
+        libdirs: List.new!(String)(),
+        libs: List.new!(String)(),
+    };
+}
+
+pub func parseModuleFlag(spec: in str, out_name: inout String, out_dir: inout String) -> bool {
+    var lhs = String.new();
+    var rhs = String.new();
+    let ok = strings.splitOnce(spec, "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    });
+    if !ok || lhs.len() == 0usize || rhs.len() == 0usize {
+        return false;
+    }
+    out_name = lhs;
+    out_dir = rhs;
+    return true;
+}
+
+func resolveFromBase(base_dir: in str, raw_path: in str) -> String {
+    if path.isAbsolute(raw_path) {
+        return path.normalize(raw_path);
+    }
+    return path.normalize(path.join(base_dir, raw_path));
+}
+
+pub func manifestFindPath(start_path: in str) -> String {
+    var dir = String.new();
+    if start_path.len() == 0usize {
+        dir = String.from(".");
+    } else if fs.isDir(start_path) {
+        dir = String.from(start_path);
+    } else {
+        dir = path.parent(start_path);
+    }
+    if !path.isAbsolute(dir) {
+        match os.cwd() {
+            Ok(c) => { dir = path.normalize(path.join(c, dir)); }
+            Err(_) => { dir = path.normalize(dir); }
+        }
+    } else {
+        dir = path.normalize(dir);
+    }
+
+    while true {
+        let cand = path.join(dir, "lumen.toml");
+        if fs.isFile(cand) {
+            return cand;
+        }
+        let parent = path.parent(dir);
+        if parent.len() == 0usize || strEq(parent, dir) {
+            return String.new();
+        }
+        dir = parent;
+    }
+    return String.new();
+}
+
+pub func manifestLoad(start_path: in str) -> Result!(Manifest, String) {
+    let mpath = manifestFindPath(start_path);
+    if mpath.len() == 0usize {
+        return Ok(manifestEmpty());
+    }
+    let mdir = path.parent(mpath);
+    var src = String.new();
+    match fs.readToString(mpath) {
+        Ok(s) => { src = s; }
+        Err(_) => { return Err(fmt.sprintf("failed to read '%s'", mpath)); }
+    }
+    var doc = toml.docNew();
+    match toml.parseDoc(src) {
+        Ok(d) => { doc = d; }
+        Err(e) => { return Err(fmt.sprintf("invalid '%s': %s", mpath, e)); }
+    }
+
+    var mf = manifestEmpty();
+    mf.found = true;
+    mf.dir = String.from(mdir);
+
+    match doc.getStr("build.cc") {
+        Some(v) => { mf.cc = v; }
+        None => {}
+    }
+    match doc.getArray("build.cflags") {
+        Some(xs) => { mf.cflags = xs; }
+        None => {}
+    }
+    match doc.getArray("build.libdirs") {
+        Some(xs) => {
+            for i in 0usize..xs.len() {
+                var ld = String.new();
+                xs.withRef(i, func(s: in String) { ld = resolveFromBase(mdir, s); });
+                mf.libdirs.push(ld);
+            }
+        }
+        None => {}
+    }
+    match doc.getArray("build.libs") {
+        Some(xs) => { mf.libs = xs; }
+        None => {}
+    }
+
+    let mod_keys = doc.keysWithPrefix("modules.");
+    let pre_len: usize = 8usize; // len("modules.")
+    for i in 0usize..mod_keys.len() {
+        var full_k = String.new();
+        mod_keys.withRef(i, func(s: in String) { full_k = String.from(s); });
+        if full_k.len() <= pre_len { continue; }
+        let mname = String.from(full_k[pre_len..full_k.len()]);
+        match doc.getStr(full_k) {
+            Some(raw_dir) => {
+                let abs_dir = resolveFromBase(mdir, raw_dir);
+                mf.modules.push(ModMapping { name: mname, dir: abs_dir });
+            }
+            None => {
+                return Err(fmt.sprintf("invalid '%s': '%s' must be a directory path string", mpath, full_k));
+            }
+        }
+    }
+
+    return Ok(mf);
+}
+
+pub struct ModGraph {
+    pub root_dir: String,
+    pub std_dir: String,
+    pub builtin_std_mod: String,
+    pub mod_maps: List!(ModMapping),
+    pub order: List!(i32), // ModIds in topological order (deps before dependents)
+    pub root_mod: i32,
+}
+
+pub func modGraphNew() -> ModGraph {
+    return ModGraph {
+        root_dir: String.from("."),
+        std_dir: String.from("std"),
+        builtin_std_mod: String.new(),
+        mod_maps: List.new!(ModMapping)(),
+        order: List.new!(i32)(),
+        root_mod: -1,
+    };
+}
+
+pub func modGraphAddModule(mg: inout ModGraph, name: in str, dir: in str) {
+    for i in 0usize..mg.mod_maps.len() {
+        var hit = false;
+        mg.mod_maps.withRef(i, func(m: in ModMapping) {
+            if strEq(m.name, name) { hit = true; }
+        });
+        if hit {
+            let _ = mg.mod_maps.replace(i, ModMapping { name: String.from(name), dir: String.from(dir) });
+            return;
+        }
+    }
+    mg.mod_maps.push(ModMapping { name: String.from(name), dir: String.from(dir) });
+}
+
+pub func modGraphApplyMappings(mg: inout ModGraph, maps: in List!(ModMapping)) {
+    for i in 0usize..maps.len() {
+        var nm = String.new();
+        var dr = String.new();
+        maps.withRef(i, func(m: in ModMapping) {
+            nm = String.from(m.name);
+            dr = String.from(m.dir);
+        });
+        modGraphAddModule(mg, nm, dr);
+    }
+}
+
+pub func modGraphFind(mg: in ModGraph, ast: in AstStore, name_id: StrId) -> i32 {
+    for i in 0usize..mg.order.len() {
+        let mid = mg.order[i];
+        if ast.mods[cast!(usize)(mid)].name_id == name_id {
+            return mid;
+        }
+    }
+    return -1;
+}
+
+func isBuiltinVirtualMod(name: in str) -> bool {
+    return name == "std.fmt" || name == "std.io" || name == "std.sync" || name == "std.alloc";
+}
+
+func joinModName(ast: in AstStore, pool: in StrPool, segs: SliceRange) -> String {
+    var out = String.new();
+    for i in 0..segs.count {
+        if i > 0 { out.push('.'); }
+        strPushTo(pool, ast.ints[cast!(usize)(segs.start + i)], out);
+    }
+    return out;
+}
+
+func endsWithBytes(bs: in [u8], suf: in [u8]) -> bool {
+    if bs.len() < suf.len() { return false; }
+    let off = bs.len() - suf.len();
+    for i in 0usize..suf.len() {
+        if bs[off + i] != suf[i] { return false; }
+    }
+    return true;
+}
+
+pub func isTestFilePath(path: in str) -> bool {
+    return endsWithBytes(path.bytes(), "_test.lm".bytes());
+}
+
+func resolveModFile(root_dir: in str, std_dir: in str, mod_maps: in List!(ModMapping),
+                    ast: in AstStore, pool: in StrPool, segs: SliceRange) -> String {
+    var rel = String.new();
+    for i in 0..segs.count {
+        if i > 0 { rel.push('/'); }
+        strPushTo(pool, ast.ints[cast!(usize)(segs.start + i)], rel);
+    }
+    var p1 = path.join(root_dir, rel);
+    p1.pushStr(".lm");
+    if fs.isFile(p1) && !isTestFilePath(p1) {
+        return p1;
+    }
+    var p2 = path.join(root_dir, rel);
+    p2.pushStr("/mod.lm");
+    if fs.isFile(p2) {
+        return p2;
+    }
+
+    if segs.count >= 1 {
+        var first = String.new();
+        strPushTo(pool, ast.ints[cast!(usize)(segs.start)], first);
+
+        // Explicit --module <name>=<dir> and lumen.toml [modules] mappings
+        for mi in 0usize..mod_maps.len() {
+            var mdir = String.new();
+            var matched = false;
+            mod_maps.withRef(mi, func(m: in ModMapping) {
+                if strEq(m.name, first) {
+                    matched = true;
+                    mdir = String.from(m.dir);
+                }
+            });
+            if matched {
+                if segs.count == 1 {
+                    let mp = path.join(mdir, "mod.lm");
+                    if fs.isFile(mp) {
+                        return mp;
+                    }
+                } else {
+                    var mrel = String.new();
+                    for i in 1..segs.count {
+                        if i > 1 { mrel.push('/'); }
+                        strPushTo(pool, ast.ints[cast!(usize)(segs.start + i)], mrel);
+                    }
+                    var mp1 = path.join(mdir, mrel);
+                    mp1.pushStr(".lm");
+                    if fs.isFile(mp1) && !isTestFilePath(mp1) {
+                        return mp1;
+                    }
+                    var mp2 = path.join(mdir, mrel);
+                    mp2.pushStr("/mod.lm");
+                    if fs.isFile(mp2) {
+                        return mp2;
+                    }
+                }
+            }
+        }
+
+        if segs.count >= 2 && std_dir.len() > 0usize && strEq(first, "std") {
+            var srel = String.new();
+            for i in 1..segs.count {
+                if i > 1 { srel.push('/'); }
+                strPushTo(pool, ast.ints[cast!(usize)(segs.start + i)], srel);
+            }
+            var sp1 = path.join(std_dir, srel);
+            sp1.pushStr(".lm");
+            if fs.isFile(sp1) && !isTestFilePath(sp1) {
+                return sp1;
+            }
+            var sp2 = path.join(std_dir, srel);
+            sp2.pushStr("/mod.lm");
+            if fs.isFile(sp2) {
+                return sp2;
+            }
+        }
+    }
+    return String.new();
+}
+
+func loadModRec(mg: inout ModGraph, mod_name: in str, file_path: in str, imp_span: Span,
+                visiting: inout List!(StrId), ast: inout AstStore,
+                sm: inout SourceMgr, pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let name_id = intern(pool, mod_name);
+
+    // Cycle check
+    for i in 0usize..visiting.len() {
+        if visiting[i] == name_id {
+            diagError(diags, pool, imp_span, "circular import detected");
+            return -1;
+        }
+    }
+
+    let existing = modGraphFind(mg, ast, name_id);
+    if existing >= 0 {
+        return existing;
+    }
+
+    if file_path.len() == 0usize && isBuiltinVirtualMod(mod_name) {
+        let mid = cast!(i32)(ast.mods.len());
+        ast.mods.push(AstMod {
+            name_id: name_id,
+            file_id: -1,
+            is_builtin_ns: true,
+            imports: emptyRange(),
+            decls: emptyRange(),
+            comments: emptyRange(),
+        });
+        mg.order.push(mid);
+        return mid;
+    }
+
+    if file_path.len() == 0usize {
+        diagError(diags, pool, imp_span, "cannot find imported module");
+        return -1;
+    }
+
+    let fid = srcMgrLoad(sm, file_path);
+    if fid < 0 {
+        diagError(diags, pool, imp_span, "cannot read source file");
+        return -1;
+    }
+
+    var content = String.new();
+    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
+        content = c.clone();
+    });
+    let c_start = cast!(i32)(ast.comments.len());
+    let toks = lexFileWithComments(fid, content, pool, diags, ast.comments);
+    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
+    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
+    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
+        m.comments = SliceRange { start: c_start, count: c_cnt };
+    });
+
+    visiting.push(name_id);
+    let imps = ast.mods[cast!(usize)(mid)].imports;
+    for i in 0..imps.count {
+        let imp = ast.imports[cast!(usize)(imps.start + i)];
+        let dep_name = joinModName(ast, pool, imp.path);
+        let dep_file = resolveModFile(mg.root_dir, mg.std_dir, mg.mod_maps, ast, pool, imp.path);
+        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, ast, sm, pool, diags);
+    }
+    let _ = visiting.pop();
+    mg.order.push(mid);
+    return mid;
+}
+
+pub func modGraphLoad(mg: inout ModGraph, entry_path: in str,
+                      ast: inout AstStore, sm: inout SourceMgr,
+                      pool: inout StrPool, diags: inout DiagList) -> bool {
+    var entry_file = String.new();
+    if fs.isDir(entry_path) {
+        mg.root_dir = String.from(entry_path);
+        let p_mod = path.join(entry_path, "mod.lm");
+        let p_main = path.join(entry_path, "main.lm");
+        if fs.isFile(p_mod) {
+            entry_file = p_mod;
+        } else if fs.isFile(p_main) {
+            entry_file = p_main;
+        } else {
+            diagError(diags, pool, spanZero(), "directory contains neither mod.lm nor main.lm");
+            return false;
+        }
+    } else if fs.isFile(entry_path) {
+        if isTestFilePath(entry_path) {
+            diagError(diags, pool, spanZero(), "'*_test.lm' files are ignored by 'build' and 'run' (use 'lumen test')");
+            return false;
+        }
+        mg.root_dir = path.parent(entry_path);
+        entry_file = String.from(entry_path);
+    } else {
+        diagError(diags, pool, spanZero(), "input path does not exist");
+        return false;
+    }
+
+    var visiting = List.new!(StrId)();
+    let root_id = loadModRec(mg, "main", entry_file, spanZero(), visiting, ast, sm, pool, diags);
+    mg.root_mod = root_id;
+    return mg.root_mod >= 0 && diags.error_count == 0;
+}
+
+func parseOneFileMod(file_path: in str, mod_name: in str, ast: inout AstStore,
+                     sm: inout SourceMgr, pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let fid = srcMgrLoad(sm, file_path);
+    if fid < 0 {
+        diagError(diags, pool, spanZero(), "cannot read source file");
+        return -1;
+    }
+    var content = String.new();
+    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
+        content = c.clone();
+    });
+    let c_start = cast!(i32)(ast.comments.len());
+    let toks = lexFileWithComments(fid, content, pool, diags, ast.comments);
+    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
+    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
+    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
+        m.comments = SliceRange { start: c_start, count: c_cnt };
+    });
+    return mid;
+}
+
+func detectBuiltinStdSibling(sibling_file: in str) -> String {
+    let norm = path.normalize(sibling_file);
+    if endsWithBytes(norm.bytes(), "std/fmt/mod.lm".bytes()) || strEq(norm, "fmt/mod.lm") {
+        return String.from("std.fmt");
+    }
+    if endsWithBytes(norm.bytes(), "std/alloc.lm".bytes()) || strEq(norm, "alloc.lm") {
+        return String.from("std.alloc");
+    }
+    if endsWithBytes(norm.bytes(), "std/sync.lm".bytes()) || strEq(norm, "sync.lm") {
+        return String.from("std.sync");
+    }
+    if endsWithBytes(norm.bytes(), "std/utf8.lm".bytes()) || strEq(norm, "utf8.lm") {
+        return String.from("std.utf8");
+    }
+    return String.new();
+}
+
+pub func modGraphLoadTest(mg: inout ModGraph, test_file: in str, sibling_file: in str,
+                          ast: inout AstStore, sm: inout SourceMgr,
+                          pool: inout StrPool, diags: inout DiagList) -> bool {
+    if !fs.isFile(test_file) {
+        diagError(diags, pool, spanZero(), "test file does not exist");
+        return false;
+    }
+    mg.root_dir = path.parent(test_file);
+    if sibling_file.len() > 0usize {
+        mg.builtin_std_mod = detectBuiltinStdSibling(sibling_file);
+    }
+
+    let test_mid = parseOneFileMod(test_file, "main", ast, sm, pool, diags);
+    if test_mid < 0 { return false; }
+
+    var root_mid = test_mid;
+    if sibling_file.len() > 0usize && fs.isFile(sibling_file) {
+        let sib_mid = parseOneFileMod(sibling_file, "main", ast, sm, pool, diags);
+        if sib_mid < 0 { return false; }
+        let smod = ast.mods[cast!(usize)(sib_mid)];
+        let tmod = ast.mods[cast!(usize)(test_mid)];
+
+        var all_imps = List.new!(ImportDecl)();
+        for i in 0..smod.imports.count {
+            all_imps.push(ast.imports[cast!(usize)(smod.imports.start + i)]);
+        }
+        for i in 0..tmod.imports.count {
+            all_imps.push(ast.imports[cast!(usize)(tmod.imports.start + i)]);
+        }
+        let imp_start = cast!(i32)(ast.imports.len());
+        let imp_cnt = cast!(i32)(all_imps.len());
+        for i in 0usize..all_imps.len() {
+            ast.imports.push(all_imps[i]);
+        }
+
+        var all_decls = List.new!(i32)();
+        for i in 0..smod.decls.count {
+            all_decls.push(ast.ints[cast!(usize)(smod.decls.start + i)]);
+        }
+        for i in 0..tmod.decls.count {
+            all_decls.push(ast.ints[cast!(usize)(tmod.decls.start + i)]);
+        }
+        let decl_range = pushIntList(ast, all_decls);
+
+        let merged_id = cast!(i32)(ast.mods.len());
+        ast.mods.push(AstMod {
+            name_id: intern(pool, "main"),
+            file_id: tmod.file_id,
+            is_builtin_ns: false,
+            imports: SliceRange { start: imp_start, count: imp_cnt },
+            decls: decl_range,
+            comments: tmod.comments,
+        });
+        for i in 0usize..all_decls.len() {
+            let did = all_decls[i];
+            var du = ast.decls[cast!(usize)(did)];
+            du.owner_mod = merged_id;
+            ast.decls[cast!(usize)(did)] = du;
+        }
+        root_mid = merged_id;
+    }
+
+    var visiting = List.new!(StrId)();
+    let main_name = intern(pool, "main");
+    visiting.push(main_name);
+    let imps = ast.mods[cast!(usize)(root_mid)].imports;
+    for i in 0..imps.count {
+        let imp = ast.imports[cast!(usize)(imps.start + i)];
+        let dep_name = joinModName(ast, pool, imp.path);
+        let dep_file = resolveModFile(mg.root_dir, mg.std_dir, mg.mod_maps, ast, pool, imp.path);
+        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, ast, sm, pool, diags);
+    }
+    let _ = visiting.pop();
+    mg.order.push(root_mid);
+    mg.root_mod = root_mid;
+    return mg.root_mod >= 0 && diags.error_count == 0;
+}
+
+pub func modGraphLoadSingle(mg: inout ModGraph, file_path: in str,
+                            ast: inout AstStore, sm: inout SourceMgr,
+                            pool: inout StrPool, diags: inout DiagList) -> bool {
+    mg.root_dir = path.parent(file_path);
+    var visiting = List.new!(StrId)();
+    let root_id = loadModRec(mg, "main", file_path, spanZero(), visiting, ast, sm, pool, diags);
+    mg.root_mod = root_id;
+    return mg.root_mod >= 0 && diags.error_count == 0;
+}

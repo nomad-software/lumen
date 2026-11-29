@@ -1,0 +1,194 @@
+// multipart/form-data encoding and decoding (RFC 7578).
+// Provides a streaming-style `Writer` for building multipart bodies and `parseParts`
+// for decoding form fields and binary file uploads.
+
+import std.bytes;
+import std.strings;
+import std.ascii;
+
+// A single decoded part from a `multipart/form-data` payload.
+pub struct Part {
+    // Value of the `name` parameter from `Content-Disposition` (empty if absent).
+    pub name: String,
+    // Value of the `filename` parameter from `Content-Disposition` (empty for non-file fields).
+    pub filename: String,
+    // Value of the part's `Content-Type` header (empty if omitted).
+    pub content_type: String,
+    // Raw bytes of the part body.
+    pub body: List!(u8),
+}
+
+// Builder for constructing an RFC 7578 `multipart/form-data` request body with a fixed boundary.
+pub struct Writer {
+    boundary: String,
+    buf: List!(u8),
+}
+
+// Creates a new `Writer` that delimits parts with `boundary`.
+pub func writerNew(boundary: in str) -> Writer {
+    return Writer { boundary: String.from(boundary), buf: List.new!(u8)() };
+}
+
+func pushBytes(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() { dst.push(bs[i]); }
+}
+
+func pushStr(dst: inout List!(u8), s: in str) {
+    pushBytes(dst, s.bytes());
+}
+
+// Appends a plain text form field named `name` with value `val` to the multipart body.
+pub func writeField(self: inout Writer, name: in str, val: in str) {
+    pushStr(self.buf, "--");
+    pushStr(self.buf, self.boundary);
+    pushStr(self.buf, "\r\nContent-Disposition: form-data; name=\"");
+    pushStr(self.buf, name);
+    pushStr(self.buf, "\"\r\n\r\n");
+    pushStr(self.buf, val);
+    pushStr(self.buf, "\r\n");
+}
+
+// Appends a file upload part with field `name`, `filename`, `content_type`, and raw byte payload `data`.
+pub func writeFile(self: inout Writer, name: in str, filename: in str, content_type: in str, data: in [u8]) {
+    pushStr(self.buf, "--");
+    pushStr(self.buf, self.boundary);
+    pushStr(self.buf, "\r\nContent-Disposition: form-data; name=\"");
+    pushStr(self.buf, name);
+    pushStr(self.buf, "\"; filename=\"");
+    pushStr(self.buf, filename);
+    pushStr(self.buf, "\"\r\nContent-Type: ");
+    pushStr(self.buf, content_type);
+    pushStr(self.buf, "\r\n\r\n");
+    pushBytes(self.buf, data);
+    pushStr(self.buf, "\r\n");
+}
+
+// Consumes `self`, appends the closing `--<boundary>--\r\n` delimiter, and returns the encoded body.
+pub func finish(self: own Writer) -> List!(u8) {
+    let Writer { boundary, buf: b } = self;
+    var out = b;
+    pushStr(out, "--");
+    pushStr(out, boundary);
+    pushStr(out, "--\r\n");
+    return out;
+}
+
+func isParamKeyChar(b: u8) -> bool {
+    return ascii.isAlphaNum(b) || b == 95u8 || b == 45u8;
+}
+
+func extractQuotedParamBytes(lbs: in [u8], key: in str) -> String {
+    var pat = String.from(key);
+    pat.pushStr("=\"");
+    var offset: usize = 0usize;
+    while offset < lbs.len() {
+        let rem = sliceStr(lbs, offset, lbs.len());
+        match strings.find(rem, pat) {
+            None => { return String.new(); }
+            Some(rel) => {
+                let idx = offset + rel;
+                if idx == 0usize || !isParamKeyChar(lbs[idx - 1usize]) {
+                    let start = idx + pat.len();
+                    let rest = sliceStr(lbs, start, lbs.len());
+                    match strings.find(rest, "\"") {
+                        Some(end) => { return sliceStr(rest.bytes(), 0usize, end); }
+                        None => { return String.new(); }
+                    }
+                }
+                offset = idx + 1usize;
+            }
+        }
+    }
+    return String.new();
+}
+
+func extractQuotedParam(line: in str, key: in str) -> String {
+    return extractQuotedParamBytes(line.bytes(), key);
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("mp utf8");
+}
+
+// Parses a `multipart/form-data` body delimited by `boundary` into a list of `Part` values.
+// Supports both CRLF and LF line endings. Returns `Err` if `boundary` is empty, the body is
+// missing its closing boundary, or a part header block is malformed or invalid UTF-8.
+pub func parseParts(body: in [u8], boundary: in str) -> Result!(List!(Part), String) {
+    var out = List.new!(Part)();
+    if boundary.len() == 0usize { return Err(String.from("empty boundary")); }
+    var delim = String.from("--");
+    delim.pushStr(boundary);
+    let dlen = delim.len();
+
+    var pos: usize = 0usize;
+    match bytes.find(body, delim.bytes()) {
+        None => { return Ok(out); }
+        Some(first) => { pos = first + dlen; }
+    }
+
+    while pos < body.len() {
+        // Closing boundary "--"
+        if pos + 2usize <= body.len() && body[pos] == 45u8 && body[pos + 1usize] == 45u8 {
+            break;
+        }
+        // Skip CRLF after boundary
+        if pos + 2usize <= body.len() && body[pos] == 13u8 && body[pos + 1usize] == 10u8 {
+            pos += 2usize;
+        } else if pos < body.len() && body[pos] == 10u8 {
+            pos += 1usize;
+        }
+        // Find next boundary
+        var next_b: usize = body.len();
+        match bytes.find(body[pos..body.len()], delim.bytes()) {
+            Some(rel) => { next_b = pos + rel; }
+            None => { return Err(String.from("unterminated multipart body")); }
+        }
+        var part_end = next_b;
+        if part_end >= pos + 2usize && body[part_end - 2usize] == 13u8 && body[part_end - 1usize] == 10u8 {
+            part_end -= 2usize;
+        } else if part_end > pos && body[part_end - 1usize] == 10u8 {
+            part_end -= 1usize;
+        }
+        // Split headers from part body on \r\n\r\n
+        var hdr_end = pos;
+        var data_start = pos;
+        match bytes.find(body[pos..part_end], "\r\n\r\n".bytes()) {
+            Some(rel) => { hdr_end = pos + rel; data_start = hdr_end + 4usize; }
+            None => {
+                match bytes.find(body[pos..part_end], "\n\n".bytes()) {
+                    Some(rel) => { hdr_end = pos + rel; data_start = hdr_end + 2usize; }
+                    None => { return Err(String.from("malformed multipart headers")); }
+                }
+            }
+        }
+        var hdrs = String.new();
+        match String.fromUtf8(body[pos..hdr_end]) {
+            Ok(s) => { hdrs = s; }
+            Err(_) => { return Err(String.from("invalid utf8 in multipart headers")); }
+        }
+        let lines = strings.splitLines(hdrs);
+        var name = String.new();
+        var filename = String.new();
+        var ctype = String.new();
+        for li in 0usize..lines.len() {
+            var hk = String.new();
+            var hv = String.new();
+            let has_col = strings.splitOnce(lines[li], ":", func(a: in str, b: in str) {
+                hk = strings.trim(a);
+                hv = strings.trim(b);
+            });
+            if !has_col { continue; }
+            if ascii.equalIgnoreCase(hk, "Content-Disposition") {
+                name = extractQuotedParam(hv, "name");
+                filename = extractQuotedParam(hv, "filename");
+            } else if ascii.equalIgnoreCase(hk, "Content-Type") {
+                ctype = hv;
+            }
+        }
+        var pbody = List.withCap!(u8)(part_end - data_start);
+        for k in data_start..part_end { pbody.push(body[k]); }
+        out.push(Part { name: name, filename: filename, content_type: ctype, body: pbody });
+        pos = next_b + dlen;
+    }
+    return Ok(out);
+}

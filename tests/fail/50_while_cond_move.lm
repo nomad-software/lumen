@@ -1,0 +1,10 @@
+// EXPECT_ERROR: loop
+func takeTrue(s: own String) -> bool { return true; }
+func main() {
+    var s = String.from("hello");
+    var n = 0;
+    while takeTrue(s) {
+        n += 1;
+        if n == 2 { break; }
+    }
+}

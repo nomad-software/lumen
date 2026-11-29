@@ -1,0 +1,109 @@
+// 06_interfaces_and_generics.lm — Interfaces, conformance, and monomorphized generics.
+//
+// Run with:
+//   ./lumen run examples/06_interfaces_and_generics.lm
+
+import std.io;
+
+interface Measurable {
+    func measure(self: in Self) -> f64;
+}
+
+interface Named {
+    func label(self: in Self) -> str;
+}
+
+// Declare conformance directly on the struct definition (preferred style).
+struct Circle: Measurable, Named {
+    radius: f64,
+}
+
+func measure(self: in Circle) -> f64 {
+    return 3.141592653589793 * self.radius * self.radius;
+}
+
+func label(self: in Circle) -> str {
+    return "circle";
+}
+
+// Conformance can also be added retroactively with `impl Interface for Type;`.
+struct Box2D {
+    width: f64,
+    height: f64,
+}
+
+func measure(self: in Box2D) -> f64 {
+    return self.width * self.height;
+}
+
+func label(self: in Box2D) -> str {
+    return "box";
+}
+
+impl Measurable for Box2D;
+impl Named for Box2D;
+
+// Generic functions declare type parameters in `!(...)` with `+`-separated interface bounds.
+// Each instantiation is monomorphized at compile time (zero dynamic dispatch overhead).
+func printReport!(T: Measurable + Named)(item: in T) -> f64 {
+    let m = item.measure();
+    io.printf("  %s -> %f\n", item.label(), m);
+    return m;
+}
+
+func totalMeasure!(T: Measurable)(items: in List!(T)) -> f64 {
+    var total = 0.0;
+    for item in items {
+        total += item.measure();
+    }
+    return total;
+}
+
+// Generic container struct.
+struct Stack!(T) {
+    items: List!(T),
+}
+
+func stackNew!(T)() -> Stack!(T) {
+    return Stack!(T) { items: List.new!(T)() };
+}
+
+func push!(T)(self: inout Stack!(T), val: own T) {
+    self.items.push(val);
+}
+
+func pop!(T)(self: inout Stack!(T)) -> Option!(T) {
+    return self.items.pop();
+}
+
+func size!(T)(self: in Stack!(T)) -> usize {
+    return self.items.len();
+}
+
+func main() -> i32 {
+    let c = Circle { radius: 3.0 };
+    let b = Box2D { width: 4.0, height: 6.0 };
+
+    io.printf("Individual reports:\n");
+    let ca = printReport(c); // Type argument `Circle` is inferred.
+    let ba = printReport(b); // Type argument `Box2D` is inferred.
+
+    var boxes = List.new!(Box2D)();
+    boxes.push(Box2D { width: 2.0, height: 5.0 });
+    boxes.push(Box2D { width: 3.0, height: 4.0 });
+    let boxes_total = totalMeasure(boxes);
+
+    // Generic Stack!(String) with move-type elements.
+    var st = stackNew!(String)();
+    st.push(String.from("first"));
+    st.push(String.from("second"));
+    let top = st.pop().unwrapOr(String.from(""));
+
+    if ba != 24.0 || boxes_total != 22.0 || ca < 28.0 || st.size() != 1usize {
+        return 1;
+    }
+
+    io.printf("Total box area: %f\n", boxes_total);
+    io.printf("Popped from Stack!(String): %s (remaining: %u)\n", top, st.size());
+    return 0;
+}

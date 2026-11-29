@@ -1,0 +1,6 @@
+func main() {
+    let a: [0]i32 = [];
+    let i: usize = 0usize;
+    let x = a[i];
+    let _ = x;
+}

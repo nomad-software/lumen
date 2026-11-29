@@ -1,0 +1,128 @@
+// Monotonic time, durations, sleeping, and periodic tickers.
+
+import std.cmp.{Ordering, ofU64};
+
+extern "C" {
+    func lm_rt_monotonic_ns() -> u64;
+    func lm_rt_sleep_ns(ns: u64);
+}
+
+// Non-negative span of time stored with nanosecond precision.
+pub struct Duration {
+    // Total duration length in nanoseconds.
+    pub nanos: u64,
+}
+
+// Creates a `Duration` of `v` nanoseconds.
+pub func ns(v: u64) -> Duration { return Duration { nanos: v }; }
+
+// Creates a `Duration` of `v` microseconds.
+pub func us(v: u64) -> Duration { return Duration { nanos: v * 1000u64 }; }
+
+// Creates a `Duration` of `v` milliseconds.
+pub func ms(v: u64) -> Duration { return Duration { nanos: v * 1000000u64 }; }
+
+// Creates a `Duration` of `v` seconds.
+pub func secs(v: u64) -> Duration { return Duration { nanos: v * 1000000000u64 }; }
+
+// Creates a `Duration` of `v` minutes.
+pub func mins(v: u64) -> Duration { return Duration { nanos: v * 60000000000u64 }; }
+
+// Creates a `Duration` of `v` hours.
+pub func hours(v: u64) -> Duration { return Duration { nanos: v * 3600000000000u64 }; }
+
+// Returns the total duration in whole nanoseconds.
+pub func asNs(self: Duration) -> u64 { return self.nanos; }
+
+// Returns the total duration truncated to whole microseconds.
+pub func asUs(self: Duration) -> u64 { return self.nanos / 1000u64; }
+
+// Returns the total duration truncated to whole milliseconds.
+pub func asMs(self: Duration) -> u64 { return self.nanos / 1000000u64; }
+
+// Returns the total duration in seconds as a 64-bit floating-point value.
+pub func asSecsF64(self: Duration) -> f64 { return cast!(f64)(self.nanos) / 1000000000.0; }
+
+// Returns the sum of `self` and `other`.
+pub func add(self: Duration, other: Duration) -> Duration {
+    return Duration { nanos: self.nanos + other.nanos };
+}
+
+// Returns `self - other`, saturating at zero if `other >= self`.
+pub func sub(self: Duration, other: Duration) -> Duration {
+    if other.nanos >= self.nanos { return Duration { nanos: 0u64 }; }
+    return Duration { nanos: self.nanos - other.nanos };
+}
+
+// Scales `self` by the unsigned integer `factor`.
+pub func mul(self: Duration, factor: u64) -> Duration {
+    return Duration { nanos: self.nanos * factor };
+}
+
+// Compares two durations and returns their three-way `Ordering`.
+pub func cmp(self: Duration, other: Duration) -> Ordering {
+    return ofU64(self.nanos, other.nanos);
+}
+
+// Opaque point in time sampled from the operating system monotonic clock.
+pub struct Instant {
+    // Raw monotonic clock reading in nanoseconds.
+    pub ticks_ns: u64,
+}
+
+// Captures the current monotonic clock reading as an `Instant`.
+pub func now() -> Instant {
+    return Instant { ticks_ns: unsafe(lm_rt_monotonic_ns()) };
+}
+
+// Returns the duration elapsed from `earlier` to `self`, saturating at zero if `self <= earlier`.
+pub func durationSince(self: Instant, earlier: Instant) -> Duration {
+    if self.ticks_ns <= earlier.ticks_ns { return Duration { nanos: 0u64 }; }
+    return Duration { nanos: self.ticks_ns - earlier.ticks_ns };
+}
+
+// Returns the duration elapsed since `self` was captured.
+pub func elapsed(self: Instant) -> Duration {
+    return durationSince(now(), self);
+}
+
+// Suspends the current thread for at least `d` (no-op if `d.nanos == 0`).
+pub func sleep(d: Duration) {
+    if d.nanos > 0u64 {
+        unsafe(lm_rt_sleep_ns(d.nanos));
+    }
+}
+
+// Single-owner periodic ticker that sleeps until each scheduled interval fires.
+pub struct Ticker {
+    interval_ns: u64,
+    next_ns: u64,
+    stopped: bool,
+}
+
+// Creates a new `Ticker` configured to fire at `interval` increments from now.
+pub func tickerNew(interval: Duration) -> Ticker {
+    let t = unsafe(lm_rt_monotonic_ns());
+    return Ticker {
+        interval_ns: interval.nanos,
+        next_ns: t + interval.nanos,
+        stopped: false,
+    };
+}
+
+// Sleeps until the next tick deadline and returns `Some(Instant)`, or `None` once stopped.
+pub func recv(self: inout Ticker) -> Option!(Instant) {
+    if self.stopped { return None; }
+    let cur = unsafe(lm_rt_monotonic_ns());
+    if cur < self.next_ns {
+        unsafe(lm_rt_sleep_ns(self.next_ns - cur));
+    }
+    let fired = unsafe(lm_rt_monotonic_ns());
+    self.next_ns = fired + self.interval_ns;
+    return Some(Instant { ticks_ns: fired });
+}
+
+// Marks the ticker as stopped so subsequent `recv` calls immediately return `None`.
+pub func stop(self: inout Ticker) {
+    self.stopped = true;
+}

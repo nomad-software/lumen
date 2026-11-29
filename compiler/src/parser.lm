@@ -1,0 +1,1414 @@
+// Recursive-descent parser matching docs/grammar.ebnf.
+
+import common.{Span, StrPool, DiagList, SliceRange, emptyRange, intern, diagError, strIs};
+import token.{
+    Token,
+    TOK_EOF, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
+    TOK_KW_FUNC, TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_INTERFACE, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST,
+    TOK_KW_LET, TOK_KW_VAR, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
+    TOK_KW_FOR, TOK_KW_IN, TOK_KW_BREAK, TOK_KW_CONTINUE, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
+    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_EXTERN, TOK_KW_EXPORT, TOK_KW_TRUE, TOK_KW_FALSE,
+    TOK_KW_SELF, TOK_KW_SELF_TY,
+    TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMI,
+    TOK_COLON, TOK_DOT, TOK_DOTDOT, TOK_AT, TOK_ARROW, TOK_FAT_ARROW, TOK_QUESTION,
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_PLUS_PCT, TOK_MINUS_PCT, TOK_STAR_PCT,
+    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE, TOK_SHL, TOK_SHR, TOK_BANG, TOK_ANDAND, TOK_OROR,
+    TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
+    TOK_EQ, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_PERCENT_EQ,
+    TOK_PLUS_PCT_EQ, TOK_MINUS_PCT_EQ, TOK_STAR_PCT_EQ,
+    TOK_AMP_EQ, TOK_PIPE_EQ, TOK_CARET_EQ, TOK_SHL_EQ, TOK_SHR_EQ
+};
+import ast.{
+    AstStore, AstMod, TypeExpr, Pat, Expr, Stmt, Decl, ImportDecl, Param, GenericParam,
+    FieldDecl, VariantDecl, FieldInit, FieldPat, MatchExprArm, MatchStmtArm, Attr, AttrArg, FnSig,
+    pushIntList, exprZero, stmtZero, patZero, texprZero, declZero,
+    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    TYEXPR_PATH, TYEXPR_ARRAY, TYEXPR_SLICE, TYEXPR_PTR, TYEXPR_FUNC, TYEXPR_TUPLE,
+    PAT_WILDCARD, PAT_LIT, PAT_IDENT, PAT_VARIANT, PAT_STRUCT, PAT_TUPLE,
+    EXPR_INT, EXPR_FLOAT, EXPR_BOOL, EXPR_CHAR, EXPR_STRING, EXPR_CSTRING, EXPR_IDENT, EXPR_SELF,
+    EXPR_TUPLE, EXPR_ARRAY_LIT, EXPR_ARRAY_REPEAT, EXPR_STRUCT_LIT, EXPR_CLOSURE, EXPR_UNSAFE,
+    EXPR_MATCH, EXPR_UNARY, EXPR_BINARY, EXPR_RANGE, EXPR_FIELD, EXPR_INDEX, EXPR_SLICE,
+    EXPR_CALL, EXPR_GENERIC_INST, EXPR_TRY,
+    UOP_NEG, UOP_NOT, UOP_BITNOT, UOP_DEREF,
+    BOP_ADD, BOP_SUB, BOP_MUL, BOP_DIV, BOP_REM, BOP_WRAP_ADD, BOP_WRAP_SUB, BOP_WRAP_MUL,
+    BOP_SHL, BOP_SHR, BOP_BITAND, BOP_BITXOR, BOP_BITOR,
+    BOP_EQ, BOP_NEQ, BOP_LT, BOP_LE, BOP_GT, BOP_GE, BOP_AND, BOP_OR,
+    AOP_ASSIGN, AOP_ADD, AOP_SUB, AOP_MUL, AOP_DIV, AOP_REM, AOP_WRAP_ADD, AOP_WRAP_SUB, AOP_WRAP_MUL,
+    AOP_BITAND, AOP_BITOR, AOP_BITXOR, AOP_SHL, AOP_SHR,
+    STMT_BLOCK, STMT_LET, STMT_EXPR, STMT_ASSIGN, STMT_RETURN, STMT_BREAK, STMT_CONTINUE,
+    STMT_IF, STMT_MATCH, STMT_WHILE, STMT_FOR, STMT_SCOPE, STMT_SPAWN, STMT_UNSAFE,
+    DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN
+};
+
+struct ParseState {
+    pos: usize,
+}
+
+func curTok(toks: in List!(Token), ps: in ParseState) -> Token {
+    if ps.pos < toks.len() { return toks[ps.pos]; }
+    return toks[toks.len() - 1usize];
+}
+
+func peekTok(toks: in List!(Token), ps: in ParseState, off: usize) -> Token {
+    let idx = ps.pos + off;
+    if idx < toks.len() { return toks[idx]; }
+    return toks[toks.len() - 1usize];
+}
+
+func atTok(toks: in List!(Token), ps: in ParseState, k: i32) -> bool {
+    return curTok(toks, ps).kind == k;
+}
+
+func bumpTok(toks: in List!(Token), ps: inout ParseState) -> Token {
+    let t = curTok(toks, ps);
+    if ps.pos + 1usize < toks.len() {
+        ps.pos += 1usize;
+    }
+    return t;
+}
+
+func eatTok(toks: in List!(Token), ps: inout ParseState, k: i32) -> bool {
+    if atTok(toks, ps, k) {
+        let _ = bumpTok(toks, ps);
+        return true;
+    }
+    return false;
+}
+
+func expectTok(toks: in List!(Token), ps: inout ParseState, k: i32,
+               pool: inout StrPool, diags: inout DiagList) -> Token {
+    if atTok(toks, ps, k) {
+        return bumpTok(toks, ps);
+    }
+    let t = curTok(toks, ps);
+    diagError(diags, pool, t.span, "unexpected token");
+    return t;
+}
+
+func isTypeStart(k: i32) -> bool {
+    return k == TOK_IDENT || k == TOK_KW_SELF_TY || k == TOK_LBRACKET ||
+           k == TOK_STAR || k == TOK_KW_FUNC || k == TOK_LPAREN;
+}
+
+func isLitTok(k: i32) -> bool {
+    return k == TOK_INT || k == TOK_FLOAT || k == TOK_CHAR ||
+           k == TOK_STRING || k == TOK_CSTRING || k == TOK_KW_TRUE || k == TOK_KW_FALSE;
+}
+
+func assignOpOf(k: i32) -> i32 {
+    if k == TOK_EQ { return AOP_ASSIGN; }
+    if k == TOK_PLUS_EQ { return AOP_ADD; }
+    if k == TOK_MINUS_EQ { return AOP_SUB; }
+    if k == TOK_STAR_EQ { return AOP_MUL; }
+    if k == TOK_SLASH_EQ { return AOP_DIV; }
+    if k == TOK_PERCENT_EQ { return AOP_REM; }
+    if k == TOK_PLUS_PCT_EQ { return AOP_WRAP_ADD; }
+    if k == TOK_MINUS_PCT_EQ { return AOP_WRAP_SUB; }
+    if k == TOK_STAR_PCT_EQ { return AOP_WRAP_MUL; }
+    if k == TOK_AMP_EQ { return AOP_BITAND; }
+    if k == TOK_PIPE_EQ { return AOP_BITOR; }
+    if k == TOK_CARET_EQ { return AOP_BITXOR; }
+    if k == TOK_SHL_EQ { return AOP_SHL; }
+    if k == TOK_SHR_EQ { return AOP_SHR; }
+    return -1;
+}
+
+func parseOptMode(toks: in List!(Token), ps: inout ParseState) -> i32 {
+    if eatTok(toks, ps, TOK_KW_IN) { return MODE_IN; }
+    if eatTok(toks, ps, TOK_KW_INOUT) { return MODE_INOUT; }
+    if eatTok(toks, ps, TOK_KW_OWN) { return MODE_OWN; }
+    return MODE_COPY;
+}
+
+// =========================================================================
+// Types
+// =========================================================================
+
+func isArrayTypeAhead(toks: in List!(Token), ps: in ParseState) -> bool {
+    var i = ps.pos;
+    var depth: i32 = 0;
+    while i < toks.len() {
+        let k = toks[i].kind;
+        if k == TOK_LBRACKET || k == TOK_LPAREN || k == TOK_LBRACE {
+            depth += 1;
+        } else if k == TOK_RBRACKET || k == TOK_RPAREN || k == TOK_RBRACE {
+            depth -= 1;
+            if depth == 0 {
+                i += 1usize;
+                break;
+            }
+        } else if k == TOK_EOF {
+            return false;
+        }
+        i += 1usize;
+    }
+    if i < toks.len() {
+        return isTypeStart(toks[i].kind);
+    }
+    return false;
+}
+
+func parseTypeList(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                   pool: inout StrPool, diags: inout DiagList) -> SliceRange {
+    var tmp = List.new!(i32)();
+    while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+        tmp.push(parseType(toks, ps, ast, pool, diags));
+        if !eatTok(toks, ps, TOK_COMMA) { break; }
+    }
+    return pushIntList(ast, tmp);
+}
+
+func parseTypeRef(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = curTok(toks, ps).span;
+    var te = texprZero(TYEXPR_PATH, sp);
+    var segs = List.new!(i32)();
+    if atTok(toks, ps, TOK_KW_SELF_TY) {
+        let t = bumpTok(toks, ps);
+        te.is_flag = true;
+        segs.push(t.text_id);
+    } else {
+        let t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        segs.push(t.text_id);
+    }
+    while eatTok(toks, ps, TOK_DOT) {
+        let t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        segs.push(t.text_id);
+    }
+    te.segs = pushIntList(ast, segs);
+    if atTok(toks, ps, TOK_BANG) && peekTok(toks, ps, 1usize).kind == TOK_LPAREN {
+        let gsp = curTok(toks, ps).span;
+        let _ = bumpTok(toks, ps);
+        let _ = bumpTok(toks, ps);
+        te.targs = parseTypeList(toks, ps, ast, pool, diags);
+        if te.targs.count == 0 {
+            diagError(diags, pool, gsp, "generic type argument list cannot be empty");
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+    }
+    let id = cast!(i32)(ast.texprs.len());
+    ast.texprs.push(te);
+    return id;
+}
+
+func parseType(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+               pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = curTok(toks, ps).span;
+    if atTok(toks, ps, TOK_LBRACKET) {
+        if isArrayTypeAhead(toks, ps) {
+            let _ = bumpTok(toks, ps);
+            let le = parseExpr(toks, ps, ast, pool, diags);
+            let _ = expectTok(toks, ps, TOK_RBRACKET, pool, diags);
+            let el = parseType(toks, ps, ast, pool, diags);
+            var te = texprZero(TYEXPR_ARRAY, sp);
+            te.len_expr = le;
+            te.child = el;
+            let id = cast!(i32)(ast.texprs.len());
+            ast.texprs.push(te);
+            return id;
+        } else {
+            let _ = bumpTok(toks, ps);
+            let el = parseType(toks, ps, ast, pool, diags);
+            let _ = expectTok(toks, ps, TOK_RBRACKET, pool, diags);
+            var te = texprZero(TYEXPR_SLICE, sp);
+            te.child = el;
+            let id = cast!(i32)(ast.texprs.len());
+            ast.texprs.push(te);
+            return id;
+        }
+    }
+    if eatTok(toks, ps, TOK_STAR) {
+        var is_mut = false;
+        if eatTok(toks, ps, TOK_KW_CONST) { is_mut = false; }
+        else if eatTok(toks, ps, TOK_KW_INOUT) { is_mut = true; }
+        else { diagError(diags, pool, curTok(toks, ps).span, "expected 'const' or 'inout' after '*'"); }
+        let el = parseType(toks, ps, ast, pool, diags);
+        var te = texprZero(TYEXPR_PTR, sp);
+        te.is_flag = is_mut;
+        te.child = el;
+        let id = cast!(i32)(ast.texprs.len());
+        ast.texprs.push(te);
+        return id;
+    }
+    if eatTok(toks, ps, TOK_KW_FUNC) {
+        let _ = expectTok(toks, ps, TOK_LPAREN, pool, diags);
+        var fparams = List.new!(Param)();
+        while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+            let psp = curTok(toks, ps).span;
+            let md = parseOptMode(toks, ps);
+            let pt = parseType(toks, ps, ast, pool, diags);
+            fparams.push(Param {
+                name_id: 0, is_self: false, mode: md, type_expr: pt,
+                resolved_ty: -1, sym_id: -1, span: psp,
+            });
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        var ret_te: i32 = -1;
+        if eatTok(toks, ps, TOK_ARROW) {
+            ret_te = parseType(toks, ps, ast, pool, diags);
+        }
+        let pstart = cast!(i32)(ast.params.len());
+        let pcnt = cast!(i32)(fparams.len());
+        for i in 0usize..fparams.len() { ast.params.push(fparams[i]); }
+        var te = texprZero(TYEXPR_FUNC, sp);
+        te.targs = SliceRange { start: pstart, count: pcnt };
+        te.child = ret_te;
+        let id = cast!(i32)(ast.texprs.len());
+        ast.texprs.push(te);
+        return id;
+    }
+    if eatTok(toks, ps, TOK_LPAREN) {
+        var te = texprZero(TYEXPR_TUPLE, sp);
+        if !atTok(toks, ps, TOK_RPAREN) {
+            te.targs = parseTypeList(toks, ps, ast, pool, diags);
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        let id = cast!(i32)(ast.texprs.len());
+        ast.texprs.push(te);
+        return id;
+    }
+    return parseTypeRef(toks, ps, ast, pool, diags);
+}
+
+// =========================================================================
+// Patterns
+// =========================================================================
+
+func parsePattern(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = curTok(toks, ps).span;
+    if eatTok(toks, ps, TOK_UNDERSCORE) {
+        let id = cast!(i32)(ast.pats.len());
+        ast.pats.push(patZero(PAT_WILDCARD, sp));
+        return id;
+    }
+    if eatTok(toks, ps, TOK_MINUS) {
+        let lit = curTok(toks, ps);
+        if lit.kind == TOK_INT || lit.kind == TOK_FLOAT {
+            let _ = bumpTok(toks, ps);
+        } else {
+            diagError(diags, pool, lit.span, "expected numeric literal after '-' in pattern");
+        }
+        var p = patZero(PAT_LIT, sp);
+        p.lit_kind = lit.kind;
+        p.lit_neg = true;
+        p.lit_int = lit.int_val;
+        p.lit_overflow = lit.int_overflow;
+        p.lit_suffix = lit.suffix;
+        p.lit_float = lit.float_val;
+        let id = cast!(i32)(ast.pats.len());
+        ast.pats.push(p);
+        return id;
+    }
+    if isLitTok(curTok(toks, ps).kind) {
+        let lit = bumpTok(toks, ps);
+        var p = patZero(PAT_LIT, sp);
+        p.lit_kind = lit.kind;
+        p.lit_neg = false;
+        p.lit_int = lit.int_val;
+        p.lit_overflow = lit.int_overflow;
+        p.lit_suffix = lit.suffix;
+        p.lit_float = lit.float_val;
+        p.lit_char = lit.char_val;
+        p.text_id = lit.text_id;
+        let id = cast!(i32)(ast.pats.len());
+        ast.pats.push(p);
+        return id;
+    }
+    if eatTok(toks, ps, TOK_LPAREN) {
+        var elems = List.new!(i32)();
+        while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+            elems.push(parsePattern(toks, ps, ast, pool, diags));
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        var p = patZero(PAT_TUPLE, sp);
+        p.children = pushIntList(ast, elems);
+        let id = cast!(i32)(ast.pats.len());
+        ast.pats.push(p);
+        return id;
+    }
+    if atTok(toks, ps, TOK_IDENT) || atTok(toks, ps, TOK_KW_SELF_TY) {
+        var segs = List.new!(i32)();
+        let first = bumpTok(toks, ps);
+        segs.push(first.text_id);
+        while eatTok(toks, ps, TOK_DOT) {
+            let nx = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            segs.push(nx.text_id);
+        }
+        if eatTok(toks, ps, TOK_LPAREN) {
+            var args = List.new!(i32)();
+            while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+                args.push(parsePattern(toks, ps, ast, pool, diags));
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            var p = patZero(PAT_VARIANT, sp);
+            p.segs = pushIntList(ast, segs);
+            p.children = pushIntList(ast, args);
+            let id = cast!(i32)(ast.pats.len());
+            ast.pats.push(p);
+            return id;
+        }
+        if eatTok(toks, ps, TOK_LBRACE) {
+            var flds = List.new!(FieldPat)();
+            var has_rest = false;
+            while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+                if eatTok(toks, ps, TOK_DOTDOT) {
+                    has_rest = true;
+                    break;
+                }
+                let fn_t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+                var sub_p: i32 = -1;
+                if eatTok(toks, ps, TOK_COLON) {
+                    sub_p = parsePattern(toks, ps, ast, pool, diags);
+                }
+                flds.push(FieldPat { name_id: fn_t.text_id, pat_id: sub_p, span: fn_t.span });
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+            let fstart = cast!(i32)(ast.field_pats.len());
+            let fcnt = cast!(i32)(flds.len());
+            for i in 0usize..flds.len() { ast.field_pats.push(flds[i]); }
+            var p = patZero(PAT_STRUCT, sp);
+            p.segs = pushIntList(ast, segs);
+            p.children = SliceRange { start: fstart, count: fcnt };
+            p.has_rest = has_rest;
+            let id = cast!(i32)(ast.pats.len());
+            ast.pats.push(p);
+            return id;
+        }
+        if segs.len() == 1usize {
+            if first.kind == TOK_KW_SELF_TY {
+                diagError(diags, pool, first.span, "'Self' cannot be used as a pattern binding");
+            }
+            var p = patZero(PAT_IDENT, sp);
+            p.text_id = segs[0];
+            let id = cast!(i32)(ast.pats.len());
+            ast.pats.push(p);
+            return id;
+        }
+        var p = patZero(PAT_VARIANT, sp);
+        p.segs = pushIntList(ast, segs);
+        let id = cast!(i32)(ast.pats.len());
+        ast.pats.push(p);
+        return id;
+    }
+
+    diagError(diags, pool, sp, "expected pattern");
+    let _ = bumpTok(toks, ps);
+    let id = cast!(i32)(ast.pats.len());
+    ast.pats.push(patZero(PAT_WILDCARD, sp));
+    return id;
+}
+
+// =========================================================================
+// Expressions
+// =========================================================================
+
+func isStructLitAhead(toks: in List!(Token), ps: in ParseState) -> bool {
+    var i = ps.pos;
+    if i >= toks.len() { return false; }
+    if toks[i].kind != TOK_IDENT && toks[i].kind != TOK_KW_SELF_TY { return false; }
+    i += 1usize;
+    while i + 1usize < toks.len() && toks[i].kind == TOK_DOT && toks[i + 1usize].kind == TOK_IDENT {
+        i += 2usize;
+    }
+    if i + 1usize < toks.len() && toks[i].kind == TOK_BANG && toks[i + 1usize].kind == TOK_LPAREN {
+        i += 2usize;
+        var depth: i32 = 1;
+        while i < toks.len() && depth > 0 {
+            let k = toks[i].kind;
+            if k == TOK_LPAREN { depth += 1; }
+            else if k == TOK_RPAREN { depth -= 1; }
+            else if k == TOK_EOF { return false; }
+            i += 1usize;
+        }
+    }
+    return i < toks.len() && toks[i].kind == TOK_LBRACE;
+}
+
+func pushExpr(ast: inout AstStore, e: Expr) -> i32 {
+    let id = cast!(i32)(ast.exprs.len());
+    ast.exprs.push(e);
+    return id;
+}
+
+func parsePrimaryExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                      pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    let t = curTok(toks, ps);
+    let sp = t.span;
+
+    if t.kind == TOK_INT {
+        let _ = bumpTok(toks, ps);
+        var e = exprZero(EXPR_INT, sp);
+        e.int_val = t.int_val;
+        e.suffix = t.suffix;
+        e.flag = t.int_overflow;
+        return pushExpr(ast, e);
+    }
+    if t.kind == TOK_FLOAT {
+        let _ = bumpTok(toks, ps);
+        var e = exprZero(EXPR_FLOAT, sp);
+        e.float_val = t.float_val;
+        e.suffix = t.suffix;
+        return pushExpr(ast, e);
+    }
+    if t.kind == TOK_KW_TRUE || t.kind == TOK_KW_FALSE {
+        let _ = bumpTok(toks, ps);
+        var e = exprZero(EXPR_BOOL, sp);
+        e.flag = (t.kind == TOK_KW_TRUE);
+        return pushExpr(ast, e);
+    }
+    if t.kind == TOK_CHAR {
+        let _ = bumpTok(toks, ps);
+        var e = exprZero(EXPR_CHAR, sp);
+        e.char_val = t.char_val;
+        return pushExpr(ast, e);
+    }
+    if t.kind == TOK_STRING || t.kind == TOK_CSTRING {
+        let _ = bumpTok(toks, ps);
+        var ek = EXPR_STRING;
+        if t.kind == TOK_CSTRING { ek = EXPR_CSTRING; }
+        var e = exprZero(ek, sp);
+        e.text_id = t.text_id;
+        return pushExpr(ast, e);
+    }
+    if t.kind == TOK_KW_SELF {
+        let _ = bumpTok(toks, ps);
+        return pushExpr(ast, exprZero(EXPR_SELF, sp));
+    }
+    if t.kind == TOK_IDENT || t.kind == TOK_KW_SELF_TY {
+        if allow_struct && isStructLitAhead(toks, ps) {
+            var segs = List.new!(i32)();
+            let first = bumpTok(toks, ps);
+            segs.push(first.text_id);
+            while eatTok(toks, ps, TOK_DOT) {
+                let nx = expectTok(toks, ps, TOK_IDENT, pool, diags);
+                segs.push(nx.text_id);
+            }
+            var targs = emptyRange();
+            if atTok(toks, ps, TOK_BANG) && peekTok(toks, ps, 1usize).kind == TOK_LPAREN {
+                let gsp = curTok(toks, ps).span;
+                let _ = bumpTok(toks, ps);
+                let _ = bumpTok(toks, ps);
+                targs = parseTypeList(toks, ps, ast, pool, diags);
+                if targs.count == 0 {
+                    diagError(diags, pool, gsp, "generic type argument list cannot be empty");
+                }
+                let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            }
+            let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+            var inits = List.new!(FieldInit)();
+            while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+                let fn_t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+                var val_e: i32 = -1;
+                if eatTok(toks, ps, TOK_COLON) {
+                    val_e = parseExpr(toks, ps, ast, pool, diags);
+                } else {
+                    var ide = exprZero(EXPR_IDENT, fn_t.span);
+                    ide.text_id = fn_t.text_id;
+                    val_e = pushExpr(ast, ide);
+                }
+                inits.push(FieldInit { name_id: fn_t.text_id, val_expr: val_e, span: fn_t.span });
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+            let fstart = cast!(i32)(ast.field_inits.len());
+            let fcnt = cast!(i32)(inits.len());
+            for i in 0usize..inits.len() { ast.field_inits.push(inits[i]); }
+            var e = exprZero(EXPR_STRUCT_LIT, sp);
+            e.list1 = pushIntList(ast, segs);
+            e.list2 = SliceRange { start: fstart, count: fcnt };
+            e.inferred_targs = targs; // temporarily store TypeExpr targs here
+            return pushExpr(ast, e);
+        }
+        let _ = bumpTok(toks, ps);
+        var e = exprZero(EXPR_IDENT, sp);
+        e.text_id = t.text_id;
+        return pushExpr(ast, e);
+    }
+    if eatTok(toks, ps, TOK_LBRACKET) {
+        if eatTok(toks, ps, TOK_RBRACKET) {
+            return pushExpr(ast, exprZero(EXPR_ARRAY_LIT, sp));
+        }
+        let first = parseExpr(toks, ps, ast, pool, diags);
+        if eatTok(toks, ps, TOK_SEMI) {
+            let cnt = parseExpr(toks, ps, ast, pool, diags);
+            let _ = expectTok(toks, ps, TOK_RBRACKET, pool, diags);
+            var e = exprZero(EXPR_ARRAY_REPEAT, sp);
+            e.a = first;
+            e.b = cnt;
+            return pushExpr(ast, e);
+        }
+        var elems = List.new!(i32)();
+        elems.push(first);
+        while eatTok(toks, ps, TOK_COMMA) {
+            if atTok(toks, ps, TOK_RBRACKET) { break; }
+            elems.push(parseExpr(toks, ps, ast, pool, diags));
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACKET, pool, diags);
+        var e = exprZero(EXPR_ARRAY_LIT, sp);
+        e.list1 = pushIntList(ast, elems);
+        return pushExpr(ast, e);
+    }
+    if eatTok(toks, ps, TOK_KW_FUNC) {
+        let _ = expectTok(toks, ps, TOK_LPAREN, pool, diags);
+        var params = List.new!(Param)();
+        while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+            let pn = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            let _ = expectTok(toks, ps, TOK_COLON, pool, diags);
+            let md = parseOptMode(toks, ps);
+            let pt = parseType(toks, ps, ast, pool, diags);
+            params.push(Param {
+                name_id: pn.text_id, is_self: false, mode: md, type_expr: pt,
+                resolved_ty: -1, sym_id: -1, span: pn.span,
+            });
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        var ret_te: i32 = -1;
+        if eatTok(toks, ps, TOK_ARROW) {
+            ret_te = parseType(toks, ps, ast, pool, diags);
+        }
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        let pstart = cast!(i32)(ast.params.len());
+        let pcnt = cast!(i32)(params.len());
+        for i in 0usize..params.len() { ast.params.push(params[i]); }
+        var e = exprZero(EXPR_CLOSURE, sp);
+        e.list1 = SliceRange { start: pstart, count: pcnt };
+        e.a = ret_te;
+        e.b = body;
+        return pushExpr(ast, e);
+    }
+    if eatTok(toks, ps, TOK_KW_UNSAFE) {
+        let _ = expectTok(toks, ps, TOK_LPAREN, pool, diags);
+        let inner = parseExpr(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        var e = exprZero(EXPR_UNSAFE, sp);
+        e.a = inner;
+        return pushExpr(ast, e);
+    }
+    if eatTok(toks, ps, TOK_LPAREN) {
+        if eatTok(toks, ps, TOK_RPAREN) {
+            return pushExpr(ast, exprZero(EXPR_TUPLE, sp));
+        }
+        let first = parseExpr(toks, ps, ast, pool, diags);
+        if eatTok(toks, ps, TOK_COMMA) {
+            var elems = List.new!(i32)();
+            elems.push(first);
+            while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+                elems.push(parseExpr(toks, ps, ast, pool, diags));
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            var e = exprZero(EXPR_TUPLE, sp);
+            e.list1 = pushIntList(ast, elems);
+            return pushExpr(ast, e);
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+        return first;
+    }
+
+    diagError(diags, pool, sp, "expected expression");
+    let _ = bumpTok(toks, ps);
+    return pushExpr(ast, exprZero(EXPR_INT, sp));
+}
+
+func parsePostfixExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                      pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parsePrimaryExpr(toks, ps, ast, pool, diags, allow_struct);
+    while true {
+        let sp = curTok(toks, ps).span;
+        if eatTok(toks, ps, TOK_DOT) {
+            let fn_t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            var f = exprZero(EXPR_FIELD, fn_t.span);
+            f.a = e;
+            f.text_id = fn_t.text_id;
+            e = pushExpr(ast, f);
+        } else if atTok(toks, ps, TOK_BANG) && peekTok(toks, ps, 1usize).kind == TOK_LPAREN {
+            let _ = bumpTok(toks, ps);
+            let _ = bumpTok(toks, ps);
+            let targs = parseTypeList(toks, ps, ast, pool, diags);
+            if targs.count == 0 {
+                diagError(diags, pool, sp, "generic type argument list cannot be empty");
+            }
+            let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            var g = exprZero(EXPR_GENERIC_INST, sp);
+            g.a = e;
+            g.list1 = targs;
+            e = pushExpr(ast, g);
+        } else if eatTok(toks, ps, TOK_LPAREN) {
+            var args = List.new!(i32)();
+            while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+                args.push(parseExpr(toks, ps, ast, pool, diags));
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            var c = exprZero(EXPR_CALL, sp);
+            c.a = e;
+            c.list1 = pushIntList(ast, args);
+            e = pushExpr(ast, c);
+        } else if eatTok(toks, ps, TOK_LBRACKET) {
+            let idx = parseExpr(toks, ps, ast, pool, diags);
+            let _ = expectTok(toks, ps, TOK_RBRACKET, pool, diags);
+            var ek = EXPR_INDEX;
+            if ast.exprs[cast!(usize)(idx)].kind == EXPR_RANGE { ek = EXPR_SLICE; }
+            var ix = exprZero(ek, sp);
+            ix.a = e;
+            ix.b = idx;
+            e = pushExpr(ast, ix);
+        } else if eatTok(toks, ps, TOK_QUESTION) {
+            var tr = exprZero(EXPR_TRY, sp);
+            tr.a = e;
+            e = pushExpr(ast, tr);
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+func parseUnaryExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                    pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    let sp = curTok(toks, ps).span;
+    let k = curTok(toks, ps).kind;
+    var op: i32 = 0;
+    if k == TOK_MINUS { op = UOP_NEG; }
+    else if k == TOK_BANG { op = UOP_NOT; }
+    else if k == TOK_TILDE { op = UOP_BITNOT; }
+    else if k == TOK_STAR { op = UOP_DEREF; }
+    if op != 0 {
+        let _ = bumpTok(toks, ps);
+        let operand = parseUnaryExpr(toks, ps, ast, pool, diags, allow_struct);
+        var e = exprZero(EXPR_UNARY, sp);
+        e.op = op;
+        e.a = operand;
+        return pushExpr(ast, e);
+    }
+    return parsePostfixExpr(toks, ps, ast, pool, diags, allow_struct);
+}
+
+func makeBin(ast: inout AstStore, op: i32, l: i32, r: i32, sp: Span) -> i32 {
+    var e = exprZero(EXPR_BINARY, sp);
+    e.op = op;
+    e.a = l;
+    e.b = r;
+    return pushExpr(ast, e);
+}
+
+func parseMulExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseUnaryExpr(toks, ps, ast, pool, diags, allow_struct);
+    while true {
+        let sp = curTok(toks, ps).span;
+        var op: i32 = 0;
+        if eatTok(toks, ps, TOK_STAR) { op = BOP_MUL; }
+        else if eatTok(toks, ps, TOK_SLASH) { op = BOP_DIV; }
+        else if eatTok(toks, ps, TOK_PERCENT) { op = BOP_REM; }
+        else if eatTok(toks, ps, TOK_STAR_PCT) { op = BOP_WRAP_MUL; }
+        else { break; }
+        let r = parseUnaryExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, op, e, r, sp);
+    }
+    return e;
+}
+
+func parseAddExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseMulExpr(toks, ps, ast, pool, diags, allow_struct);
+    while true {
+        let sp = curTok(toks, ps).span;
+        var op: i32 = 0;
+        if eatTok(toks, ps, TOK_PLUS) { op = BOP_ADD; }
+        else if eatTok(toks, ps, TOK_MINUS) { op = BOP_SUB; }
+        else if eatTok(toks, ps, TOK_PLUS_PCT) { op = BOP_WRAP_ADD; }
+        else if eatTok(toks, ps, TOK_MINUS_PCT) { op = BOP_WRAP_SUB; }
+        else { break; }
+        let r = parseMulExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, op, e, r, sp);
+    }
+    return e;
+}
+
+func parseShiftExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                    pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseAddExpr(toks, ps, ast, pool, diags, allow_struct);
+    while true {
+        let sp = curTok(toks, ps).span;
+        var op: i32 = 0;
+        if eatTok(toks, ps, TOK_SHL) { op = BOP_SHL; }
+        else if eatTok(toks, ps, TOK_SHR) { op = BOP_SHR; }
+        else { break; }
+        let r = parseAddExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, op, e, r, sp);
+    }
+    return e;
+}
+
+func parseBitAndExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                     pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseShiftExpr(toks, ps, ast, pool, diags, allow_struct);
+    while atTok(toks, ps, TOK_AMP) {
+        let sp = bumpTok(toks, ps).span;
+        let r = parseShiftExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, BOP_BITAND, e, r, sp);
+    }
+    return e;
+}
+
+func parseBitXorExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                     pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseBitAndExpr(toks, ps, ast, pool, diags, allow_struct);
+    while atTok(toks, ps, TOK_CARET) {
+        let sp = bumpTok(toks, ps).span;
+        let r = parseBitAndExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, BOP_BITXOR, e, r, sp);
+    }
+    return e;
+}
+
+func parseBitOrExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                    pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseBitXorExpr(toks, ps, ast, pool, diags, allow_struct);
+    while atTok(toks, ps, TOK_PIPE) {
+        let sp = bumpTok(toks, ps).span;
+        let r = parseBitXorExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, BOP_BITOR, e, r, sp);
+    }
+    return e;
+}
+
+func parseCmpExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    let e = parseBitOrExpr(toks, ps, ast, pool, diags, allow_struct);
+    let sp = curTok(toks, ps).span;
+    var op: i32 = 0;
+    if eatTok(toks, ps, TOK_EQEQ) { op = BOP_EQ; }
+    else if eatTok(toks, ps, TOK_NEQ) { op = BOP_NEQ; }
+    else if eatTok(toks, ps, TOK_LT) { op = BOP_LT; }
+    else if eatTok(toks, ps, TOK_LE) { op = BOP_LE; }
+    else if eatTok(toks, ps, TOK_GT) { op = BOP_GT; }
+    else if eatTok(toks, ps, TOK_GE) { op = BOP_GE; }
+    else { return e; }
+    let r = parseBitOrExpr(toks, ps, ast, pool, diags, allow_struct);
+    return makeBin(ast, op, e, r, sp);
+}
+
+func parseAndExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                  pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseCmpExpr(toks, ps, ast, pool, diags, allow_struct);
+    while atTok(toks, ps, TOK_ANDAND) {
+        let sp = bumpTok(toks, ps).span;
+        let r = parseCmpExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, BOP_AND, e, r, sp);
+    }
+    return e;
+}
+
+func parseOrExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                 pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    var e = parseAndExpr(toks, ps, ast, pool, diags, allow_struct);
+    while atTok(toks, ps, TOK_OROR) {
+        let sp = bumpTok(toks, ps).span;
+        let r = parseAndExpr(toks, ps, ast, pool, diags, allow_struct);
+        e = makeBin(ast, BOP_OR, e, r, sp);
+    }
+    return e;
+}
+
+func parseRangeExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                    pool: inout StrPool, diags: inout DiagList, allow_struct: bool) -> i32 {
+    let e = parseOrExpr(toks, ps, ast, pool, diags, allow_struct);
+    if atTok(toks, ps, TOK_DOTDOT) {
+        let sp = bumpTok(toks, ps).span;
+        let end = parseOrExpr(toks, ps, ast, pool, diags, allow_struct);
+        var r = exprZero(EXPR_RANGE, sp);
+        r.a = e;
+        r.b = end;
+        return pushExpr(ast, r);
+    }
+    return e;
+}
+
+func parseCondExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                   pool: inout StrPool, diags: inout DiagList) -> i32 {
+    return parseRangeExpr(toks, ps, ast, pool, diags, false);
+}
+
+func parseMatchExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                    pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = expectTok(toks, ps, TOK_KW_MATCH, pool, diags).span;
+    let scrut = parseCondExpr(toks, ps, ast, pool, diags);
+    let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+    var arms = List.new!(MatchExprArm)();
+    while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+        let asp = curTok(toks, ps).span;
+        let pat = parsePattern(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_FAT_ARROW, pool, diags);
+        let body = parseExpr(toks, ps, ast, pool, diags);
+        arms.push(MatchExprArm { pat_id: pat, body_expr: body, span: asp });
+        if !eatTok(toks, ps, TOK_COMMA) { break; }
+    }
+    let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+    let astart = cast!(i32)(ast.match_expr_arms.len());
+    let acnt = cast!(i32)(arms.len());
+    for i in 0usize..arms.len() { ast.match_expr_arms.push(arms[i]); }
+    var e = exprZero(EXPR_MATCH, sp);
+    e.a = scrut;
+    e.list1 = SliceRange { start: astart, count: acnt };
+    return pushExpr(ast, e);
+}
+
+func parseExpr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+               pool: inout StrPool, diags: inout DiagList) -> i32 {
+    if atTok(toks, ps, TOK_KW_MATCH) {
+        return parseMatchExpr(toks, ps, ast, pool, diags);
+    }
+    return parseRangeExpr(toks, ps, ast, pool, diags, true);
+}
+
+// =========================================================================
+// Statements
+// =========================================================================
+
+func pushStmt(ast: inout AstStore, s: Stmt) -> i32 {
+    let id = cast!(i32)(ast.stmts.len());
+    ast.stmts.push(s);
+    return id;
+}
+
+func parseBlock(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = expectTok(toks, ps, TOK_LBRACE, pool, diags).span;
+    var items = List.new!(i32)();
+    while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+        items.push(parseStmt(toks, ps, ast, pool, diags));
+    }
+    let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+    var s = stmtZero(STMT_BLOCK, sp);
+    s.list1 = pushIntList(ast, items);
+    return pushStmt(ast, s);
+}
+
+func parseIfStmt(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                 pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = expectTok(toks, ps, TOK_KW_IF, pool, diags).span;
+    let cond = parseCondExpr(toks, ps, ast, pool, diags);
+    let then_b = parseBlock(toks, ps, ast, pool, diags);
+    var else_s: i32 = -1;
+    if eatTok(toks, ps, TOK_KW_ELSE) {
+        if atTok(toks, ps, TOK_KW_IF) {
+            else_s = parseIfStmt(toks, ps, ast, pool, diags);
+        } else {
+            else_s = parseBlock(toks, ps, ast, pool, diags);
+        }
+    }
+    var s = stmtZero(STMT_IF, sp);
+    s.a = cond;
+    s.b = then_b;
+    s.c = else_s;
+    return pushStmt(ast, s);
+}
+
+func parseStmt(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+               pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = curTok(toks, ps).span;
+    if atTok(toks, ps, TOK_KW_LET) || atTok(toks, ps, TOK_KW_VAR) {
+        let is_var = (bumpTok(toks, ps).kind == TOK_KW_VAR);
+        let pat = parsePattern(toks, ps, ast, pool, diags);
+        var te: i32 = -1;
+        if eatTok(toks, ps, TOK_COLON) {
+            te = parseType(toks, ps, ast, pool, diags);
+        }
+        let _ = expectTok(toks, ps, TOK_EQ, pool, diags);
+        let init = parseExpr(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var s = stmtZero(STMT_LET, sp);
+        s.flag = is_var;
+        s.a = pat;
+        s.b = te;
+        s.c = init;
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_RETURN) {
+        var val: i32 = -1;
+        if !atTok(toks, ps, TOK_SEMI) {
+            val = parseExpr(toks, ps, ast, pool, diags);
+        }
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var s = stmtZero(STMT_RETURN, sp);
+        s.a = val;
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_BREAK) {
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        return pushStmt(ast, stmtZero(STMT_BREAK, sp));
+    }
+    if eatTok(toks, ps, TOK_KW_CONTINUE) {
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        return pushStmt(ast, stmtZero(STMT_CONTINUE, sp));
+    }
+    if atTok(toks, ps, TOK_LBRACE) { return parseBlock(toks, ps, ast, pool, diags); }
+    if atTok(toks, ps, TOK_KW_IF) { return parseIfStmt(toks, ps, ast, pool, diags); }
+    if eatTok(toks, ps, TOK_KW_MATCH) {
+        let scrut = parseCondExpr(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+        var arms = List.new!(MatchStmtArm)();
+        while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+            let asp = curTok(toks, ps).span;
+            let pat = parsePattern(toks, ps, ast, pool, diags);
+            let _ = expectTok(toks, ps, TOK_FAT_ARROW, pool, diags);
+            let body = parseStmt(toks, ps, ast, pool, diags);
+            arms.push(MatchStmtArm { pat_id: pat, body_stmt: body, span: asp });
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+        let astart = cast!(i32)(ast.match_stmt_arms.len());
+        let acnt = cast!(i32)(arms.len());
+        for i in 0usize..arms.len() { ast.match_stmt_arms.push(arms[i]); }
+        var s = stmtZero(STMT_MATCH, sp);
+        s.a = scrut;
+        s.list1 = SliceRange { start: astart, count: acnt };
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_WHILE) {
+        let cond = parseCondExpr(toks, ps, ast, pool, diags);
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var s = stmtZero(STMT_WHILE, sp);
+        s.a = cond;
+        s.b = body;
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_FOR) {
+        let pat = parsePattern(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_KW_IN, pool, diags);
+        let iter = parseCondExpr(toks, ps, ast, pool, diags);
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var s = stmtZero(STMT_FOR, sp);
+        s.a = pat;
+        s.b = iter;
+        s.c = body;
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_SCOPE) {
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var s = stmtZero(STMT_SCOPE, sp);
+        s.a = body;
+        return pushStmt(ast, s);
+    }
+    if eatTok(toks, ps, TOK_KW_SPAWN) {
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var s = stmtZero(STMT_SPAWN, sp);
+        s.a = body;
+        return pushStmt(ast, s);
+    }
+    if atTok(toks, ps, TOK_KW_UNSAFE) && peekTok(toks, ps, 1usize).kind == TOK_LBRACE {
+        let _ = bumpTok(toks, ps);
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var s = stmtZero(STMT_UNSAFE, sp);
+        s.a = body;
+        return pushStmt(ast, s);
+    }
+
+    let lhs = parseRangeExpr(toks, ps, ast, pool, diags, true);
+    let aop = assignOpOf(curTok(toks, ps).kind);
+    if aop >= 0 {
+        let _ = bumpTok(toks, ps);
+        let rhs = parseExpr(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var s = stmtZero(STMT_ASSIGN, sp);
+        s.op = aop;
+        s.a = lhs;
+        s.b = rhs;
+        return pushStmt(ast, s);
+    }
+    let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+    var s = stmtZero(STMT_EXPR, sp);
+    s.a = lhs;
+    return pushStmt(ast, s);
+}
+
+// =========================================================================
+// Declarations
+// =========================================================================
+
+func parseOptGenerics(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                      pool: inout StrPool, diags: inout DiagList) -> SliceRange {
+    if !(atTok(toks, ps, TOK_BANG) && peekTok(toks, ps, 1usize).kind == TOK_LPAREN) {
+        return emptyRange();
+    }
+    let gsp = curTok(toks, ps).span;
+    let _ = bumpTok(toks, ps);
+    let _ = bumpTok(toks, ps);
+    var gps = List.new!(GenericParam)();
+    while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        var bnds = List.new!(i32)();
+        if eatTok(toks, ps, TOK_COLON) {
+            bnds.push(parseTypeRef(toks, ps, ast, pool, diags));
+            while eatTok(toks, ps, TOK_PLUS) {
+                bnds.push(parseTypeRef(toks, ps, ast, pool, diags));
+            }
+        }
+        gps.push(GenericParam { name_id: n.text_id, bounds: pushIntList(ast, bnds), span: n.span });
+        if !eatTok(toks, ps, TOK_COMMA) { break; }
+    }
+    if gps.len() == 0usize {
+        diagError(diags, pool, gsp, "generic parameter list cannot be empty");
+    }
+    let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+    let start = cast!(i32)(ast.gparams.len());
+    let cnt = cast!(i32)(gps.len());
+    for i in 0usize..gps.len() { ast.gparams.push(gps[i]); }
+    return SliceRange { start: start, count: cnt };
+}
+
+func parseFnSig(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let sp = expectTok(toks, ps, TOK_KW_FUNC, pool, diags).span;
+    let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+    let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+    let _ = expectTok(toks, ps, TOK_LPAREN, pool, diags);
+    var params = List.new!(Param)();
+    while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+        var pname: i32 = 0;
+        var is_self = false;
+        var psp = curTok(toks, ps).span;
+        if atTok(toks, ps, TOK_KW_SELF) {
+            let st = bumpTok(toks, ps);
+            if params.len() > 0usize {
+                diagError(diags, pool, st.span, "'self' is only allowed as the first parameter");
+            }
+            pname = st.text_id;
+            is_self = true;
+            psp = st.span;
+        } else {
+            let pn = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            pname = pn.text_id;
+            psp = pn.span;
+        }
+        let _ = expectTok(toks, ps, TOK_COLON, pool, diags);
+        let md = parseOptMode(toks, ps);
+        let pt = parseType(toks, ps, ast, pool, diags);
+        params.push(Param {
+            name_id: pname, is_self: is_self, mode: md, type_expr: pt,
+            resolved_ty: -1, sym_id: -1, span: psp,
+        });
+        if !eatTok(toks, ps, TOK_COMMA) { break; }
+    }
+    let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+    var ret_te: i32 = -1;
+    if eatTok(toks, ps, TOK_ARROW) {
+        ret_te = parseType(toks, ps, ast, pool, diags);
+    }
+    let pstart = cast!(i32)(ast.params.len());
+    let pcnt = cast!(i32)(params.len());
+    for i in 0usize..params.len() { ast.params.push(params[i]); }
+    let sid = cast!(i32)(ast.fn_sigs.len());
+    ast.fn_sigs.push(FnSig {
+        name_id: n.text_id, generics: gens,
+        params: SliceRange { start: pstart, count: pcnt },
+        ret_type: ret_te, span: sp,
+    });
+    return sid;
+}
+
+func parseAttr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+               pool: inout StrPool, diags: inout DiagList) -> Attr {
+    let sp = expectTok(toks, ps, TOK_AT, pool, diags).span;
+    let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+    var args = List.new!(AttrArg)();
+    if eatTok(toks, ps, TOK_LPAREN) {
+        while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
+            let asp = curTok(toks, ps).span;
+            var a = AttrArg { name_id: 0, has_val: false, val_kind: 0, val_str: 0, val_int: 0u64, span: asp };
+            if atTok(toks, ps, TOK_IDENT) {
+                let id = bumpTok(toks, ps);
+                a.name_id = id.text_id;
+                if eatTok(toks, ps, TOK_EQ) {
+                    if isLitTok(curTok(toks, ps).kind) {
+                        let v = bumpTok(toks, ps);
+                        a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id; a.val_int = v.int_val;
+                    } else {
+                        diagError(diags, pool, curTok(toks, ps).span, "expected literal in attribute argument");
+                    }
+                }
+            } else if isLitTok(curTok(toks, ps).kind) {
+                let v = bumpTok(toks, ps);
+                a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id; a.val_int = v.int_val;
+            } else {
+                diagError(diags, pool, asp, "expected attribute argument");
+                let _ = bumpTok(toks, ps);
+            }
+            args.push(a);
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+    }
+    let astart = cast!(i32)(ast.attr_args.len());
+    let acnt = cast!(i32)(args.len());
+    for i in 0usize..args.len() { ast.attr_args.push(args[i]); }
+    return Attr { name_id: n.text_id, args: SliceRange { start: astart, count: acnt }, span: sp };
+}
+
+func parseImport(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+                 pool: inout StrPool, diags: inout DiagList) -> ImportDecl {
+    let sp = expectTok(toks, ps, TOK_KW_IMPORT, pool, diags).span;
+    var path = List.new!(i32)();
+    let first = expectTok(toks, ps, TOK_IDENT, pool, diags);
+    path.push(first.text_id);
+    var items = List.new!(i32)();
+    while eatTok(toks, ps, TOK_DOT) {
+        if eatTok(toks, ps, TOK_LBRACE) {
+            let bsp = curTok(toks, ps).span;
+            while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+                let it = expectTok(toks, ps, TOK_IDENT, pool, diags);
+                items.push(it.text_id);
+                if !eatTok(toks, ps, TOK_COMMA) { break; }
+            }
+            if items.len() == 0usize {
+                diagError(diags, pool, bsp, "import item list cannot be empty");
+            }
+            let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+            break;
+        } else {
+            let seg = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            path.push(seg.text_id);
+        }
+    }
+    let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+    return ImportDecl {
+        path: pushIntList(ast, path),
+        items: pushIntList(ast, items),
+        span: sp,
+    };
+}
+
+func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
+               pool: inout StrPool, diags: inout DiagList, owner_mod: i32) -> i32 {
+    var attrs = List.new!(Attr)();
+    while atTok(toks, ps, TOK_AT) {
+        attrs.push(parseAttr(toks, ps, ast, pool, diags));
+    }
+    let sp = curTok(toks, ps).span;
+    let is_pub = eatTok(toks, ps, TOK_KW_PUB);
+
+    var layout_c = false;
+    var has_layout_attr = false;
+    var layout_sp = sp;
+    let astart = cast!(i32)(ast.attrs.len());
+    let acnt = cast!(i32)(attrs.len());
+    for i in 0usize..attrs.len() {
+        let a = attrs[i];
+        if strIs(pool, a.name_id, "layout") {
+            has_layout_attr = true;
+            layout_sp = a.span;
+            if a.args.count == 1 {
+                let arg0 = ast.attr_args[cast!(usize)(a.args.start)];
+                if !arg0.has_val && strIs(pool, arg0.name_id, "C") {
+                    layout_c = true;
+                } else {
+                    diagError(diags, pool, a.span, "invalid @layout attribute; expected @layout(C)");
+                }
+            } else {
+                diagError(diags, pool, a.span, "invalid @layout attribute; expected @layout(C)");
+            }
+        }
+        ast.attrs.push(a);
+    }
+    let arange = SliceRange { start: astart, count: acnt };
+    if has_layout_attr && !atTok(toks, ps, TOK_KW_STRUCT) {
+        diagError(diags, pool, layout_sp, "@layout(C) can only be applied to a struct");
+    }
+
+    if atTok(toks, ps, TOK_KW_FUNC) {
+        let sid = parseFnSig(toks, ps, ast, pool, diags);
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var d = declZero(DECL_FUNC, sp);
+        d.is_pub = is_pub; d.layout_c = layout_c; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = ast.fn_sigs[cast!(usize)(sid)].name_id;
+        d.a = sid; d.b = body;
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_EXPORT) {
+        let abi = expectTok(toks, ps, TOK_STRING, pool, diags);
+        let sid = parseFnSig(toks, ps, ast, pool, diags);
+        let body = parseBlock(toks, ps, ast, pool, diags);
+        var d = declZero(DECL_FUNC, sp);
+        d.is_pub = is_pub; d.layout_c = layout_c; d.is_flag = true; d.abi_id = abi.text_id;
+        d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = ast.fn_sigs[cast!(usize)(sid)].name_id;
+        d.a = sid; d.b = body;
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_STRUCT) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+        var ifaces = List.new!(i32)();
+        if eatTok(toks, ps, TOK_COLON) {
+            ifaces.push(parseTypeRef(toks, ps, ast, pool, diags));
+            while eatTok(toks, ps, TOK_COMMA) {
+                ifaces.push(parseTypeRef(toks, ps, ast, pool, diags));
+            }
+        }
+        let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+        var flds = List.new!(FieldDecl)();
+        while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+            let fsp = curTok(toks, ps).span;
+            let fpub = eatTok(toks, ps, TOK_KW_PUB);
+            let fn_t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            let _ = expectTok(toks, ps, TOK_COLON, pool, diags);
+            let ft = parseType(toks, ps, ast, pool, diags);
+            flds.push(FieldDecl { is_pub: fpub, name_id: fn_t.text_id, type_expr: ft, span: fsp });
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+        let fstart = cast!(i32)(ast.fields.len());
+        let fcnt = cast!(i32)(flds.len());
+        for i in 0usize..flds.len() { ast.fields.push(flds[i]); }
+        var d = declZero(DECL_STRUCT, sp);
+        d.is_pub = is_pub; d.layout_c = layout_c; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = n.text_id; d.generics = gens;
+        d.list1 = SliceRange { start: fstart, count: fcnt };
+        d.list2 = pushIntList(ast, ifaces);
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_ENUM) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+        var vars = List.new!(VariantDecl)();
+        while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+            let vn = expectTok(toks, ps, TOK_IDENT, pool, diags);
+            var pls = emptyRange();
+            if eatTok(toks, ps, TOK_LPAREN) {
+                if !atTok(toks, ps, TOK_RPAREN) {
+                    pls = parseTypeList(toks, ps, ast, pool, diags);
+                }
+                let _ = expectTok(toks, ps, TOK_RPAREN, pool, diags);
+            }
+            vars.push(VariantDecl { name_id: vn.text_id, payloads: pls, span: vn.span });
+            if !eatTok(toks, ps, TOK_COMMA) { break; }
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+        let vstart = cast!(i32)(ast.variants.len());
+        let vcnt = cast!(i32)(vars.len());
+        for i in 0usize..vars.len() { ast.variants.push(vars[i]); }
+        var d = declZero(DECL_ENUM, sp);
+        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = n.text_id; d.generics = gens;
+        d.list1 = SliceRange { start: vstart, count: vcnt };
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_INTERFACE) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+        var msigs = List.new!(i32)();
+        while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+            let before = ps.pos;
+            msigs.push(parseFnSig(toks, ps, ast, pool, diags));
+            let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+            if ps.pos == before { let _ = bumpTok(toks, ps); }
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+        var d = declZero(DECL_INTERFACE, sp);
+        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = n.text_id; d.generics = gens;
+        d.list1 = pushIntList(ast, msigs);
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if atTok(toks, ps, TOK_KW_IMPL) || (atTok(toks, ps, TOK_KW_UNSAFE) && peekTok(toks, ps, 1usize).kind == TOK_KW_IMPL) {
+        let is_uns = eatTok(toks, ps, TOK_KW_UNSAFE);
+        let _ = expectTok(toks, ps, TOK_KW_IMPL, pool, diags);
+        let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+        let if_te = parseTypeRef(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_KW_FOR, pool, diags);
+        let tgt_te = parseType(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var d = declZero(DECL_IMPL, sp);
+        d.is_pub = is_pub; d.is_flag = is_uns; d.owner_mod = owner_mod; d.attrs = arange;
+        d.generics = gens; d.a = if_te; d.b = tgt_te;
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_TYPE) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        let gens = parseOptGenerics(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_EQ, pool, diags);
+        let tgt = parseType(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var d = declZero(DECL_TYPE_ALIAS, sp);
+        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = n.text_id; d.generics = gens; d.a = tgt;
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_CONST) {
+        let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        let _ = expectTok(toks, ps, TOK_COLON, pool, diags);
+        let te = parseType(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_EQ, pool, diags);
+        let init = parseExpr(toks, ps, ast, pool, diags);
+        let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+        var d = declZero(DECL_CONST, sp);
+        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.name_id = n.text_id; d.a = te; d.b = init;
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+    if eatTok(toks, ps, TOK_KW_EXTERN) {
+        let abi = expectTok(toks, ps, TOK_STRING, pool, diags);
+        let _ = expectTok(toks, ps, TOK_LBRACE, pool, diags);
+        var sigs = List.new!(i32)();
+        while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
+            let before = ps.pos;
+            sigs.push(parseFnSig(toks, ps, ast, pool, diags));
+            let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
+            if ps.pos == before { let _ = bumpTok(toks, ps); }
+        }
+        let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
+        var d = declZero(DECL_EXTERN, sp);
+        d.is_pub = is_pub; d.abi_id = abi.text_id; d.owner_mod = owner_mod; d.attrs = arange;
+        d.list1 = pushIntList(ast, sigs);
+        let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
+    }
+
+    diagError(diags, pool, curTok(toks, ps).span, "expected declaration");
+    let _ = bumpTok(toks, ps);
+    return -1;
+}
+
+pub func parseModule(file_id: i32, mod_name: in str, toks: in List!(Token),
+                     ast: inout AstStore, pool: inout StrPool, diags: inout DiagList) -> i32 {
+    var ps = ParseState { pos: 0usize };
+    let mod_id = cast!(i32)(ast.mods.len());
+    ast.mods.push(AstMod {
+        name_id: intern(pool, mod_name),
+        file_id: file_id,
+        is_builtin_ns: false,
+        imports: emptyRange(),
+        decls: emptyRange(),
+        comments: emptyRange(),
+    });
+
+    var imps = List.new!(ImportDecl)();
+    var decls = List.new!(i32)();
+    while !atTok(toks, ps, TOK_EOF) {
+        if atTok(toks, ps, TOK_KW_IMPORT) {
+            imps.push(parseImport(toks, ps, ast, pool, diags));
+        } else {
+            let did = parseDecl(toks, ps, ast, pool, diags, mod_id);
+            if did >= 0 { decls.push(did); }
+        }
+    }
+
+    let istart = cast!(i32)(ast.imports.len());
+    let icnt = cast!(i32)(imps.len());
+    for i in 0usize..imps.len() { ast.imports.push(imps[i]); }
+    let drange = pushIntList(ast, decls);
+
+    ast.mods.with(cast!(usize)(mod_id), func(m: inout AstMod) {
+        m.imports = SliceRange { start: istart, count: icnt };
+        m.decls = drange;
+    });
+    return mod_id;
+}

@@ -1,0 +1,8 @@
+// EXPECT_ERROR: extern
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+}
+func main() {
+    let f = strlen;
+    let _ = f;
+}

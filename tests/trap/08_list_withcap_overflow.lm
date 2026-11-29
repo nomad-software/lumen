@@ -1,0 +1,5 @@
+func main() {
+    var xs = List.withCap!(u64)(0x2000000000000001usize);
+    xs.push(1u64);
+    xs.push(2u64);
+}

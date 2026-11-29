@@ -1,0 +1,166 @@
+// Unit tests for std.crypto.blake3 (official BLAKE3 spec vectors, multi-chunk tree, XOF, streaming).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+func makePattern(n: usize) -> List!(u8) {
+    var out = List.withCap!(u8)(n);
+    for i in 0usize..n {
+        out.push(cast!(u8)(i % 251usize));
+    }
+    return out;
+}
+
+@test
+func test_blake3_official_single_chunk_vectors() {
+    let empty: [0]u8 = [];
+    assert.eqStr(
+        hashHex(empty),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "BLAKE3 len=0"
+    );
+
+    assert.eqStr(
+        hashHex("abc".bytes()),
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        "BLAKE3 'abc'"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(1usize)),
+        "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+        "BLAKE3 len=1"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(3usize)),
+        "e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f",
+        "BLAKE3 len=3"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(63usize)),
+        "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+        "BLAKE3 len=63"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(64usize)),
+        "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+        "BLAKE3 len=64"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(65usize)),
+        "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+        "BLAKE3 len=65"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(1023usize)),
+        "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+        "BLAKE3 len=1023"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(1024usize)),
+        "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+        "BLAKE3 len=1024 (full single chunk)"
+    );
+}
+
+@test
+func test_blake3_official_multichunk_vectors() {
+    assert.eqStr(
+        hashHex(makePattern(1025usize)),
+        "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+        "BLAKE3 len=1025 (2 chunks)"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(2048usize)),
+        "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+        "BLAKE3 len=2048 (2 full chunks)"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(2049usize)),
+        "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+        "BLAKE3 len=2049 (3 chunks)"
+    );
+
+    assert.eqStr(
+        hashHex(makePattern(4096usize)),
+        "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969",
+        "BLAKE3 len=4096 (4 full chunks)"
+    );
+
+    let p = makePattern(2049usize);
+    assert.eqStr(hex.encode(hash(p)), hashHex(p), "hash matches hashHex");
+}
+
+@test
+func test_blake3_streaming_and_non_mutating_finish() {
+    let data = makePattern(2500usize);
+    let expected = hash(data);
+
+    // Feed in 37-byte chunks with interleaved empty writes
+    var st = blake3New();
+    let empty: [0]u8 = [];
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        st.write(empty);
+        var end = pos + 37usize;
+        if end > data.len() { end = data.len(); }
+        st.write(data[pos..end]);
+        pos = end;
+    }
+
+    // finish() takes `in Blake3`, so calling it twice must return identical digests
+    let d1 = st.finish();
+    let d2 = st.finish();
+    assert.eqBytes(d1, expected, "streaming 37-byte chunks matches one-shot");
+    assert.eqBytes(d1, d2, "finish is idempotent / non-mutating");
+
+    // Incremental prefix hashing: write more after finish()
+    var inc = blake3New();
+    inc.write("ab".bytes());
+    let h_ab = inc.finish();
+    assert.eqBytes(h_ab, hash("ab".bytes()), "prefix 'ab' digest");
+    inc.write("c".bytes());
+    let h_abc = inc.finish();
+    assert.eqBytes(h_abc, hash("abc".bytes()), "extended 'abc' digest");
+}
+
+@test
+func test_blake3_xof_output() {
+    var st_abc = blake3New();
+    st_abc.write("abc".bytes());
+
+    // 100-byte XOF output (>1 64-byte root block)
+    var xof100: [100]u8 = [0u8; 100];
+    st_abc.finishXof(xof100);
+    assert.eqStr(
+        hex.encode(xof100),
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0bc08a1fb0b38ed276181ccbd9f7b7edbddf9f86404ad7929605f6ffa3fb1ac87983105f01",
+        "BLAKE3 XOF 100 bytes for 'abc'"
+    );
+
+    // First 32 bytes of XOF match finish()
+    let d32 = st_abc.finish();
+    assert.eqBytes(xof100[0usize..32usize], d32, "XOF prefix matches 32-byte digest");
+
+    // Empty input 131-byte XOF (>2 blocks)
+    let st_empty = blake3New();
+    var xof131: [131]u8 = [0u8; 131];
+    st_empty.finishXof(xof131);
+    assert.eqStr(
+        hex.encode(xof131),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d",
+        "BLAKE3 XOF 131 bytes for empty"
+    );
+
+    // Zero-length XOF buffer succeeds cleanly
+    var xof0: [0]u8 = [];
+    st_empty.finishXof(xof0);
+}

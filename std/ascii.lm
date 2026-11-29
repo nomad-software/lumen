@@ -1,0 +1,72 @@
+// ASCII byte classification and case folding (freestanding).
+
+// Returns true if `b` is an ASCII uppercase letter (`'A'`..=`'Z'`).
+pub func isUpper(b: u8) -> bool {
+    return b >= 65u8 && b <= 90u8;
+}
+
+// Returns true if `b` is an ASCII lowercase letter (`'a'`..=`'z'`).
+pub func isLower(b: u8) -> bool {
+    return b >= 97u8 && b <= 122u8;
+}
+
+// Returns true if `b` is an ASCII alphabetic letter (`'A'`..=`'Z'` or `'a'`..=`'z'`).
+pub func isAlpha(b: u8) -> bool {
+    return isUpper(b) || isLower(b);
+}
+
+// Returns true if `b` is an ASCII decimal digit (`'0'`..=`'9'`).
+pub func isDigit(b: u8) -> bool {
+    return b >= 48u8 && b <= 57u8;
+}
+
+// Returns true if `b` is an ASCII hexadecimal digit (`'0'`..=`'9'`, `'A'`..=`'F'`, or `'a'`..=`'f'`).
+pub func isHexDigit(b: u8) -> bool {
+    return isDigit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8);
+}
+
+// Returns true if `b` is an ASCII letter or decimal digit.
+pub func isAlphaNum(b: u8) -> bool {
+    return isAlpha(b) || isDigit(b);
+}
+
+// Returns true if `b` is an ASCII whitespace byte (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0B'`, or `'\x0C'`).
+pub func isSpace(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8;
+}
+
+// Returns true if `b` is an ASCII control byte (`0x00`..=`0x1F` or `0x7F`).
+pub func isControl(b: u8) -> bool {
+    return b < 32u8 || b == 127u8;
+}
+
+// Returns true if `b` is a printable ASCII byte (`0x20`..=`0x7E`, including space).
+pub func isPrintable(b: u8) -> bool {
+    return b >= 32u8 && b <= 126u8;
+}
+
+// Converts an ASCII uppercase letter to lowercase; returns all other bytes unchanged.
+pub func toLower(b: u8) -> u8 {
+    if isUpper(b) { return b + 32u8; }
+    return b;
+}
+
+// Converts an ASCII lowercase letter to uppercase; returns all other bytes unchanged.
+pub func toUpper(b: u8) -> u8 {
+    if isLower(b) { return b - 32u8; }
+    return b;
+}
+
+func equalIgnoreCaseBytes(ab: in [u8], bb: in [u8]) -> bool {
+    if ab.len() != bb.len() { return false; }
+    for i in 0usize..ab.len() {
+        if toLower(ab[i]) != toLower(bb[i]) { return false; }
+    }
+    return true;
+}
+
+// Returns true if `a` and `b` have equal length and match under ASCII case folding.
+// Non-ASCII bytes are compared verbatim without Unicode case folding.
+pub func equalIgnoreCase(a: in str, b: in str) -> bool {
+    return equalIgnoreCaseBytes(a.bytes(), b.bytes());
+}

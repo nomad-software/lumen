@@ -1,0 +1,29 @@
+// Constant-time comparisons and volatile secret clearing (freestanding).
+
+extern "C" {
+    func lm_rt_zeroize(buf: inout [u8]);
+}
+
+// Compares two byte slices in constant time with respect to their contents.
+// Returns `false` immediately if the slices have different lengths, or if any byte differs.
+pub func equal(a: in [u8], b: in [u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    var diff: u8 = 0u8;
+    for i in 0usize..a.len() {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0u8;
+}
+
+// Selects `a` if `cond != 0` or `b` if `cond == 0` using branchless bitmask operations.
+pub func selectByte(cond: u8, a: u8, b: u8) -> u8 {
+    // cond != 0 => a, cond == 0 => b (branchless)
+    let nz = ((cond | (0u8 -% cond)) >> 7u8) & 1u8;
+    let mask = 0u8 -% nz;
+    return (a & mask) | (b & (~mask));
+}
+
+// Overwrites every byte in `buf` with zero using a volatile memory clear that the compiler will not elide.
+pub func zeroize(buf: inout [u8]) {
+    unsafe(lm_rt_zeroize(buf));
+}

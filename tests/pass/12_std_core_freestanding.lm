@@ -1,0 +1,211 @@
+// EXPECT_STDOUT: CORE_STD_OK
+import std.cmp;
+import std.cmp.{reverse, then, isLess, isEqual, isGreater};
+import std.mem;
+import std.mem.{write, asMutPtr, assumeInit, get, intoInner};
+import std.ptr;
+import std.ptr.{isNull, isNullMut};
+import std.bits;
+import std.bits.{has, set, clear, toggle, unionWith, intersectWith, readBits, alignToByte, writeBits, alignWriterToByte};
+import std.math;
+import std.num;
+import std.num.{add, sub, mul};
+import std.complex;
+import std.complex.{add, sub, mul, div, conj, abs, arg, exp};
+import std.numeric;
+import std.ascii;
+import std.utf8;
+import std.utf16;
+import std.parse;
+import std.alloc;
+import std.alloc.{allocator, reset, used, stats};
+import std.hash;
+import std.hash.{write, finish, reset};
+import std.functional;
+import std.functional.{getOrCompute, len, clear};
+import std.fmt;
+import std.io;
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+struct Key { v: i32 }
+func eq(self: in Key, other: in Key) -> bool { return self.v == other.v; }
+impl cmp.Eq for Key;
+
+struct Val { v: i32 }
+func clone(self: in Val) -> Val { return Val { v: self.v }; }
+impl mem.Clone for Val;
+
+func main() -> i32 {
+    // Prelude Option / Result methods & String.fromUtf8
+    let o1: Option!(i32) = Some(10);
+    if !o1.isSome() || o1.isNone() { return 1; }
+    let o2 = o1.map(func(x: i32) -> i32 { return x + 5; });
+    if o2.unwrapOr(0) != 15 { return 2; }
+    let o3: Option!(i32) = None;
+    if o3.unwrapOr(99) != 99 { return 3; }
+
+    let r1: Result!(i32, i32) = Ok(7);
+    if !r1.isOk() || r1.isErr() { return 4; }
+    let r2 = r1.map(func(x: i32) -> i32 { return x * 3; });
+    if r2.orPanic("ok") != 21 { return 5; }
+    let r3: Result!(i32, i32) = Err(4);
+    let r4 = r3.mapErr(func(e: i32) -> i32 { return e + 1; });
+    if !r4.isErr() || r4.unwrapOr(55) != 55 { return 6; }
+
+    let good_utf8: [5]u8 = [104u8, 101u8, 108u8, 108u8, 111u8];
+    let bad_utf8: [2]u8 = [0xFFu8, 0xFEu8];
+    if !strEq(String.fromUtf8(good_utf8).orPanic("utf8"), "hello") { return 7; }
+    if String.fromUtf8(bad_utf8).isOk() { return 8; }
+
+    // std.cmp
+    let c1 = cmp.ofI64(1i64, 2i64);
+    if !c1.isLess() || !c1.reverse().isGreater() { return 9; }
+    if !cmp.ofI64(5i64, 5i64).then(cmp.ofStr("a", "b")).isLess() { return 10; }
+
+    // std.mem & std.ptr
+    if mem.sizeOf!(u64)() != 8usize || mem.alignOf!(u64)() < 4usize { return 11; }
+    var s1 = String.from("alpha");
+    var s2 = String.from("beta");
+    mem.swap!(String)(s1, s2);
+    if !strEq(s1, "beta") || !strEq(s2, "alpha") { return 12; }
+    let prev = mem.replace!(String)(s1, String.from("gamma"));
+    if !strEq(prev, "beta") || !strEq(s1, "gamma") { return 13; }
+
+    var mu = mem.uninit!(i32)();
+    let mp = mu.asMutPtr();
+    unsafe { *mp = 123; }
+    if mu.assumeInit() != 123 { return 14; }
+
+    let uc = mem.unsafeCellNew!(i32)(10);
+    unsafe { *uc.get() = 42; }
+    if uc.intoInner() != 42 { return 15; }
+
+    let np = ptr.null!(u8)();
+    let nmp = ptr.nullMut!(u8)();
+    if !np.isNull() || !nmp.isNullMut() { return 16; }
+
+    // std.bits
+    if bits.leadingZeros(1u64) != 63u32 || bits.trailingZeros(8u64) != 3u32 { return 17; }
+    if bits.countOnes(0xF0F0u64) != 8u32 || bits.bitWidth(255u64) != 8u32 { return 18; }
+    if bits.rotateLeft(1u64, 4u32) != 16u64 || bits.rotateRight(16u64, 4u32) != 1u64 { return 19; }
+    if !bits.isPow2(1024usize) || bits.nextPow2(1000usize) != 1024usize { return 20; }
+    if bits.alignUp(13usize, 8usize) != 16usize || bits.alignDown(13usize, 8usize) != 8usize { return 21; }
+    let (ac_v, ac_c) = bits.addCarry(0xFFFFFFFFFFFFFFFFu64, 1u64, false);
+    if ac_v != 0u64 || !ac_c { return 22; }
+    let (mw_lo, mw_hi) = bits.mulWide(0x100000000u64, 0x100000000u64);
+    if mw_lo != 0u64 || mw_hi != 1u64 { return 23; }
+
+    var fl = bits.flagsEmpty();
+    fl.set(0x05u64);
+    fl.clear(0x01u64);
+    fl.toggle(0x02u64);
+    if !fl.has(0x06u64) { return 24; }
+
+    var bbuf: [8]u8 = [0u8; 8];
+    var bw = bits.writerNew();
+    if !bw.writeBits(bbuf, 0x5u64, 3u32) || !bw.writeBits(bbuf, 0xAu64, 5u32) { return 25; }
+    let _ = bw.alignWriterToByte(bbuf);
+    var br = bits.readerNew();
+    if br.readBits(bbuf, 3u32).orPanic("b1") != 0x5u64 { return 26; }
+    if br.readBits(bbuf, 5u32).orPanic("b2") != 0xAu64 { return 27; }
+
+    // std.math, std.complex, std.numeric
+    if !math.isNaN(math.nan()) || !math.isInf(math.inf()) || math.isFinite(math.negInf()) { return 28; }
+    if !math.isClose(math.sinF64(math.PI * 0.5), 1.0, 1e-9, 1e-9) { return 29; }
+    if !math.isClose(math.lerp(10.0, 20.0, 0.25), 12.5, 1e-9, 1e-9) { return 30; }
+    let z1 = complex.new64(3.0, 4.0);
+    let z2 = complex.new64(1.0, -2.0);
+    if !math.isClose(z1.abs(), 5.0, 1e-9, 1e-9) { return 31; }
+    let zsum = z1.add(z2);
+    if !math.isClose(zsum.re, 4.0, 1e-9, 1e-9) || !math.isClose(zsum.im, 2.0, 1e-9, 1e-9) { return 32; }
+    if numeric.gcd(48u64, 18u64) != 6u64 || numeric.lcm(12u64, 18u64) != 36u64 { return 33; }
+    let root = numeric.bisect(0.0, 4.0, 1e-9, 100usize, func(x: f64) -> f64 { return x * x - 2.0; }).orPanic("root");
+    if !math.isClose(root, math.sqrtF64(2.0), 1e-6, 1e-6) { return 34; }
+
+    // std.num
+    let wmax = num.wrapping!(u32)(4294967295u32).add(num.wrapping!(u32)(1u32));
+    if wmax.val != 0u32 { return 35; }
+    let smin = num.saturating!(u32)(5u32).sub(num.saturating!(u32)(100u32));
+    if smin.val != 0u32 { return 36; }
+
+    // std.ascii, std.utf8, std.utf16, std.parse
+    if !ascii.isHexDigit(70u8) || !ascii.equalIgnoreCase("AbC", "aBc") { return 37; }
+    if utf8.charCount("aé😀") != 3usize || !utf8.isValid("aé😀".bytes()) { return 38; }
+    var u16buf: [16]u16 = [0u16; 16];
+    let u16n = utf16.encodeInto("a😀z", u16buf).orPanic("u16 enc");
+    if u16n != 4usize { return 39; }
+    if !strEq(utf16.decodeSlice(u16buf[0usize..u16n]).orPanic("u16 dec"), "a😀z") { return 40; }
+    if parse.toI64("-987654").orPanic("i64") != -987654i64 { return 41; }
+    if !math.isClose(parse.toF64("3.5").orPanic("f64"), 3.5, 1e-9, 1e-9) { return 42; }
+    if !parse.toBool("true").orPanic("bool") { return 43; }
+    if !strEq(parse.unquote("\"hi\\t\\u{41}\"").orPanic("unq"), "hi\tA") { return 44; }
+
+    // std.alloc (Arena.reset, FixedBufferAllocator + tryPush, Aligned, FreeList, Fallback, Tracking)
+    var arena = alloc.Arena.new();
+    var al = List.newIn!(i32)(arena.allocator());
+    al.push(1); al.push(2);
+    dispose(al);
+    arena.reset();
+
+    var fba = alloc.fixedBufferOwned(16usize);
+    var flist = List.newIn!(i64)(fba.allocator());
+    if flist.tryPush(1i64).isOk() { return 45; }
+    dispose(flist);
+    fba.reset();
+    if fba.used() != 0usize { return 46; }
+
+    let aligned = alloc.alignedNew(Allocator.global(), 64usize);
+    var alist = List.newIn!(u64)(aligned.allocator());
+    alist.push(42u64);
+    dispose(alist);
+
+    let freelist = alloc.freeListNew(256usize);
+    var fll = List.newIn!(u64)(freelist.allocator());
+    fll.push(7u64);
+    dispose(fll);
+
+    let fb = alloc.fallbackNew(fba.allocator(), Allocator.global());
+    var fbl = List.newIn!(i64)(fb.allocator());
+    fbl.push(100i64);
+    if fbl[0usize] != 100i64 { return 47; }
+    dispose(fbl);
+
+    let tr = alloc.trackingGlobal();
+    var tl = List.newIn!(i32)(tr.allocator());
+    tl.push(1); tl.push(2); tl.push(3);
+    if tr.stats().live_bytes == 0u64 { return 48; }
+    dispose(tl);
+    if tr.stats().live_bytes != 0u64 { return 49; }
+
+    // std.hash
+    var fnv = hash.fnv1a64New(); fnv.write("lumen".bytes());
+    var xx = hash.xxHash64New(0u64); xx.write("lumen".bytes());
+    var sip = hash.sipHash13New(1u64, 2u64); sip.write("lumen".bytes());
+    var crc = hash.crc32Ieee(); crc.write("123456789".bytes());
+    var crc64 = hash.crc64New(); crc64.write("123456789".bytes());
+    var adl = hash.adler32New(); adl.write("Wikipedia".bytes());
+    if fnv.finish() == 0u64 || xx.finish() == 0u64 || sip.finish() == 0u64 { return 50; }
+    if crc.finish() != 0xCBF43926u32 || adl.finish() != 0x11E60398u32 || crc64.finish() == 0u64 { return 51; }
+    let (mh1, mh2) = hash.murmurHash3_128("lumen".bytes(), 0u32);
+    if hash.murmurHash3("lumen".bytes(), 0u32) == 0u32 || (mh1 == 0u64 && mh2 == 0u64) { return 52; }
+
+    // std.functional
+    if functional.identity!(i32)(9) != 9 { return 53; }
+    let p_res = functional.pipe!(i32, i32)(5, func(x: own i32) -> i32 { return x * 4; });
+    if p_res != 20 { return 54; }
+    var memo = functional.memoizerNew!(Key, Val)();
+    var calls = 0;
+    let mv1 = memo.getOrCompute(Key { v: 3 }, func(k: in Key) -> Val { calls += 1; return Val { v: k.v * 10 }; });
+    let mv2 = memo.getOrCompute(Key { v: 3 }, func(k: in Key) -> Val { calls += 1; return Val { v: k.v * 10 }; });
+    if mv1.v != 30 || mv2.v != 30 || calls != 1 || memo.len() != 1usize { return 55; }
+    memo.clear();
+    if memo.len() != 0usize { return 56; }
+
+    // std.fmt
+    if !strEq(fmt.i64Str(-42i64), "-42") || !strEq(fmt.u64Str(42u64), "42") { return 57; }
+    if !strEq(fmt.quote("a\"b"), "\"a\\\"b\"") { return 58; }
+
+    io.printf("CORE_STD_OK\n");
+    return 0;
+}

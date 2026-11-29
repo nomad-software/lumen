@@ -1,0 +1,79 @@
+// Benchmark: fannkuch
+// Fannkuch-Redux (N = 11): permutation generation and prefix-flipping kernel.
+
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    let n: usize = 11usize;
+    var perm: [11]usize = [0usize; 11];
+    var perm1: [11]usize = [0usize; 11];
+    var count: [11]usize = [0usize; 11];
+    for i in 0usize..n {
+        perm1[i] = i;
+    }
+
+    let t0 = time.now();
+    var max_flips: i64 = 0i64;
+    var checksum: i64 = 0i64;
+    var perm_count: i64 = 0i64;
+    var r = n;
+
+    while true {
+        while r != 1usize {
+            count[r - 1usize] = r;
+            r -= 1usize;
+        }
+        for i in 0usize..n {
+            perm[i] = perm1[i];
+        }
+
+        var flips: i64 = 0i64;
+        while perm[0usize] != 0usize {
+            let k = perm[0usize];
+            let half = (k + 1usize) / 2usize;
+            for i in 0usize..half {
+                let tmp = perm[i];
+                perm[i] = perm[k - i];
+                perm[k - i] = tmp;
+            }
+            flips += 1i64;
+        }
+        if flips > max_flips {
+            max_flips = flips;
+        }
+        if(perm_count & 1i64) == 0i64 {
+            checksum += flips;
+        }else {
+            checksum -= flips;
+        }
+        perm_count += 1i64;
+
+        var done = false;
+        while true {
+            if r == n {
+                done = true;
+                break;
+            }
+            let p0 = perm1[0usize];
+            var i: usize = 0usize;
+            while i < r {
+                perm1[i] = perm1[i + 1usize];
+                i += 1usize;
+            }
+            perm1[r] = p0;
+            count[r] -= 1usize;
+            if count[r] > 0usize {
+                break;
+            }
+            r += 1usize;
+        }
+        if done {
+            break;
+        }
+    }
+
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH fannkuch %f %d:%d\n", elapsed_ms, checksum, max_flips);
+}

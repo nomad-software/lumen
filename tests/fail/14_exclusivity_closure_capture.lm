@@ -1,0 +1,9 @@
+// EXPECT_ERROR: exclusivity
+func main() {
+    var list = List.new!(i32)();
+    list.push(1);
+    list.with(0usize, func(item: inout i32) {
+        item += 1;
+        list.push(2);
+    });
+}

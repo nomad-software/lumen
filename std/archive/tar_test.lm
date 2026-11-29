@@ -1,0 +1,163 @@
+// Exhaustive unit tests for std.archive.tar.
+
+import std.strings;
+import std.testing.assert;
+
+@test
+func testIsSafePathValidation() {
+    assert.isTrue(isSafePath("hello.txt"), "simple file");
+    assert.isTrue(isSafePath("a/b/c.txt"), "nested relative path");
+    assert.isTrue(isSafePath("dir/file..name.txt"), "double dots inside filename ok");
+    assert.isTrue(isSafePath("./ok.txt"), "leading dot ok");
+
+    assert.isFalse(isSafePath(""), "empty path rejected");
+    assert.isFalse(isSafePath("/etc/passwd"), "absolute unix path rejected");
+    assert.isFalse(isSafePath("\\windows\\sys"), "leading backslash rejected");
+    assert.isFalse(isSafePath("a\\b"), "interior backslash rejected");
+    assert.isFalse(isSafePath("C:foo.txt"), "drive letter rejected");
+    assert.isFalse(isSafePath(".."), "bare parent dir rejected");
+    assert.isFalse(isSafePath("../escape.txt"), "leading parent traversal rejected");
+    assert.isFalse(isSafePath("a/../b.txt"), "mid parent traversal rejected");
+    assert.isFalse(isSafePath("a/b/.."), "trailing parent traversal rejected");
+    assert.isFalse(isSafePath("bad\0name"), "interior NUL rejected");
+}
+
+@test
+func testIsSafeLinkTargetValidation() {
+    assert.isTrue(isSafeLinkTarget("a/b/link", "../file.txt"), "stays within root");
+    assert.isTrue(isSafeLinkTarget("a/b/link", "../../top.txt"), "reaches root cleanly");
+    assert.isTrue(isSafeLinkTarget("a/link", "sibling.txt"), "sibling target");
+    assert.isTrue(isSafeLinkTarget("a/link", "./sub/file.txt"), "current dir relative");
+
+    assert.isFalse(isSafeLinkTarget("a/link", "../../escape.txt"), "escapes root");
+    assert.isFalse(isSafeLinkTarget("top_link", "../escape.txt"), "escapes from root");
+    assert.isFalse(isSafeLinkTarget("a/link", "/etc/passwd"), "absolute target rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", "\\bad"), "backslash target rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", ""), "empty target rejected");
+    assert.isFalse(isSafeLinkTarget("../bad", "ok.txt"), "unsafe entry path rejected");
+}
+
+@test
+func testWriterReaderRoundTrip() {
+    var w = writerNew();
+    assert.isTrue(w.addDir("docs", 493u32).isOk(), "addDir");
+    assert.isTrue(w.addFile("docs/hello.txt", "hello tar!".bytes(), 420u32).isOk(), "addFile 1");
+
+    // Exact 512-byte payload (no padding bytes needed)
+    var exact = List.new!(u8)();
+    for i in 0usize..512usize { exact.push(cast!(u8)(i % 251usize)); }
+    assert.isTrue(w.addFile("docs/exact512.bin", exact, 420u32).isOk(), "addFile exact 512");
+
+    // Empty file
+    let empty = List.new!(u8)();
+    assert.isTrue(w.addFile("docs/empty.txt", empty, 384u32).isOk(), "addFile empty");
+
+    let archive = w.finish();
+    assert.eqUsize(archive.len() % 512usize, 0usize, "archive 512-byte aligned");
+
+    var r = fromBytes(archive);
+    let entries = assert.isOk!(List!(Entry), Error)(r.readAll(), "readAll");
+    assert.eqUsize(entries.len(), 4usize, "4 entries");
+
+    entries.withRef(0usize, func(e: in Entry) {
+        assert.eqStr(e.name, "docs", "dir name");
+        assert.eqUsize(cast!(usize)(e.typeflag), cast!(usize)(TYPE_DIR), "dir typeflag");
+        assert.eqUsize(cast!(usize)(e.mode), 493usize, "dir mode");
+        assert.eqUsize(cast!(usize)(e.size), 0usize, "dir size");
+    });
+    entries.withRef(1usize, func(e: in Entry) {
+        assert.eqStr(e.name, "docs/hello.txt", "file 1 name");
+        assert.eqUsize(cast!(usize)(e.typeflag), cast!(usize)(TYPE_FILE), "file typeflag");
+        assert.eqUsize(cast!(usize)(e.mode), 420usize, "file mode");
+        assert.eqStr(String.fromUtf8(e.data).orPanic("utf8"), "hello tar!", "file 1 data");
+    });
+    entries.withRef(2usize, func(e: in Entry) {
+        assert.eqStr(e.name, "docs/exact512.bin", "exact512 name");
+        assert.eqUsize(e.data.len(), 512usize, "exact512 len");
+        assert.eqBytes(e.data, exact, "exact512 content");
+    });
+    entries.withRef(3usize, func(e: in Entry) {
+        assert.eqStr(e.name, "docs/empty.txt", "empty name");
+        assert.eqUsize(e.data.len(), 0usize, "empty len");
+    });
+
+    // Empty archive (just end blocks)
+    let empty_tar = writerNew().finish();
+    var r_empty = fromBytes(empty_tar);
+    let none_entry = assert.isOk!(Option!(Entry), Error)(r_empty.nextEntry(), "empty nextEntry");
+    assert.isNone!(Entry)(none_entry, "empty archive yields None");
+}
+
+@test
+func testWriterValidationAndReaderErrors() {
+    var w = writerNew();
+    match w.addFile("../evil.txt", "x".bytes(), 420u32) {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath on addFile"); }
+    }
+    match w.addDir("/abs", 493u32) {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath on addDir"); }
+    }
+    let long_name = strings.repeat("a", 101usize);
+    match w.addFile(long_name, "x".bytes(), 420u32) {
+        Err(Error.NameTooLong) => {}
+        _ => { assert.fail("expected NameTooLong > 100 bytes"); }
+    }
+
+    // Corrupt checksum detection
+    var w2 = writerNew();
+    assert.isTrue(w2.addFile("ok.txt", "payload".bytes(), 420u32).isOk(), "addFile ok");
+    var raw = w2.finish();
+    raw[0usize] = 88u8; // mutate header name without recomputing checksum
+    var r_bad = fromBytes(raw);
+    match r_bad.nextEntry() {
+        Err(Error.ChecksumMismatch) => {}
+        _ => { assert.fail("expected ChecksumMismatch"); }
+    }
+
+    // Truncated header
+    let trunc_hdr: [100]u8 = [1u8; 100];
+    var r_trunc = fromBytes(trunc_hdr);
+    match r_trunc.nextEntry() {
+        Err(Error.Truncated) => {}
+        _ => { assert.fail("expected Truncated on short header"); }
+    }
+
+    // Truncated payload
+    var w3 = writerNew();
+    assert.isTrue(w3.addFile("ok.txt", "payload".bytes(), 420u32).isOk(), "addFile 3");
+    let full = w3.finish();
+    var r_tp = fromBytes(full[0usize..600usize]);
+    match r_tp.nextEntry() {
+        Err(Error.Truncated) => {}
+        _ => { assert.fail("expected Truncated on short payload"); }
+    }
+}
+
+@test
+func testConstantsAndSymlinkRejectionOnRead() {
+    assert.eqUsize(cast!(usize)(TYPE_FILE), 48usize, "TYPE_FILE");
+    assert.eqUsize(cast!(usize)(TYPE_LINK), 49usize, "TYPE_LINK");
+    assert.eqUsize(cast!(usize)(TYPE_SYMLINK), 50usize, "TYPE_SYMLINK");
+    assert.eqUsize(cast!(usize)(TYPE_DIR), 53usize, "TYPE_DIR");
+
+    // Craft a valid-checksum symlink header escaping root (`../etc/passwd`)
+    var hdr: [512]u8 = [0u8; 512];
+    copyBytes(hdr[0usize..100usize], "badlink".bytes());
+    writeOctal(hdr[100usize..108usize], 511u64);
+    writeOctal(hdr[124usize..136usize], 0u64);
+    for i in 148usize..156usize { hdr[i] = 32u8; }
+    hdr[156usize] = TYPE_SYMLINK;
+    copyBytes(hdr[157usize..257usize], "../etc/passwd".bytes());
+    copyBytes(hdr[257usize..263usize], "ustar\0".bytes());
+    let csum = headerChecksum(hdr);
+    writeOctal(hdr[148usize..155usize], csum);
+    hdr[155usize] = 32u8;
+
+    var r = fromBytes(hdr);
+    match r.nextEntry() {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath for escaping symlink"); }
+    }
+}

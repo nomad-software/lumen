@@ -1,0 +1,20 @@
+// Exhaustive unit tests for std.runtime.
+
+import std.testing.assert;
+
+@test
+func testCpuCountOsNameAndArchName() {
+    let cpus = cpuCount();
+    assert.isTrue(cpus >= 1usize, "cpuCount >= 1");
+    assert.isTrue(cpus <= 65536usize, "cpuCount reasonable upper bound");
+
+    let os_n = osName();
+    assert.notEmpty(os_n, "osName non-empty");
+    let valid_os = os_n == "linux" || os_n == "macos" || os_n == "windows" || os_n == "freebsd" || os_n == "unknown";
+    assert.isTrue(valid_os, "osName is recognized");
+
+    let arch_n = archName();
+    assert.notEmpty(arch_n, "archName non-empty");
+    let valid_arch = arch_n == "x86_64" || arch_n == "aarch64" || arch_n == "x86" || arch_n == "arm" || arch_n == "riscv64" || arch_n == "unknown";
+    assert.isTrue(valid_arch, "archName is recognized");
+}

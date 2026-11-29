@@ -1,0 +1,51 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-release-wrap-shift
+// Spec conformance: §3.1 release-build wrapping arithmetic (including unary `-` on signed MIN)
+// and bit-shift masking (`rhs & (bitWidth - 1)`), plus §12 UB-free C11 lowering.
+
+import std.io;
+
+func main() -> i32 {
+    // Signed & unsigned overflow wraps in release builds
+    let i8_max: i8 = 127i8;
+    if i8_max + 1i8 != -128i8 { return 1; }
+    let i8_min: i8 = -128i8;
+    if i8_min - 1i8 != 127i8 { return 2; }
+    if -i8_min != -128i8 { return 3; }
+
+    let i32_min: i32 = -2147483648;
+    if -i32_min != -2147483648 { return 4; }
+    let i64_min: i64 = -9223372036854775808;
+    if -i64_min != -9223372036854775808 { return 5; }
+    let isz_min: isize = -9223372036854775808;
+    if -isz_min != -9223372036854775808 { return 6; }
+
+    let u8_max: u8 = 255u8;
+    if u8_max + 1u8 != 0u8 { return 7; }
+    let u8_zero: u8 = 0u8;
+    if u8_zero - 1u8 != 255u8 { return 8; }
+    let u16_big: u16 = 300u16;
+    if u16_big * 300u16 != 24464u16 { return 9; }
+
+    // Compound assignments wrap in release builds
+    var v: i8 = 127i8;
+    v += 2i8;
+    if v != -127i8 { return 10; }
+
+    // Bit shifts mask rhs & (bitWidth - 1) in release builds
+    let one32: i32 = 1;
+    let s33: i32 = 33;
+    if (one32 << s33) != 2 { return 11; }         // 33 & 31 == 1
+    let sneg1: i32 = -1;
+    if (one32 << sneg1) != -2147483648 { return 12; } // -1 & 31 == 31
+    let one8: u8 = 1u8;
+    let s9: u8 = 9u8;
+    if (one8 << s9) != 2u8 { return 13; }          // 9 & 7 == 1
+    let hi8: u8 = 0x80u8;
+    if (hi8 >> s9) != 0x40u8 { return 14; }        // 9 & 7 == 1
+    let neg32: i32 = -8;
+    if (neg32 >> s33) != -4 { return 15; }         // arithmetic shift, 33 & 31 == 1
+
+    io.printf("ok-release-wrap-shift\n");
+    return 0;
+}

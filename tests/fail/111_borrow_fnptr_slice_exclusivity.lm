@@ -1,0 +1,8 @@
+// EXPECT_ERROR: exclusivity
+func useSlice(xs: in [i32], n: i32) { let _ = xs.len(); let _ = n; }
+func pushAndRet(xs: inout List!(i32)) -> i32 { xs.push(1); return 1; }
+func main() {
+    var xs = List.new!(i32)();
+    let f: func(in [i32], i32) = useSlice;
+    f(xs, pushAndRet(xs));
+}

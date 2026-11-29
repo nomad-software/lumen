@@ -1,0 +1,22 @@
+// Benchmark: sort_stdlib
+// Standard-library in-place sort (`std.algorithm.sort.ascending`) over 500,000 random i64s.
+
+import std.algorithm.sort;
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    let n: usize = 500000usize;
+    var xs = List.withCap!(i64)(n);
+    var seed: u64 = 0x123456789ABCDEF0u64;
+    for _ in 0usize..n {
+        seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64;
+        xs.push(cast!(i64)(seed));
+    }
+
+    let t0 = time.now();
+    sort.ascending!(i64)(xs);
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH sort_stdlib %f %d:%d\n", elapsed_ms, xs[0usize], xs[n - 1usize]);
+}

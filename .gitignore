@@ -1,0 +1,11 @@
+build/
+build-*/
+.lumen/
+*.o
+*.obj
+*.exe
+
+# Default output of `lumen build compiler/src/main.lm` / `lumen build compiler/`
+/compiler/src/main
+/lumen
+/lumen-san

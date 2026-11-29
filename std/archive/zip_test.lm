@@ -1,0 +1,118 @@
+// Exhaustive unit tests for std.archive.zip.
+
+import std.strings;
+import std.testing.assert;
+
+@test
+func testZipStoreAndDeflateRoundTrip() {
+    var w = writerNew();
+    let msg1 = "hello stored zip entry!";
+    let msg2 = strings.repeat("compressible zip payload! ", 40usize);
+    let empty = List.new!(u8)();
+
+    assert.isTrue(w.addFile("plain.txt", msg1.bytes(), false).isOk(), "addFile STORE");
+    assert.isTrue(w.addFile("dir/comp.txt", msg2.bytes(), true).isOk(), "addFile DEFLATE");
+    assert.isTrue(w.addFile("empty.bin", empty, false).isOk(), "addFile empty STORE");
+    assert.isTrue(w.addFile("empty_c.bin", empty, true).isOk(), "addFile empty DEFLATE");
+
+    let zbytes = w.finish();
+    let reader = assert.isOk!(Reader, Error)(parse(zbytes), "parse zip");
+    assert.eqUsize(reader.entries.len(), 4usize, "4 entries");
+
+    let idx1 = assert.isSome!(usize)(reader.find("plain.txt"), "find plain.txt");
+    assert.eqUsize(idx1, 0usize, "plain.txt at 0");
+    let idx2 = assert.isSome!(usize)(reader.find("dir/comp.txt"), "find dir/comp.txt");
+    assert.eqUsize(idx2, 1usize, "dir/comp.txt at 1");
+    assert.isNone!(usize)(reader.find("missing.txt"), "missing returns None");
+
+    reader.entries.withRef(idx1, func(e: in Entry) {
+        assert.eqUsize(cast!(usize)(e.method), cast!(usize)(METHOD_STORE), "METHOD_STORE");
+        assert.eqStr(String.fromUtf8(e.data).orPanic("utf8"), msg1, "plain content");
+    });
+    reader.entries.withRef(idx2, func(e: in Entry) {
+        assert.eqUsize(cast!(usize)(e.method), cast!(usize)(METHOD_DEFLATE), "METHOD_DEFLATE");
+        assert.eqStr(String.fromUtf8(e.data).orPanic("utf8"), msg2, "deflate content");
+    });
+    reader.entries.withRef(2usize, func(e: in Entry) {
+        assert.eqUsize(e.data.len(), 0usize, "empty STORE len");
+    });
+    reader.entries.withRef(3usize, func(e: in Entry) {
+        assert.eqUsize(e.data.len(), 0usize, "empty DEFLATE len");
+    });
+}
+
+@test
+func testZipEmptyArchiveAndConstants() {
+    assert.eqUsize(cast!(usize)(METHOD_STORE), 0usize, "METHOD_STORE == 0");
+    assert.eqUsize(cast!(usize)(METHOD_DEFLATE), 8usize, "METHOD_DEFLATE == 8");
+
+    let empty_zip = writerNew().finish();
+    let r = assert.isOk!(Reader, Error)(parse(empty_zip), "parse empty zip");
+    assert.eqUsize(r.entries.len(), 0usize, "0 entries");
+    assert.isNone!(usize)(r.find("anything"), "find on empty zip");
+}
+
+@test
+func testZipUnsafePathAndInvalidArchiveErrors() {
+    var w = writerNew();
+    match w.addFile("../zipslip.txt", "bad".bytes(), false) {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath for ../"); }
+    }
+    match w.addFile("/abs/path.txt", "bad".bytes(), true) {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath for absolute path"); }
+    }
+
+    // Too short (< 22 bytes)
+    let short_buf: [10]u8 = [0u8; 10];
+    match parse(short_buf) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for short buffer"); }
+    }
+
+    // Missing EOCD signature
+    let junk: [64]u8 = [0xAAu8; 64];
+    match parse(junk) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for junk"); }
+    }
+}
+
+@test
+func testZipCrcMismatchUnsupportedMethodAndCorruptStream() {
+    // 1. CRC mismatch on STORE entry
+    var w1 = writerNew();
+    assert.isTrue(w1.addFile("a.txt", "abcdef".bytes(), false).isOk(), "add a.txt");
+    var z1 = w1.finish();
+    // Payload starts at local header (30) + len("a.txt") (5) = 35
+    z1[35usize] = z1[35usize] ^ 0xFFu8;
+    match parse(z1) {
+        Err(Error.CrcMismatch) => {}
+        _ => { assert.fail("expected CrcMismatch on flipped payload byte"); }
+    }
+
+    // 2. Unsupported compression method (patch central directory method to 99)
+    var w2 = writerNew();
+    assert.isTrue(w2.addFile("b.txt", "hello".bytes(), false).isOk(), "add b.txt");
+    var z2 = w2.finish();
+    // Central directory starts at 30 + 5 + 5 = 40; method is at +10
+    z2[50usize] = 99u8;
+    z2[51usize] = 0u8;
+    match parse(z2) {
+        Err(Error.UnsupportedMethod) => {}
+        _ => { assert.fail("expected UnsupportedMethod"); }
+    }
+
+    // 3. Corrupt DEFLATE stream
+    var w3 = writerNew();
+    assert.isTrue(w3.addFile("c.txt", strings.repeat("abc", 20usize).bytes(), true).isOk(), "add c.txt");
+    var z3 = w3.finish();
+    // Local payload starts at 30 + 5 = 35; corrupt block header bits (btype=3 is invalid in DEFLATE)
+    z3[35usize] = 0x07u8;
+    match parse(z3) {
+        Err(Error.CorruptStream) => {}
+        Err(Error.CrcMismatch) => {}
+        _ => { assert.fail("expected CorruptStream or CrcMismatch on corrupted deflate"); }
+    }
+}

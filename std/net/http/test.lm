@@ -1,0 +1,70 @@
+// Socket-free HTTP handler testing (ResponseRecorder + dispatch).
+
+import std.net.http;
+import std.net.http.{Request, Response, ResponseWriter, Router, Headers, Param, headersNew, responseWriterNew, intoResponse, serve};
+import std.strings;
+
+// In-memory HTTP response recorder for socket-free handler and router testing.
+pub struct ResponseRecorder {
+    writer: ResponseWriter,
+}
+
+// Creates a new `ResponseRecorder` initialized with HTTP status 200 and empty body.
+pub func responseRecorderNew() -> ResponseRecorder {
+    return ResponseRecorder { writer: responseWriterNew() };
+}
+
+// Returns the recorded HTTP status code.
+pub func status(self: in ResponseRecorder) -> u16 {
+    return self.writer.status;
+}
+
+// Returns the recorded response body decoded as UTF-8.
+pub func body(self: in ResponseRecorder) -> String {
+    return String.fromUtf8(self.writer.body).orPanic("recorder body utf8");
+}
+
+// Looks up a recorded response header by case-insensitive `name`.
+pub func header(self: in ResponseRecorder, name: in str) -> Option!(String) {
+    return http.get(self.writer.headers, name);
+}
+
+// Consumes the recorder and returns the underlying `http.Response`.
+pub func response(self: own ResponseRecorder) -> Response {
+    let ResponseRecorder { writer } = self;
+    return writer.intoResponse();
+}
+
+// Builds a synthetic HTTP/1.1 `Request` with `method`, `target` (path + optional `?query`), and `body_bytes`.
+pub func requestWithBody(method: in str, target: in str, body_bytes: in [u8]) -> Request {
+    var path = String.from(target);
+    var query = String.new();
+    let _ = strings.splitOnce(target, "?", func(a: in str, b: in str) {
+        path = String.from(a);
+        query = String.from(b);
+    });
+    var b = List.withCap!(u8)(body_bytes.len());
+    for i in 0usize..body_bytes.len() { b.push(body_bytes[i]); }
+    return Request {
+        method: String.from(method),
+        path: path,
+        query: query,
+        version: String.from("HTTP/1.1"),
+        headers: headersNew(),
+        body: b,
+        params: List.new!(Param)(),
+    };
+}
+
+// Builds a synthetic HTTP/1.1 `Request` with an empty body.
+pub func request(method: in str, target: in str) -> Request {
+    let empty = List.new!(u8)();
+    return requestWithBody(method, target, empty);
+}
+
+// Dispatches `req` through `router` and returns the captured `ResponseRecorder`.
+pub func dispatch(router: in Router, req: inout Request) -> ResponseRecorder {
+    var rec = responseRecorderNew();
+    router.serve(req, rec.writer);
+    return rec;
+}

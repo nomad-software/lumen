@@ -1,0 +1,9 @@
+// EXPECT_ERROR: non-Send
+func main() {
+    let r = Rc.new!(i32)(5);
+    scope {
+        spawn {
+            r.with(func(v: in i32) { let _ = v; });
+        }
+    }
+}

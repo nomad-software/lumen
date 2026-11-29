@@ -1,0 +1,5 @@
+// EXPECT_ERROR: exponent
+func main() {
+    let x = 1e_5;
+    let _ = x;
+}

@@ -1,0 +1,17 @@
+// EXPECT_ERROR: drop
+enum Guard {
+    Active,
+    Idle,
+}
+
+func drop(self: inout Guard) {
+    let _ = self;
+}
+
+func main() {
+    let g = Guard.Active;
+    match g {
+        Active => {}
+        Idle => {}
+    }
+}

@@ -1,0 +1,11 @@
+// EXPECT_ERROR: second-class
+struct Box!(T) {
+    val: T,
+}
+
+func main() {
+    var s = String.from("hello");
+    let w = Box { val: func() { let _ = s.len(); } };
+    dispose(s);
+    w.val();
+}

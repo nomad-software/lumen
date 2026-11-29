@@ -1,0 +1,6 @@
+// EXPECT_ERROR: recursive
+struct Node {
+    val: i32,
+    next: Option!(Node),
+}
+func main() {}

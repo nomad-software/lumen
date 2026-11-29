@@ -1,0 +1,116 @@
+// Unit tests for std.crypto.sha256 (FIPS 180-4 vectors, streaming chunked writes, block boundaries).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+@test
+func test_sha256_fips_vectors() {
+    let empty: [0]u8 = [];
+    assert.eqStr(
+        hashHex(empty),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "SHA-256 empty"
+    );
+
+    assert.eqStr(
+        hashHex("abc".bytes()),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA-256 'abc'"
+    );
+
+    assert.eqStr(
+        hashHex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes()),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "SHA-256 448-bit"
+    );
+
+    assert.eqStr(
+        hashHex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu".bytes()),
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        "SHA-256 896-bit"
+    );
+
+    // hash() matches hex-decoded hashHex()
+    let raw = hash("abc".bytes());
+    assert.eqStr(hex.encode(raw), hashHex("abc".bytes()), "hash matches hashHex");
+}
+
+@test
+func test_sha256_block_boundaries() {
+    let b55: [55]u8 = [0x41u8; 55];
+    assert.eqStr(
+        hashHex(b55),
+        "8963cc0afd622cc7574ac2011f93a3059b3d65548a77542a1559e3d202e6ab00",
+        "SHA-256 55 bytes"
+    );
+
+    let b56: [56]u8 = [0x41u8; 56];
+    assert.eqStr(
+        hashHex(b56),
+        "6ea719cefa4b31862035a7fa606b7cc3602f46231117d135cc7119b3c1412314",
+        "SHA-256 56 bytes"
+    );
+
+    let b63: [63]u8 = [0x41u8; 63];
+    assert.eqStr(
+        hashHex(b63),
+        "1b58d00f5b1fbd2a1884d666a2be33c2fa7463dff32cd60ef200c0f750a6b70f",
+        "SHA-256 63 bytes"
+    );
+
+    let b64: [64]u8 = [0x41u8; 64];
+    assert.eqStr(
+        hashHex(b64),
+        "d53eda7a637c99cc7fb566d96e9fa109bf15c478410a3f5eb4d4c4e26cd081f6",
+        "SHA-256 64 bytes"
+    );
+}
+
+@test
+func test_sha256_streaming_equals_oneshot() {
+    // Build a 1500-byte payload (>23 blocks)
+    var data = List.withCap!(u8)(1500usize);
+    for i in 0usize..1500usize {
+        data.push(cast!(u8)((i * 31usize + 7usize) & 0xFFusize));
+    }
+    let expected = hash(data);
+
+    // 1-byte chunks
+    var st1 = sha256New();
+    for i in 0usize..data.len() {
+        st1.write(data[i..(i + 1usize)]);
+    }
+    assert.eqBytes(st1.finish(), expected, "1-byte streaming matches one-shot");
+
+    // Odd prime chunk size (13 bytes) with interleaved empty writes
+    var st13 = sha256New();
+    let empty: [0]u8 = [];
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        st13.write(empty);
+        var end = pos + 13usize;
+        if end > data.len() { end = data.len(); }
+        st13.write(data[pos..end]);
+        pos = end;
+    }
+    assert.eqBytes(st13.finish(), expected, "13-byte streaming with empty writes matches one-shot");
+
+    // 70-byte chunks (crossing 64-byte block boundaries with non-empty internal buffer)
+    var st70 = sha256New();
+    pos = 0usize;
+    while pos < data.len() {
+        var end = pos + 70usize;
+        if end > data.len() { end = data.len(); }
+        st70.write(data[pos..end]);
+        pos = end;
+    }
+    assert.eqBytes(st70.finish(), expected, "70-byte streaming matches one-shot");
+
+    // Streaming empty input directly
+    var st0 = sha256New();
+    assert.eqStr(
+        hex.encode(st0.finish()),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "streaming empty matches FIPS vector"
+    );
+}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: generic
+export "C" func bad!(T)(x: in T) { let _ = x; }
+func main() {}

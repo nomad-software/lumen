@@ -1,0 +1,12 @@
+import std.alloc.{withFixedBuffer, FixedBufferAllocator, allocator};
+
+func main() {
+    var buf: [256]u8 = [0u8; 256];
+    var escaped: Option!(List!(u64)) = None;
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+        var l = List.newIn!(u64)(fba.allocator());
+        l.push(42u64);
+        escaped = Some(l);
+    });
+    let _ = escaped;
+}

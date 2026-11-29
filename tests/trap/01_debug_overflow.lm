@@ -1,0 +1,5 @@
+func main() -> i32 {
+    let x: i8 = 127i8;
+    let y: i8 = x + 1i8;
+    return cast!(i32)(y);
+}

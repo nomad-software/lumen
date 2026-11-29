@@ -1,0 +1,138 @@
+// Exhaustive unit tests for std.functional.
+
+import std.cmp;
+import std.testing.assert;
+
+struct Item {
+    group: i64,
+    rank: i64,
+}
+
+@test
+func testIdentityPipeAndCompose() {
+    assert.eqI64(identity!(i64)(42i64), 42i64, "identity i64");
+    let s = identity!(String)(String.from("hello"));
+    assert.eqStr(s, "hello", "identity String");
+
+    var dbl = func(x: own i64) -> i64 { return x * 2i64; };
+    assert.eqI64(pipe!(i64, i64)(21i64, dbl), 42i64, "pipe i64");
+
+    var strLen = func(x: own String) -> usize { return x.len(); };
+    assert.eqUsize(pipe!(String, usize)(String.from("lumen"), strLen), 5usize, "pipe String->usize");
+
+    var addOne = func(x: own i64) -> i64 { return x + 1i64; };
+    var sq = func(x: own i64) -> i64 { return x * x; };
+    // compose(x, f, g) == g(f(x)) == (4 + 1)^2 == 25
+    assert.eqI64(compose!(i64, i64, i64)(4i64, addOne, sq), 25i64, "compose (4+1)^2");
+
+    var toLen = func(x: own String) -> i64 { return cast!(i64)(x.len()); };
+    var timesTen = func(n: own i64) -> i64 { return n * 10i64; };
+    assert.eqI64(compose!(String, i64, i64)(String.from("abc"), toLen, timesTen), 30i64, "compose multi-type");
+}
+
+@test
+func testPredicateCombinators() {
+    var isEven = func(x: in i64) -> bool { return (x % 2i64) == 0i64; };
+    var isPos = func(x: in i64) -> bool { return x > 0i64; };
+
+    assert.isFalse(negate!(i64)(4i64, isEven), "negate even");
+    assert.isTrue(negate!(i64)(5i64, isEven), "negate odd");
+
+    assert.isTrue(both!(i64)(4i64, isEven, isPos), "both T,T");
+    assert.isFalse(both!(i64)(-4i64, isEven, isPos), "both T,F");
+    assert.isFalse(both!(i64)(3i64, isEven, isPos), "both F,T");
+    assert.isFalse(both!(i64)(-3i64, isEven, isPos), "both F,F");
+
+    assert.isTrue(either!(i64)(4i64, isEven, isPos), "either T,T");
+    assert.isTrue(either!(i64)(-4i64, isEven, isPos), "either T,F");
+    assert.isTrue(either!(i64)(3i64, isEven, isPos), "either F,T");
+    assert.isFalse(either!(i64)(-3i64, isEven, isPos), "either F,F");
+
+    // Short-circuit verification using inline capturing closures
+    var calls: i64 = 0i64;
+    var alwaysFalse = func(x: in i64) -> bool { let _ = x; return false; };
+    var alwaysTrue = func(x: in i64) -> bool { let _ = x; return true; };
+    assert.isFalse(both!(i64)(1i64, alwaysFalse, func(x: in i64) -> bool { let _ = x; calls += 1i64; return true; }), "both short-circuit");
+    assert.eqI64(calls, 0i64, "both did not evaluate p2");
+    assert.isTrue(either!(i64)(1i64, alwaysTrue, func(x: in i64) -> bool { let _ = x; calls += 1i64; return true; }), "either short-circuit");
+    assert.eqI64(calls, 0i64, "either did not evaluate p2");
+}
+
+@test
+func testComparatorCombinators() {
+    var cmpI64 = func(a: in i64, b: in i64) -> Ordering { return cmp.ofI64(a, b); };
+    assert.isTrue(cmp.isGreater(reverseCmp!(i64)(1i64, 5i64, cmpI64)), "reverseCmp < becomes >");
+    assert.isTrue(cmp.isLess(reverseCmp!(i64)(5i64, 1i64, cmpI64)), "reverseCmp > becomes <");
+    assert.isTrue(cmp.isEqual(reverseCmp!(i64)(3i64, 3i64, cmpI64)), "reverseCmp == stays ==");
+
+    var keyGroup = func(it: in Item) -> i64 { return it.group; };
+    let a = Item { group: 1i64, rank: 20i64 };
+    let b = Item { group: 2i64, rank: 5i64 };
+    let c = Item { group: 1i64, rank: 10i64 };
+    assert.isTrue(cmp.isLess(byKey!(Item, i64)(a, b, keyGroup, cmpI64)), "byKey 1 < 2");
+    assert.isTrue(cmp.isGreater(byKey!(Item, i64)(b, a, keyGroup, cmpI64)), "byKey 2 > 1");
+    assert.isTrue(cmp.isEqual(byKey!(Item, i64)(a, c, keyGroup, cmpI64)), "byKey 1 == 1");
+
+    var byGroup = func(x: in Item, y: in Item) -> Ordering { return cmp.ofI64(x.group, y.group); };
+    var byRank = func(x: in Item, y: in Item) -> Ordering { return cmp.ofI64(x.rank, y.rank); };
+    assert.isTrue(cmp.isLess(thenBy!(Item)(a, b, byGroup, byRank)), "thenBy primary wins");
+    assert.isTrue(cmp.isGreater(thenBy!(Item)(a, c, byGroup, byRank)), "thenBy tie-break >");
+    assert.isTrue(cmp.isLess(thenBy!(Item)(c, a, byGroup, byRank)), "thenBy tie-break <");
+    assert.isTrue(cmp.isEqual(thenBy!(Item)(a, a, byGroup, byRank)), "thenBy equal");
+}
+
+@test
+func testMemoizerPrimitivesAndStrings() {
+    var memo = memoizerNew!(i64, i64)();
+    assert.eqUsize(memo.len(), 0usize, "memo initial len");
+
+    var compute_count: i64 = 0i64;
+    let v5a = memo.getOrCompute(5i64, func(k: in i64) -> i64 { compute_count += 1i64; return k * k; });
+    assert.eqI64(v5a, 25i64, "memo miss 5");
+    assert.eqI64(compute_count, 1i64, "computed once");
+    assert.eqUsize(memo.len(), 1usize, "memo len 1");
+
+    let v5b = memo.getOrCompute(5i64, func(k: in i64) -> i64 { compute_count += 1i64; return k * k; });
+    assert.eqI64(v5b, 25i64, "memo hit 5");
+    assert.eqI64(compute_count, 1i64, "not recomputed on hit");
+    assert.eqUsize(memo.len(), 1usize, "memo len still 1");
+
+    let v9 = memo.getOrCompute(9i64, func(k: in i64) -> i64 { compute_count += 1i64; return k * k; });
+    assert.eqI64(v9, 81i64, "memo miss 9");
+    assert.eqI64(compute_count, 2i64, "computed twice");
+    assert.eqUsize(memo.len(), 2usize, "memo len 2");
+
+    memo.clear();
+    assert.eqUsize(memo.len(), 0usize, "memo len 0 after clear");
+    let v5c = memo.getOrCompute(5i64, func(k: in i64) -> i64 { compute_count += 1i64; return k * k; });
+    assert.eqI64(v5c, 25i64, "memo recomputes after clear");
+    assert.eqI64(compute_count, 3i64, "recomputed after clear");
+
+    // Move-type keys & values (String -> String)
+    var smemo = memoizerNew!(String, String)();
+    var scount: i64 = 0i64;
+
+    let g1 = smemo.getOrCompute(String.from("alice"), func(name: in String) -> String {
+        scount += 1i64;
+        var out = String.from("hi:");
+        out.pushStr(name);
+        return out;
+    });
+    assert.eqStr(g1, "hi:alice", "smemo miss");
+    let g2 = smemo.getOrCompute(String.from("alice"), func(name: in String) -> String {
+        scount += 1i64;
+        var out = String.from("hi:");
+        out.pushStr(name);
+        return out;
+    });
+    assert.eqStr(g2, "hi:alice", "smemo hit");
+    assert.eqI64(scount, 1i64, "smemo computed once");
+    let g3 = smemo.getOrCompute(String.from("bob"), func(name: in String) -> String {
+        scount += 1i64;
+        var out = String.from("hi:");
+        out.pushStr(name);
+        return out;
+    });
+    assert.eqStr(g3, "hi:bob", "smemo second key");
+    assert.eqUsize(smemo.len(), 2usize, "smemo len 2");
+}

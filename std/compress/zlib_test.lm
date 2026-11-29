@@ -1,0 +1,98 @@
+// Exhaustive unit tests for std.compress.zlib.
+
+import std.testing.assert;
+
+func isInvalidHeader(e: Error) -> bool {
+    return match e { InvalidHeader => true, _ => false };
+}
+func isUnsupportedPresetDict(e: Error) -> bool {
+    return match e { UnsupportedPresetDict => true, _ => false };
+}
+func isCorruptStream(e: Error) -> bool {
+    return match e { CorruptStream => true, _ => false };
+}
+func isChecksumMismatch(e: Error) -> bool {
+    return match e { ChecksumMismatch => true, _ => false };
+}
+
+func makePseudoRandom(n: usize) -> List!(u8) {
+    var out = List.withCap!(u8)(n);
+    var state: u32 = 0xDEADBEEFu32;
+    for _ in 0usize..n {
+        state = state *% 1664525u32 +% 1013904223u32;
+        out.push(cast!(u8)((state >> 24u32) & 0xFFu32));
+    }
+    return out;
+}
+
+func pushStrBytes(dst: inout List!(u8), s: in str) {
+    let n = s.len();
+    for i in 0usize..n { dst.push(s.bytes()[i]); }
+}
+
+@test
+func testRoundTripsEmptySmallRepeatedAndRandom() {
+    // Empty
+    let empty: [0]u8 = [];
+    let z_empty = compress(empty);
+    assert.isTrue(z_empty[0usize] == 0x78u8 && z_empty[1usize] == 0x9Cu8, "zlib header");
+    assert.eqBytes(assert.isOk(decompress(z_empty), "decomp empty"), empty, "empty rt");
+
+    // Small
+    assert.eqBytes(assert.isOk(decompress(compress("hello zlib world!".bytes())), "decomp small"), "hello zlib world!".bytes(), "small rt");
+
+    // Highly compressible repeated text
+    var rep = List.new!(u8)();
+    for _ in 0usize..100usize {
+        pushStrBytes(rep, "zlib RFC 1950 compression roundtrip! ");
+    }
+    let z_rep = compress(rep);
+    assert.lt(cast!(i64)(z_rep.len()), cast!(i64)(rep.len() / 5usize), "zlib ratio");
+    assert.eqBytes(assert.isOk(decompress(z_rep), "decomp rep"), rep, "rep rt");
+
+    // Incompressible pseudo-random bytes
+    let rnd = makePseudoRandom(2048usize);
+    assert.eqBytes(assert.isOk(decompress(compress(rnd)), "decomp rnd"), rnd, "rnd rt");
+}
+
+@test
+func testHeaderAndCorruptionErrors() {
+    let base = compress("zlib error checking payload".bytes());
+
+    // Too short (< 6 bytes)
+    let short_buf: [5]u8 = [0x78u8, 0x9Cu8, 0x03u8, 0x00u8, 0x00u8];
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(short_buf), "too short")), "too short");
+
+    // Invalid CM != 8 (e.g. 0x79, with valid FCHECK mod 31: 0x7900 % 31 = 15 -> flg = 16 -> 0x7910 % 31 == 0)
+    var bad_cm = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_cm.push(base[i]); }
+    bad_cm[0usize] = 0x79u8;
+    bad_cm[1usize] = 0x10u8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_cm), "bad cm")), "bad cm");
+
+    // Invalid FCHECK ((CMF << 8 | FLG) % 31 != 0)
+    var bad_fcheck = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_fcheck.push(base[i]); }
+    bad_fcheck[1usize] = 0x9Du8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_fcheck), "bad fcheck")), "bad fcheck");
+
+    // FDICT set (0x78 0xBB -> 0x78BB = 30907; 30907 % 31 == 0 and 0xBB & 0x20 != 0)
+    var fdict = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { fdict.push(base[i]); }
+    fdict[0usize] = 0x78u8;
+    fdict[1usize] = 0xBBu8;
+    assert.isTrue(isUnsupportedPresetDict(assert.isErr(decompress(fdict), "fdict")), "fdict");
+
+    // Corrupt DEFLATE payload
+    var bad_body = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_body.push(base[i]); }
+    bad_body[2usize] = 0x07u8;
+    assert.isTrue(isCorruptStream(assert.isErr(decompress(bad_body), "corrupt body")), "corrupt body");
+
+    // Adler-32 checksum mismatch
+    var bad_adler = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_adler.push(base[i]); }
+    let last = bad_adler.len() - 1usize;
+    bad_adler[last] = bad_adler[last] ^ 0x01u8;
+    assert.isTrue(isChecksumMismatch(assert.isErr(decompress(bad_adler), "adler mismatch")), "adler mismatch");
+}

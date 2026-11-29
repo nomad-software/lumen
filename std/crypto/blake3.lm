@@ -1,0 +1,232 @@
+// BLAKE3 cryptographic hash and extendable-output function (XOF).
+
+import std.encoding.hex;
+
+const CHUNK_START: u32 = 1u32;
+const CHUNK_END: u32 = 2u32;
+const PARENT: u32 = 4u32;
+const ROOT: u32 = 8u32;
+
+func iv() -> [8]u32 {
+    return [
+        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+    ];
+}
+
+func rotr32(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32u32 - n)); }
+
+func g(s: inout [16]u32, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    s[a] = s[a] +% s[b] +% mx;
+    s[d] = rotr32(s[d] ^ s[a], 16u32);
+    s[c] = s[c] +% s[d];
+    s[b] = rotr32(s[b] ^ s[c], 12u32);
+    s[a] = s[a] +% s[b] +% my;
+    s[d] = rotr32(s[d] ^ s[a], 8u32);
+    s[c] = s[c] +% s[d];
+    s[b] = rotr32(s[b] ^ s[c], 7u32);
+}
+
+func permute(m: inout [16]u32) {
+    let p: [16]usize = [2usize, 6usize, 3usize, 10usize, 7usize, 0usize, 4usize, 13usize,
+                        1usize, 11usize, 12usize, 5usize, 9usize, 14usize, 15usize, 8usize];
+    var nxt: [16]u32 = [0u32; 16];
+    for i in 0usize..16usize { nxt[i] = m[p[i]]; }
+    m = nxt;
+}
+
+func compress(cv: [8]u32, block_words: [16]u32, counter: u64, block_len: u32, flags: u32) -> [16]u32 {
+    let init = iv();
+    var s: [16]u32 = [
+        cv[0usize], cv[1usize], cv[2usize], cv[3usize],
+        cv[4usize], cv[5usize], cv[6usize], cv[7usize],
+        init[0usize], init[1usize], init[2usize], init[3usize],
+        cast!(u32)(counter & 0xFFFFFFFFu64),
+        cast!(u32)(counter >> 32u64),
+        block_len,
+        flags,
+    ];
+    var m = block_words;
+    for r in 0usize..7usize {
+        g(s, 0usize, 4usize, 8usize, 12usize, m[0usize], m[1usize]);
+        g(s, 1usize, 5usize, 9usize, 13usize, m[2usize], m[3usize]);
+        g(s, 2usize, 6usize, 10usize, 14usize, m[4usize], m[5usize]);
+        g(s, 3usize, 7usize, 11usize, 15usize, m[6usize], m[7usize]);
+        g(s, 0usize, 5usize, 10usize, 15usize, m[8usize], m[9usize]);
+        g(s, 1usize, 6usize, 11usize, 12usize, m[10usize], m[11usize]);
+        g(s, 2usize, 7usize, 8usize, 13usize, m[12usize], m[13usize]);
+        g(s, 3usize, 4usize, 9usize, 14usize, m[14usize], m[15usize]);
+        if r < 6usize { permute(m); }
+    }
+    for i in 0usize..8usize {
+        s[i] = s[i] ^ s[i + 8usize];
+        s[i + 8usize] = s[i + 8usize] ^ cv[i];
+    }
+    return s;
+}
+
+func wordsFromBlock(blk: in [u8]) -> [16]u32 {
+    var w: [16]u32 = [0u32; 16];
+    for i in 0usize..16usize {
+        let j = i * 4usize;
+        w[i] = cast!(u32)(blk[j]) |
+               (cast!(u32)(blk[j + 1usize]) << 8u32) |
+               (cast!(u32)(blk[j + 2usize]) << 16u32) |
+               (cast!(u32)(blk[j + 3usize]) << 24u32);
+    }
+    return w;
+}
+
+func first8(s: [16]u32) -> [8]u32 {
+    return [s[0usize], s[1usize], s[2usize], s[3usize], s[4usize], s[5usize], s[6usize], s[7usize]];
+}
+
+struct Output {
+    input_cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+func outputCv(o: Output) -> [8]u32 {
+    return first8(compress(o.input_cv, o.block_words, o.counter, o.block_len, o.flags));
+}
+
+func parentOutput(left: [8]u32, right: [8]u32) -> Output {
+    var bw: [16]u32 = [0u32; 16];
+    for i in 0usize..8usize { bw[i] = left[i]; bw[i + 8usize] = right[i]; }
+    return Output { input_cv: iv(), block_words: bw, counter: 0u64, block_len: 64u32, flags: PARENT };
+}
+
+// Streaming BLAKE3 Merkle-tree hash state supporting arbitrary-length input and XOF output.
+pub struct Blake3 {
+    cv: [8]u32,
+    chunk_counter: u64,
+    block: [64]u8,
+    block_len: usize,
+    blocks_compressed: u8,
+    cv_stack: List!([8]u32),
+}
+
+// Creates a new BLAKE3 hasher in standard hashing mode.
+pub func blake3New() -> Blake3 {
+    return Blake3 {
+        cv: iv(),
+        chunk_counter: 0u64,
+        block: [0u8; 64],
+        block_len: 0usize,
+        blocks_compressed: 0u8,
+        cv_stack: List.new!([8]u32)(),
+    };
+}
+
+func chunkOutput(self: in Blake3) -> Output {
+    var padded = self.block;
+    for i in self.block_len..64usize { padded[i] = 0u8; }
+    var fl = CHUNK_END;
+    if self.blocks_compressed == 0u8 { fl = fl | CHUNK_START; }
+    return Output {
+        input_cv: self.cv,
+        block_words: wordsFromBlock(padded),
+        counter: self.chunk_counter,
+        block_len: cast!(u32)(self.block_len),
+        flags: fl,
+    };
+}
+
+func pushChunkCv(self: inout Blake3, new_cv_in: [8]u32, total_chunks_in: u64) {
+    var new_cv = new_cv_in;
+    var total_chunks = total_chunks_in;
+    while (total_chunks & 1u64) == 0u64 {
+        match self.cv_stack.pop() {
+            Some(left) => { new_cv = outputCv(parentOutput(left, new_cv)); }
+            None => { break; }
+        }
+        total_chunks = total_chunks >> 1u64;
+    }
+    self.cv_stack.push(new_cv);
+}
+
+// Feeds `data` into the BLAKE3 hasher; may be called repeatedly with arbitrary chunk sizes.
+pub func write(self: inout Blake3, data: in [u8]) {
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        if self.block_len == 64usize && self.blocks_compressed == 15u8 {
+            let chunk_cv = outputCv(chunkOutput(self));
+            let total = self.chunk_counter + 1u64;
+            pushChunkCv(self, chunk_cv, total);
+            self.cv = iv();
+            self.chunk_counter = total;
+            self.block_len = 0usize;
+            self.blocks_compressed = 0u8;
+        }
+        if self.block_len == 64usize {
+            var fl: u32 = 0u32;
+            if self.blocks_compressed == 0u8 { fl = CHUNK_START; }
+            self.cv = first8(compress(self.cv, wordsFromBlock(self.block), self.chunk_counter, 64u32, fl));
+            self.blocks_compressed += 1u8;
+            self.block_len = 0usize;
+        }
+        let take = 64usize - self.block_len;
+        var n = data.len() - pos;
+        if take < n { n = take; }
+        for i in 0usize..n {
+            self.block[self.block_len + i] = data[pos + i];
+        }
+        self.block_len += n;
+        pos += n;
+    }
+}
+
+func rootOutput(self: in Blake3) -> Output {
+    var out = chunkOutput(self);
+    var i = self.cv_stack.len();
+    while i > 0usize {
+        i -= 1usize;
+        out = parentOutput(self.cv_stack[i], outputCv(out));
+    }
+    return out;
+}
+
+// Finalizes the BLAKE3 tree without mutating `self` and fills `dst` with extendable-output (XOF) bytes.
+pub func finishXof(self: in Blake3, dst: inout [u8]) {
+    let ro = rootOutput(self);
+    var blk_ctr: u64 = 0u64;
+    var pos: usize = 0usize;
+    while pos < dst.len() {
+        let words = compress(ro.input_cv, ro.block_words, blk_ctr, ro.block_len, ro.flags | ROOT);
+        var buf: [64]u8 = [0u8; 64];
+        for i in 0usize..16usize {
+            buf[i * 4usize] = cast!(u8)(words[i] & 0xFFu32);
+            buf[i * 4usize + 1usize] = cast!(u8)((words[i] >> 8u32) & 0xFFu32);
+            buf[i * 4usize + 2usize] = cast!(u8)((words[i] >> 16u32) & 0xFFu32);
+            buf[i * 4usize + 3usize] = cast!(u8)((words[i] >> 24u32) & 0xFFu32);
+        }
+        var n = dst.len() - pos;
+        if n > 64usize { n = 64usize; }
+        for i in 0usize..n { dst[pos + i] = buf[i]; }
+        pos += n;
+        blk_ctr += 1u64;
+    }
+}
+
+// Finalizes the BLAKE3 tree without mutating `self` and returns the standard 32-byte digest.
+pub func finish(self: in Blake3) -> [32]u8 {
+    var out: [32]u8 = [0u8; 32];
+    self.finishXof(out);
+    return out;
+}
+
+// Computes the 32-byte BLAKE3 digest of `data` in one shot.
+pub func hash(data: in [u8]) -> [32]u8 {
+    var st = blake3New();
+    st.write(data);
+    return st.finish();
+}
+
+// Computes the BLAKE3 digest of `data` and returns it as a 64-character lowercase hexadecimal string.
+pub func hashHex(data: in [u8]) -> String {
+    let d = hash(data);
+    return hex.encode(d);
+}

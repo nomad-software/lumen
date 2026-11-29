@@ -1,0 +1,296 @@
+// Buffered I/O wrappers: BufReader, BufWriter, and LineScanner.
+
+import std.io;
+import std.io.{Reader, Writer, Flusher, Error, writeAll};
+
+// Buffered reader wrapper that reduces underlying read calls and adds byte/line helpers.
+pub struct BufReader!(R: Reader) {
+    inner: R,
+    buf: List!(u8),
+    pos: usize,
+    filled: usize,
+}
+
+// Wraps `r` in a `BufReader` with the default 4096-byte buffer capacity.
+pub func bufReaderNew!(R: Reader)(r: own R) -> BufReader!(R) {
+    return bufReaderWithCap!(R)(r, 4096usize);
+}
+
+// Wraps `r` in a `BufReader` with buffer capacity `cap` (defaults to 64 bytes if `cap == 0`).
+pub func bufReaderWithCap!(R: Reader)(r: own R, cap: usize) -> BufReader!(R) {
+    var c = cap;
+    if c == 0usize { c = 64usize; }
+    var b = List.withCap!(u8)(c);
+    for _ in 0usize..c { b.push(0u8); }
+    return BufReader!(R) { inner: r, buf: b, pos: 0usize, filled: 0usize };
+}
+
+// Returns the number of unread bytes currently held in the internal buffer.
+pub func buffered!(R: Reader)(self: in BufReader!(R)) -> usize {
+    return self.filled - self.pos;
+}
+
+func fillBuf!(R: Reader)(self: inout BufReader!(R)) -> Result!(usize, Error) {
+    if self.pos < self.filled {
+        return Ok(self.filled - self.pos);
+    }
+    self.pos = 0usize;
+    let n = self.inner.read(self.buf)?;
+    self.filled = n;
+    return Ok(n);
+}
+
+// Reads up to `dst.len()` bytes from the buffer, refilling from the inner reader if empty.
+pub func read!(R: Reader)(self: inout BufReader!(R), dst: inout [u8]) -> Result!(usize, Error) {
+    let avail = fillBuf!(R)(self)?;
+    if avail == 0usize { return Ok(0usize); }
+    var n = dst.len();
+    if avail < n { n = avail; }
+    for i in 0usize..n {
+        dst[i] = self.buf[self.pos + i];
+    }
+    self.pos += n;
+    return Ok(n);
+}
+
+// Reads and consumes the next single byte, returning `Ok(None)` at EOF.
+pub func readByte!(R: Reader)(self: inout BufReader!(R)) -> Result!(Option!(u8), Error) {
+    let avail = fillBuf!(R)(self)?;
+    if avail == 0usize { return Ok(None); }
+    let b = self.buf[self.pos];
+    self.pos += 1usize;
+    return Ok(Some(b));
+}
+
+// Peeks at the next byte without consuming it, returning `Ok(None)` at EOF.
+pub func peekByte!(R: Reader)(self: inout BufReader!(R)) -> Result!(Option!(u8), Error) {
+    let avail = fillBuf!(R)(self)?;
+    if avail == 0usize { return Ok(None); }
+    return Ok(Some(self.buf[self.pos]));
+}
+
+// Discards up to `count` bytes from the reader, returning the actual number of bytes skipped.
+pub func skip!(R: Reader)(self: inout BufReader!(R), count: usize) -> Result!(usize, Error) {
+    var skipped: usize = 0usize;
+    while skipped < count {
+        let avail = fillBuf!(R)(self)?;
+        if avail == 0usize { break; }
+        var step = count - skipped;
+        if avail < step { step = avail; }
+        self.pos += step;
+        skipped += step;
+    }
+    return Ok(skipped);
+}
+
+// Reads bytes up to and including `delim` (or until EOF).
+// Returns `Ok(None)` if EOF is reached before any byte is read.
+pub func readUntil!(R: Reader)(self: inout BufReader!(R), delim: u8) -> Result!(Option!(List!(u8)), Error) {
+    var out = List.new!(u8)();
+    while true {
+        let avail = fillBuf!(R)(self)?;
+        if avail == 0usize {
+            if out.len() == 0usize { return Ok(None); }
+            return Ok(Some(out));
+        }
+        while self.pos < self.filled {
+            let b = self.buf[self.pos];
+            self.pos += 1usize;
+            out.push(b);
+            if b == delim {
+                return Ok(Some(out));
+            }
+        }
+    }
+    return Ok(None);
+}
+
+// Reads the next UTF-8 line, stripping trailing `'\n'` and optional `'\r'`.
+// Returns `Ok(None)` on EOF, or `Err(Error.InvalidInput)` on invalid UTF-8.
+pub func readLine!(R: Reader)(self: inout BufReader!(R)) -> Result!(Option!(String), Error) {
+    match self.readUntil(10u8)? {
+        None => { return Ok(None); }
+        Some(raw) => {
+            var end = raw.len();
+            if end > 0usize && raw[end - 1usize] == 10u8 { end -= 1usize; }
+            if end > 0usize && raw[end - 1usize] == 13u8 { end -= 1usize; }
+            match String.fromUtf8(raw[0usize..end]) {
+                Ok(s) => { return Ok(Some(s)); }
+                Err(_) => { return Err(Error.InvalidInput); }
+            }
+        }
+    }
+}
+
+impl!(R: Reader) Reader for BufReader!(R);
+
+// --- BufWriter ---
+
+// Buffered writer wrapper that batches small writes before flushing to the underlying `Writer`.
+pub struct BufWriter!(W: Writer) {
+    inner: W,
+    buf: List!(u8),
+    cap: usize,
+}
+
+// Wraps `w` in a `BufWriter` with the default 4096-byte buffer capacity.
+pub func bufWriterNew!(W: Writer)(w: own W) -> BufWriter!(W) {
+    return bufWriterWithCap!(W)(w, 4096usize);
+}
+
+// Wraps `w` in a `BufWriter` with buffer capacity `cap` (defaults to 64 bytes if `cap == 0`).
+pub func bufWriterWithCap!(W: Writer)(w: own W, cap: usize) -> BufWriter!(W) {
+    var c = cap;
+    if c == 0usize { c = 64usize; }
+    return BufWriter!(W) { inner: w, buf: List.withCap!(u8)(c), cap: c };
+}
+
+// Returns the number of unflushed bytes currently stored in the internal buffer.
+pub func buffered!(W: Writer)(self: in BufWriter!(W)) -> usize {
+    return self.buf.len();
+}
+
+// Returns the remaining free byte capacity in the internal buffer before a flush is needed.
+pub func available!(W: Writer)(self: in BufWriter!(W)) -> usize {
+    if self.buf.len() >= self.cap { return 0usize; }
+    return self.cap - self.buf.len();
+}
+
+// Writes all buffered bytes to the inner writer and clears the buffer.
+pub func flush!(W: Writer)(self: inout BufWriter!(W)) -> Result!(void, Error) {
+    if self.buf.len() > 0usize {
+        writeAll!(W)(self.inner, self.buf)?;
+        self.buf.clear();
+    }
+    return Ok(());
+}
+
+// Buffers `data`, flushing first if it does not fit and writing directly when `data.len() >= cap`.
+pub func write!(W: Writer)(self: inout BufWriter!(W), data: in [u8]) -> Result!(usize, Error) {
+    if data.len() > self.available() {
+        self.flush()?;
+    }
+    if data.len() >= self.cap {
+        writeAll!(W)(self.inner, data)?;
+        return Ok(data.len());
+    }
+    for i in 0usize..data.len() {
+        self.buf.push(data[i]);
+    }
+    return Ok(data.len());
+}
+
+// Writes a single byte `b` to the buffered writer.
+pub func writeByte!(W: Writer)(self: inout BufWriter!(W), b: u8) -> Result!(void, Error) {
+    var arr: [1]u8 = [b];
+    let _ = self.write(arr)?;
+    return Ok(());
+}
+
+// Writes the UTF-8 bytes of `s` to the buffered writer.
+pub func writeStr!(W: Writer)(self: inout BufWriter!(W), s: in str) -> Result!(void, Error) {
+    let _ = self.write(s.bytes())?;
+    return Ok(());
+}
+
+impl!(W: Writer) Writer for BufWriter!(W);
+impl!(W: Writer) Flusher for BufWriter!(W);
+
+// --- LineScanner ---
+
+// Streaming token scanner over a `Reader` supporting bounded line, delimiter, and word scanning.
+pub struct LineScanner!(R: Reader) {
+    reader: BufReader!(R),
+    max_line_bytes: usize,
+}
+
+// Constructs a `LineScanner` wrapping `r` with a default 65536-byte maximum token size.
+pub func lineScannerNew!(R: Reader)(r: own R) -> LineScanner!(R) {
+    return LineScanner!(R) {
+        reader: bufReaderNew!(R)(r),
+        max_line_bytes: 65536usize,
+    };
+}
+
+// Sets the maximum number of bytes allowed per scanned token before returning `Error.InvalidInput`.
+pub func setMaxLineBytes!(R: Reader)(self: inout LineScanner!(R), limit: usize) {
+    self.max_line_bytes = limit;
+}
+
+// Scans the next UTF-8 token terminated by `delim` (not included) or EOF.
+// Returns `Ok(None)` at EOF, or `Err(Error.InvalidInput)` if the token exceeds `max_line_bytes` or is invalid UTF-8.
+pub func nextUntil!(R: Reader)(self: inout LineScanner!(R), delim: u8) -> Result!(Option!(String), Error) {
+    var out = List.new!(u8)();
+    while true {
+        match self.reader.readByte()? {
+            None => {
+                if out.len() == 0usize { return Ok(None); }
+                break;
+            }
+            Some(b) => {
+                if b == delim { break; }
+                if out.len() >= self.max_line_bytes {
+                    return Err(Error.InvalidInput);
+                }
+                out.push(b);
+            }
+        }
+    }
+    match String.fromUtf8(out[0usize..out.len()]) {
+        Ok(s) => { return Ok(Some(s)); }
+        Err(_) => { return Err(Error.InvalidInput); }
+    }
+}
+
+// Scans the next UTF-8 line, stripping trailing `'\n'` and optional `'\r'`.
+// Returns `Ok(None)` at EOF, or `Err(Error.InvalidInput)` on overflow or invalid UTF-8.
+pub func nextLine!(R: Reader)(self: inout LineScanner!(R)) -> Result!(Option!(String), Error) {
+    match self.nextUntil(10u8)? {
+        None => { return Ok(None); }
+        Some(s) => {
+            if s.len() > 0usize {
+                let n = s.len();
+                if endsWithCr(s.bytes()) {
+                    return Ok(Some(String.from(s[0usize..n - 1usize])));
+                }
+            }
+            return Ok(Some(s));
+        }
+    }
+}
+
+func endsWithCr(bs: in [u8]) -> bool {
+    return bs.len() > 0usize && bs[bs.len() - 1usize] == 13u8;
+}
+
+func isWs(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+}
+
+// Scans the next ASCII whitespace-delimited UTF-8 word, skipping leading spaces, tabs, CR, and LF.
+// Returns `Ok(None)` at EOF, or `Err(Error.InvalidInput)` if the word exceeds `max_line_bytes` or is invalid UTF-8.
+pub func nextWord!(R: Reader)(self: inout LineScanner!(R)) -> Result!(Option!(String), Error) {
+    var out = List.new!(u8)();
+    while true {
+        match self.reader.readByte()? {
+            None => {
+                if out.len() == 0usize { return Ok(None); }
+                break;
+            }
+            Some(b) => {
+                if isWs(b) {
+                    if out.len() > 0usize { break; }
+                    continue;
+                }
+                if out.len() >= self.max_line_bytes {
+                    return Err(Error.InvalidInput);
+                }
+                out.push(b);
+            }
+        }
+    }
+    match String.fromUtf8(out[0usize..out.len()]) {
+        Ok(s) => { return Ok(Some(s)); }
+        Err(_) => { return Err(Error.InvalidInput); }
+    }
+}

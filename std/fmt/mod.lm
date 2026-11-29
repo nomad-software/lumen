@@ -1,0 +1,183 @@
+// Text formatting into fmt.Writer, buffers, or String.
+// Note: `Error`, `Writer`, `Format`, and compile-time-checked `fprintf`/`sprintf`/`bprintf`
+// are compiler-integrated in this module.
+
+extern "C" {
+    func lm_rt_fmt_f64(v: f64, out: inout String);
+}
+
+// Formats a boolean as the static string `"true"` or `"false"`.
+pub func boolStr(v: bool) -> str {
+    if v { return "true"; }
+    return "false";
+}
+
+// Formats an unsigned 64-bit integer in base 10 into `dst`, returning the number of bytes written.
+// Returns `Err(Error.BufferTooSmall)` if `dst` cannot hold the formatted digits.
+pub func u64Into(v: u64, dst: inout [u8]) -> Result!(usize, Error) {
+    var tmp: [24]u8 = [0u8; 24];
+    var n: usize = 0usize;
+    var x = v;
+    if x == 0u64 {
+        tmp[0usize] = 48u8;
+        n = 1usize;
+    } else {
+        while x > 0u64 {
+            tmp[n] = cast!(u8)(48u64 + (x % 10u64));
+            x = x / 10u64;
+            n += 1usize;
+        }
+    }
+    if n > dst.len() { return Err(Error.BufferTooSmall); }
+    for i in 0usize..n {
+        dst[i] = tmp[n - 1usize - i];
+    }
+    return Ok(n);
+}
+
+// Formats a signed 64-bit integer in base 10 into `dst`, returning the number of bytes written.
+// Handles `i64` minimum (`-9223372036854775808`) without overflow; returns `Err(Error.BufferTooSmall)`
+// if `dst` is too small.
+pub func i64Into(v: i64, dst: inout [u8]) -> Result!(usize, Error) {
+    if v < 0i64 {
+        if dst.len() == 0usize { return Err(Error.BufferTooSmall); }
+        dst[0usize] = 45u8;
+        var mag: u64 = 0u64;
+        if v == -9223372036854775807i64 - 1i64 {
+            mag = 9223372036854775808u64;
+        } else {
+            mag = cast!(u64)(-v);
+        }
+        var rest: [24]u8 = [0u8; 24];
+        let n = u64Into(mag, rest)?;
+        if 1usize + n > dst.len() { return Err(Error.BufferTooSmall); }
+        for i in 0usize..n {
+            dst[1usize + i] = rest[i];
+        }
+        return Ok(1usize + n);
+    }
+    return u64Into(cast!(u64)(v), dst);
+}
+
+// Formats an `f64` value into a newly allocated `String`.
+pub func f64Str(v: f64) -> String {
+    var out = String.new();
+    unsafe(lm_rt_fmt_f64(v, out));
+    return out;
+}
+
+func copyBytesInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if bs.len() > dst.len() { return Err(Error.BufferTooSmall); }
+    for i in 0usize..bs.len() {
+        dst[i] = bs[i];
+    }
+    return Ok(bs.len());
+}
+
+// Formats an `f64` value into `dst`, returning the number of bytes written.
+// Returns `Err(Error.BufferTooSmall)` if `dst` is too small.
+pub func f64Into(v: f64, dst: inout [u8]) -> Result!(usize, Error) {
+    let s = f64Str(v);
+    return copyBytesInto(s.bytes(), dst);
+}
+
+// Formats an unsigned 64-bit integer in base 10 into a newly allocated `String`.
+pub func u64Str(v: u64) -> String {
+    var buf: [24]u8 = [0u8; 24];
+    let n = u64Into(v, buf).orPanic("u64 buffer");
+    return String.fromUtf8(buf[0usize..n]).orPanic("valid utf8");
+}
+
+// Formats a signed 64-bit integer in base 10 into a newly allocated `String`.
+pub func i64Str(v: i64) -> String {
+    var buf: [24]u8 = [0u8; 24];
+    let n = i64Into(v, buf).orPanic("i64 buffer");
+    return String.fromUtf8(buf[0usize..n]).orPanic("valid utf8");
+}
+
+func quoteBytesInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    var pos: usize = 0usize;
+    if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+    dst[pos] = 34u8;
+    pos += 1usize;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 0u8 {
+            if pos + 2usize > dst.len() { return Err(Error.BufferTooSmall); }
+            dst[pos] = 92u8;
+            if b == 34u8 { dst[pos + 1usize] = 34u8; }
+            else if b == 92u8 { dst[pos + 1usize] = 92u8; }
+            else if b == 10u8 { dst[pos + 1usize] = 110u8; }
+            else if b == 13u8 { dst[pos + 1usize] = 114u8; }
+            else if b == 9u8 { dst[pos + 1usize] = 116u8; }
+            else { dst[pos + 1usize] = 48u8; }
+            pos += 2usize;
+        } else {
+            if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+            dst[pos] = b;
+            pos += 1usize;
+        }
+    }
+    if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+    dst[pos] = 34u8;
+    pos += 1usize;
+    return Ok(pos);
+}
+
+// Formats `s` as a double-quoted string literal into `dst`, escaping `"`, `\`, `\n`, `\r`, `\t`, and `\0`,
+// and preserving other UTF-8 bytes verbatim. Returns `Err(Error.BufferTooSmall)` if `dst` is too small.
+pub func quoteInto(s: in str, dst: inout [u8]) -> Result!(usize, Error) {
+    return quoteBytesInto(s.bytes(), dst);
+}
+
+func quoteBytesBuild(bs: in [u8]) -> String {
+    var out = List.withCap!(u8)(bs.len() + 2usize);
+    out.push(34u8);
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 34u8 { out.push(92u8); out.push(34u8); }
+        else if b == 92u8 { out.push(92u8); out.push(92u8); }
+        else if b == 10u8 { out.push(92u8); out.push(110u8); }
+        else if b == 13u8 { out.push(92u8); out.push(114u8); }
+        else if b == 9u8 { out.push(92u8); out.push(116u8); }
+        else if b == 0u8 { out.push(92u8); out.push(48u8); }
+        else { out.push(b); }
+    }
+    out.push(34u8);
+    return String.fromUtf8(out).orPanic("valid utf8");
+}
+
+// Returns a double-quoted `String` representation of `s`, escaping `"`, `\`, `\n`, `\r`, `\t`, and `\0`,
+// and preserving other UTF-8 bytes verbatim.
+pub func quote(s: in str) -> String {
+    return quoteBytesBuild(s.bytes());
+}
+
+// Writes `s` directly to the `Writer` `w`.
+pub func writeStr!(W: Writer)(w: inout W, s: in str) -> Result!(void, Error) {
+    return w.writeStr(s);
+}
+
+// Formats a signed 64-bit integer in base 10 and writes it to `w`.
+pub func writeI64!(W: Writer)(w: inout W, v: i64) -> Result!(void, Error) {
+    let s = i64Str(v);
+    return w.writeStr(s);
+}
+
+// Formats an unsigned 64-bit integer in base 10 and writes it to `w`.
+pub func writeU64!(W: Writer)(w: inout W, v: u64) -> Result!(void, Error) {
+    let s = u64Str(v);
+    return w.writeStr(s);
+}
+
+// Formats an `f64` value and writes it to `w`.
+pub func writeF64!(W: Writer)(w: inout W, v: f64) -> Result!(void, Error) {
+    let s = f64Str(v);
+    return w.writeStr(s);
+}
+
+// Writes `s` followed by a trailing newline (`"\n"`) to `w`.
+pub func writeLine!(W: Writer)(w: inout W, s: in str) -> Result!(void, Error) {
+    w.writeStr(s)?;
+    return w.writeStr("\n");
+}

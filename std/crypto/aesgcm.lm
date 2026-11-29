@@ -1,0 +1,248 @@
+// AES-128-GCM and AES-256-GCM AEAD (NIST SP 800-38D, freestanding).
+
+import std.crypto.consttime;
+
+// Errors returned by AES-GCM AEAD operations.
+pub enum Error {
+    // Key length was neither 16 bytes (AES-128) nor 32 bytes (AES-256).
+    InvalidKeyLen,
+    // Nonce length was not 12 bytes (96-bit standard IV).
+    InvalidNonceLen,
+    // Output buffer was too small for the ciphertext+tag or plaintext.
+    BufferTooSmall,
+    // GCM authentication tag verification failed or input was shorter than 16 bytes.
+    AuthFailed,
+}
+
+func sbox(x: u8) -> u8 {
+    let t: [256]u8 = [
+        0x63u8,0x7cu8,0x77u8,0x7bu8,0xf2u8,0x6bu8,0x6fu8,0xc5u8,0x30u8,0x01u8,0x67u8,0x2bu8,0xfeu8,0xd7u8,0xabu8,0x76u8,
+        0xcau8,0x82u8,0xc9u8,0x7du8,0xfau8,0x59u8,0x47u8,0xf0u8,0xadu8,0xd4u8,0xa2u8,0xafu8,0x9cu8,0xa4u8,0x72u8,0xc0u8,
+        0xb7u8,0xfdu8,0x93u8,0x26u8,0x36u8,0x3fu8,0xf7u8,0xccu8,0x34u8,0xa5u8,0xe5u8,0xf1u8,0x71u8,0xd8u8,0x31u8,0x15u8,
+        0x04u8,0xc7u8,0x23u8,0xc3u8,0x18u8,0x96u8,0x05u8,0x9au8,0x07u8,0x12u8,0x80u8,0xe2u8,0xebu8,0x27u8,0xb2u8,0x75u8,
+        0x09u8,0x83u8,0x2cu8,0x1au8,0x1bu8,0x6eu8,0x5au8,0xa0u8,0x52u8,0x3bu8,0xd6u8,0xb3u8,0x29u8,0xe3u8,0x2fu8,0x84u8,
+        0x53u8,0xd1u8,0x00u8,0xedu8,0x20u8,0xfcu8,0xb1u8,0x5bu8,0x6au8,0xcbu8,0xbeu8,0x39u8,0x4au8,0x4cu8,0x58u8,0xcfu8,
+        0xd0u8,0xefu8,0xaau8,0xfbu8,0x43u8,0x4du8,0x33u8,0x85u8,0x45u8,0xf9u8,0x02u8,0x7fu8,0x50u8,0x3cu8,0x9fu8,0xa8u8,
+        0x51u8,0xa3u8,0x40u8,0x8fu8,0x92u8,0x9du8,0x38u8,0xf5u8,0xbcu8,0xb6u8,0xdau8,0x21u8,0x10u8,0xffu8,0xf3u8,0xd2u8,
+        0xcdu8,0x0cu8,0x13u8,0xecu8,0x5fu8,0x97u8,0x44u8,0x17u8,0xc4u8,0xa7u8,0x7eu8,0x3du8,0x64u8,0x5du8,0x19u8,0x73u8,
+        0x60u8,0x81u8,0x4fu8,0xdcu8,0x22u8,0x2au8,0x90u8,0x88u8,0x46u8,0xeeu8,0xb8u8,0x14u8,0xdeu8,0x5eu8,0x0bu8,0xdbu8,
+        0xe0u8,0x32u8,0x3au8,0x0au8,0x49u8,0x06u8,0x24u8,0x5cu8,0xc2u8,0xd3u8,0xacu8,0x62u8,0x91u8,0x95u8,0xe4u8,0x79u8,
+        0xe7u8,0xc8u8,0x37u8,0x6du8,0x8du8,0xd5u8,0x4eu8,0xa9u8,0x6cu8,0x56u8,0xf4u8,0xeau8,0x65u8,0x7au8,0xaeu8,0x08u8,
+        0xbau8,0x78u8,0x25u8,0x2eu8,0x1cu8,0xa6u8,0xb4u8,0xc6u8,0xe8u8,0xddu8,0x74u8,0x1fu8,0x4bu8,0xbdu8,0x8bu8,0x8au8,
+        0x70u8,0x3eu8,0xb5u8,0x66u8,0x48u8,0x03u8,0xf6u8,0x0eu8,0x61u8,0x35u8,0x57u8,0xb9u8,0x86u8,0xc1u8,0x1du8,0x9eu8,
+        0xe1u8,0xf8u8,0x98u8,0x11u8,0x69u8,0xd9u8,0x8eu8,0x94u8,0x9bu8,0x1eu8,0x87u8,0xe9u8,0xceu8,0x55u8,0x28u8,0xdfu8,
+        0x8cu8,0xa1u8,0x89u8,0x0du8,0xbfu8,0xe6u8,0x42u8,0x68u8,0x41u8,0x99u8,0x2du8,0x0fu8,0xb0u8,0x54u8,0xbbu8,0x16u8,
+    ];
+    return t[cast!(usize)(x)];
+}
+
+func xtime(a: u8) -> u8 {
+    let hi = (a >> 7u8) & 1u8;
+    return (a << 1u8) ^ (hi * 0x1Bu8);
+}
+
+struct AesKey {
+    rk: [240]u8,
+    rounds: usize,
+}
+
+func aesExpandKey(key: in [u8]) -> AesKey {
+    let rcon: [11]u8 = [0x00u8,0x01u8,0x02u8,0x04u8,0x08u8,0x10u8,0x20u8,0x40u8,0x80u8,0x1bu8,0x36u8];
+    let nk = key.len() / 4usize; // 4 or 8
+    let nr = nk + 6usize;        // 10 or 14
+    var rk: [240]u8 = [0u8; 240];
+    for i in 0usize..key.len() { rk[i] = key[i]; }
+    let total_words = 4usize * (nr + 1usize);
+    var i = nk;
+    while i < total_words {
+        var t0 = rk[(i - 1usize) * 4usize];
+        var t1 = rk[(i - 1usize) * 4usize + 1usize];
+        var t2 = rk[(i - 1usize) * 4usize + 2usize];
+        var t3 = rk[(i - 1usize) * 4usize + 3usize];
+        if (i % nk) == 0usize {
+            let tmp = t0;
+            t0 = sbox(t1) ^ rcon[i / nk];
+            t1 = sbox(t2);
+            t2 = sbox(t3);
+            t3 = sbox(tmp);
+        } else if nk == 8usize && (i % nk) == 4usize {
+            t0 = sbox(t0); t1 = sbox(t1); t2 = sbox(t2); t3 = sbox(t3);
+        }
+        rk[i * 4usize] = rk[(i - nk) * 4usize] ^ t0;
+        rk[i * 4usize + 1usize] = rk[(i - nk) * 4usize + 1usize] ^ t1;
+        rk[i * 4usize + 2usize] = rk[(i - nk) * 4usize + 2usize] ^ t2;
+        rk[i * 4usize + 3usize] = rk[(i - nk) * 4usize + 3usize] ^ t3;
+        i += 1usize;
+    }
+    return AesKey { rk: rk, rounds: nr };
+}
+
+func aesEncryptBlock(ak: in AesKey, input: in [u8]) -> [16]u8 {
+    var s: [16]u8 = [0u8; 16];
+    for i in 0usize..16usize { s[i] = input[i] ^ ak.rk[i]; }
+    for r in 1usize..ak.rounds {
+        // SubBytes
+        for i in 0usize..16usize { s[i] = sbox(s[i]); }
+        // ShiftRows
+        let t1 = s[1usize]; s[1usize] = s[5usize]; s[5usize] = s[9usize]; s[9usize] = s[13usize]; s[13usize] = t1;
+        let t2 = s[2usize]; let t6 = s[6usize]; s[2usize] = s[10usize]; s[6usize] = s[14usize]; s[10usize] = t2; s[14usize] = t6;
+        let t15 = s[15usize]; s[15usize] = s[11usize]; s[11usize] = s[7usize]; s[7usize] = s[3usize]; s[3usize] = t15;
+        // MixColumns
+        for col in 0usize..4usize {
+            let c = col * 4usize;
+            let a0 = s[c]; let a1 = s[c + 1usize]; let a2 = s[c + 2usize]; let a3 = s[c + 3usize];
+            let x = a0 ^ a1 ^ a2 ^ a3;
+            s[c] = a0 ^ x ^ xtime(a0 ^ a1);
+            s[c + 1usize] = a1 ^ x ^ xtime(a1 ^ a2);
+            s[c + 2usize] = a2 ^ x ^ xtime(a2 ^ a3);
+            s[c + 3usize] = a3 ^ x ^ xtime(a3 ^ a0);
+        }
+        let roff = r * 16usize;
+        for i in 0usize..16usize { s[i] = s[i] ^ ak.rk[roff + i]; }
+    }
+    // Final round (no MixColumns)
+    for i in 0usize..16usize { s[i] = sbox(s[i]); }
+    let t1 = s[1usize]; s[1usize] = s[5usize]; s[5usize] = s[9usize]; s[9usize] = s[13usize]; s[13usize] = t1;
+    let t2 = s[2usize]; let t6 = s[6usize]; s[2usize] = s[10usize]; s[6usize] = s[14usize]; s[10usize] = t2; s[14usize] = t6;
+    let t15 = s[15usize]; s[15usize] = s[11usize]; s[11usize] = s[7usize]; s[7usize] = s[3usize]; s[3usize] = t15;
+    let loff = ak.rounds * 16usize;
+    for i in 0usize..16usize { s[i] = s[i] ^ ak.rk[loff + i]; }
+    return s;
+}
+
+// GHASH multiplication in GF(2^128) with polynomial x^128 + x^7 + x^2 + x + 1
+func readU64Be(b: in [u8], off: usize) -> u64 {
+    return (cast!(u64)(b[off]) << 56u64) |
+           (cast!(u64)(b[off + 1usize]) << 48u64) |
+           (cast!(u64)(b[off + 2usize]) << 40u64) |
+           (cast!(u64)(b[off + 3usize]) << 32u64) |
+           (cast!(u64)(b[off + 4usize]) << 24u64) |
+           (cast!(u64)(b[off + 5usize]) << 16u64) |
+           (cast!(u64)(b[off + 6usize]) << 8u64) |
+           cast!(u64)(b[off + 7usize]);
+}
+
+func gfMul(x: in [u8], y: in [u8]) -> [16]u8 {
+    var z_hi: u64 = 0u64;
+    var z_lo: u64 = 0u64;
+    var v_hi = readU64Be(y, 0usize);
+    var v_lo = readU64Be(y, 8usize);
+    for i in 0usize..128usize {
+        let byte_idx = i / 8usize;
+        let bit_idx = 7usize - (i % 8usize);
+        let bit = cast!(u64)((x[byte_idx] >> cast!(u8)(bit_idx)) & 1u8);
+        let mask = 0u64 -% bit;
+        z_hi = z_hi ^ (v_hi & mask);
+        z_lo = z_lo ^ (v_lo & mask);
+        let lsb = v_lo & 1u64;
+        let rmask = 0u64 -% lsb;
+        v_lo = (v_lo >> 1u64) | ((v_hi & 1u64) << 63u64);
+        v_hi = (v_hi >> 1u64) ^ (0xE100000000000000u64 & rmask);
+    }
+    var out: [16]u8 = [0u8; 16];
+    for i in 0usize..8usize {
+        out[i] = cast!(u8)((z_hi >> cast!(u64)((7usize - i) * 8usize)) & 0xFFu64);
+        out[8usize + i] = cast!(u8)((z_lo >> cast!(u64)((7usize - i) * 8usize)) & 0xFFu64);
+    }
+    return out;
+}
+
+func ghashUpdate(h: in [u8], state: inout [16]u8, data: in [u8]) {
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        var n = data.len() - pos;
+        if n > 16usize { n = 16usize; }
+        for i in 0usize..n { state[i] = state[i] ^ data[pos + i]; }
+        state = gfMul(state, h);
+        pos += n;
+    }
+}
+
+func gctr(ak: in AesKey, icb: [16]u8, src: in [u8], dst: inout [u8]) {
+    var cb = icb;
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        let ks = aesEncryptBlock(ak, cb);
+        var n = src.len() - pos;
+        if n > 16usize { n = 16usize; }
+        for i in 0usize..n { dst[pos + i] = src[pos + i] ^ ks[i]; }
+        pos += n;
+        // Increment 32-bit big-endian counter in bytes 12..16
+        var c = (cast!(u32)(cb[12usize]) << 24u32) | (cast!(u32)(cb[13usize]) << 16u32) |
+                (cast!(u32)(cb[14usize]) << 8u32) | cast!(u32)(cb[15usize]);
+        c = c +% 1u32;
+        cb[12usize] = cast!(u8)((c >> 24u32) & 0xFFu32);
+        cb[13usize] = cast!(u8)((c >> 16u32) & 0xFFu32);
+        cb[14usize] = cast!(u8)((c >> 8u32) & 0xFFu32);
+        cb[15usize] = cast!(u8)(c & 0xFFu32);
+    }
+}
+
+func gcmTag(ak: in AesKey, j0: [16]u8, aad: in [u8], ct: in [u8]) -> [16]u8 {
+    let zeros: [16]u8 = [0u8; 16];
+    let h = aesEncryptBlock(ak, zeros);
+    var s: [16]u8 = [0u8; 16];
+    ghashUpdate(h, s, aad);
+    ghashUpdate(h, s, ct);
+    let abits = cast!(u64)(aad.len()) *% 8u64;
+    let cbits = cast!(u64)(ct.len()) *% 8u64;
+    let len_blk: [16]u8 = [
+        cast!(u8)((abits >> 56u64) & 0xFFu64), cast!(u8)((abits >> 48u64) & 0xFFu64),
+        cast!(u8)((abits >> 40u64) & 0xFFu64), cast!(u8)((abits >> 32u64) & 0xFFu64),
+        cast!(u8)((abits >> 24u64) & 0xFFu64), cast!(u8)((abits >> 16u64) & 0xFFu64),
+        cast!(u8)((abits >> 8u64) & 0xFFu64),  cast!(u8)(abits & 0xFFu64),
+        cast!(u8)((cbits >> 56u64) & 0xFFu64), cast!(u8)((cbits >> 48u64) & 0xFFu64),
+        cast!(u8)((cbits >> 40u64) & 0xFFu64), cast!(u8)((cbits >> 32u64) & 0xFFu64),
+        cast!(u8)((cbits >> 24u64) & 0xFFu64), cast!(u8)((cbits >> 16u64) & 0xFFu64),
+        cast!(u8)((cbits >> 8u64) & 0xFFu64),  cast!(u8)(cbits & 0xFFu64),
+    ];
+    ghashUpdate(h, s, len_blk);
+    let mask = aesEncryptBlock(ak, j0);
+    var tag: [16]u8 = [0u8; 16];
+    for i in 0usize..16usize { tag[i] = s[i] ^ mask[i]; }
+    return tag;
+}
+
+func makeJ0(nonce: in [u8]) -> [16]u8 {
+    var j0: [16]u8 = [0u8; 16];
+    for i in 0usize..12usize { j0[i] = nonce[i]; }
+    j0[15usize] = 1u8;
+    return j0;
+}
+
+// Encrypts `plaintext` and authenticates `aad` with AES-128-GCM (16-byte key) or AES-256-GCM (32-byte key), writing ciphertext and 16-byte tag into `dst`.
+// Requires a 12-byte `nonce` and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
+pub func sealInto(key: in [u8], nonce: in [u8], aad: in [u8], plaintext: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if key.len() != 16usize && key.len() != 32usize { return Err(Error.InvalidKeyLen); }
+    if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    let need = plaintext.len() + 16usize;
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    let ak = aesExpandKey(key);
+    let j0 = makeJ0(nonce);
+    var icb = j0;
+    icb[15usize] = 2u8;
+    gctr(ak, icb, plaintext, dst[0usize..plaintext.len()]);
+    let tag = gcmTag(ak, j0, aad, dst[0usize..plaintext.len()]);
+    for i in 0usize..16usize { dst[plaintext.len() + i] = tag[i]; }
+    return Ok(need);
+}
+
+// Authenticates and decrypts `ciphertext_and_tag` with `aad` using AES-128-GCM or AES-256-GCM, writing plaintext into `dst`.
+// Verifies the 16-byte GHASH tag in constant time before writing plaintext; returns `Err(Error.AuthFailed)` on tampering.
+pub func openInto(key: in [u8], nonce: in [u8], aad: in [u8], ciphertext_and_tag: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if key.len() != 16usize && key.len() != 32usize { return Err(Error.InvalidKeyLen); }
+    if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    if ciphertext_and_tag.len() < 16usize { return Err(Error.AuthFailed); }
+    let pt_len = ciphertext_and_tag.len() - 16usize;
+    if dst.len() < pt_len { return Err(Error.BufferTooSmall); }
+    let ak = aesExpandKey(key);
+    let j0 = makeJ0(nonce);
+    let expect = gcmTag(ak, j0, aad, ciphertext_and_tag[0usize..pt_len]);
+    if !consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]) {
+        return Err(Error.AuthFailed);
+    }
+    var icb = j0;
+    icb[15usize] = 2u8;
+    gctr(ak, icb, ciphertext_and_tag[0usize..pt_len], dst[0usize..pt_len]);
+    return Ok(pt_len);
+}

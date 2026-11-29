@@ -1,0 +1,105 @@
+import std.testing.assert;
+import std.sync;
+import std.sync.{read, write, add, done, wait, callOnce, acquire, tryAcquire, release, get, put, len};
+import std.context;
+import std.context.{cancel, isCancelled, reason, remaining};
+import std.parallel;
+import std.time;
+
+func squareI64(x: in i64) -> i64 { return x * x; }
+func sumI64(acc: own i64, x: in i64) -> i64 { return acc + x; }
+func addToAtomic(counter: in Atomic!(i64), idx: usize) {
+    let _ = counter.fetchAdd(cast!(i64)(idx));
+}
+
+@test
+func testRwLockWaitGroupOnceBarrierSemPool() {
+    let rw = sync.rwLockNew!(i64)(10i64);
+    let wg = sync.waitGroupNew();
+    let once = sync.onceNew();
+    let init_runs = Atomic.new!(i64)(0i64);
+    let bar = sync.barrierNew(2usize);
+    let leaders = Atomic.new!(i64)(0i64);
+    let sem = sync.semaphoreNew(1usize);
+    let active = Atomic.new!(i64)(0i64);
+    let max_active = Atomic.new!(i64)(0i64);
+
+    wg.add(2i64);
+    scope {
+        spawn {
+            once.callOnce(func() { let _ = init_runs.fetchAdd(1i64); });
+            rw.write(func(v: inout i64) { v += 5i64; });
+            sem.acquire();
+            let cur = active.fetchAdd(1i64) + 1i64;
+            if cur > max_active.load() { max_active.store(cur); }
+            let _ = active.fetchSub(1i64);
+            sem.release();
+            if bar.wait() { let _ = leaders.fetchAdd(1i64); }
+            wg.done();
+        }
+        spawn {
+            once.callOnce(func() { let _ = init_runs.fetchAdd(1i64); });
+            rw.write(func(v: inout i64) { v += 7i64; });
+            sem.acquire();
+            let cur = active.fetchAdd(1i64) + 1i64;
+            if cur > max_active.load() { max_active.store(cur); }
+            let _ = active.fetchSub(1i64);
+            sem.release();
+            if bar.wait() { let _ = leaders.fetchAdd(1i64); }
+            wg.done();
+        }
+    }
+    wg.wait();
+
+    var final_v: i64 = 0i64;
+    rw.read(func(v: in i64) { final_v = v; });
+    assert.eqI64(final_v, 22i64, "rwlock 10+5+7=22");
+    assert.eqI64(init_runs.load(), 1i64, "once ran exactly once");
+    assert.eqI64(leaders.load(), 1i64, "barrier elected 1 leader");
+    assert.eqI64(max_active.load(), 1i64, "semaphore limited concurrency to 1");
+    assert.isTrue(sem.tryAcquire(), "sem tryAcquire");
+    assert.isFalse(sem.tryAcquire(), "sem empty");
+    sem.release();
+
+    let pool = sync.reusePoolNew!(String)(4usize);
+    pool.put(String.from("buf1"));
+    pool.put(String.from("buf2"));
+    assert.eqUsize(pool.len(), 2usize, "pool len");
+    let got = pool.get().orPanic("pool get");
+    assert.eqStr(got, "buf2", "pool LIFO get");
+}
+
+@test
+func testContextCancelAndDeadline() {
+    let bg = context.background();
+    assert.isFalse(bg.isCancelled(), "bg not cancelled");
+    assert.isTrue(bg.remaining().isNone(), "bg no deadline");
+
+    let (ctx, guard_init) = context.withCancel();
+    var guard = guard_init;
+    assert.isFalse(ctx.isCancelled(), "active before cancel");
+    guard.cancel();
+    assert.isTrue(ctx.isCancelled(), "cancelled after cancel");
+    assert.isTrue(ctx.reason().isSome(), "reason present");
+
+    let (tctx, tguard) = context.withTimeout(time.ms(0u64));
+    assert.isTrue(tctx.isCancelled(), "zero timeout immediately expired");
+    let _ = tguard;
+}
+
+@test
+func testParallelHelpers() {
+    let counter = Atomic.new!(i64)(0i64);
+    parallel.forRangeCtx!(Atomic!(i64))(1usize, 101usize, counter, addToAtomic);
+    assert.eqI64(counter.load(), 5050i64, "parallel sum 1..100 = 5050");
+
+    var xs = List.new!(i64)();
+    for i in 1i64..11i64 { xs.push(i); }
+    let sq = parallel.map!(i64, i64)(xs, squareI64);
+    assert.eqUsize(sq.len(), 10usize, "map len");
+    assert.eqI64(sq[0usize], 1i64, "1^2");
+    assert.eqI64(sq[9usize], 100i64, "10^2");
+
+    let tot = parallel.reduce!(i64)(sq, 0i64, sumI64);
+    assert.eqI64(tot, 385i64, "sum of squares 1..10 = 385");
+}

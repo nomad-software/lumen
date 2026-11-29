@@ -1,0 +1,9 @@
+// EXPECT_ERROR: moved
+func takeStr(s: own String) {
+    let _ = s;
+}
+func main() {
+    let s = String.from("hi");
+    takeStr(s);
+    takeStr(s);
+}

@@ -1,0 +1,123 @@
+// Exhaustive unit tests for std.encoding.toml.
+
+import std.testing.assert;
+
+@test
+func testDocCrudAndTypeMismatch() {
+    var d = docNew();
+    d.setStr("name", "lumen");
+    d.setInt("port", 8080i64);
+    d.setBool("tls", true);
+    var tags = List.new!(String)();
+    tags.push(String.from("fast"));
+    tags.push(String.from("safe"));
+    d.setArray("tags", tags);
+
+    assert.eqStr(assert.isSome(d.getStr("name"), "getStr"), "lumen", "name");
+    assert.eqI64(assert.isSome(d.getInt("port"), "getInt"), 8080i64, "port");
+    assert.isTrue(assert.isSome(d.getBool("tls"), "getBool"), "tls");
+    let got_tags = assert.isSome(d.getArray("tags"), "getArray");
+    assert.eqUsize(got_tags.len(), 2usize, "tags len");
+    assert.eqStr(got_tags[0usize], "fast", "tag0");
+    assert.eqStr(got_tags[1usize], "safe", "tag1");
+
+    // Type mismatch returns None
+    assert.isNone(d.getInt("name"), "str as int");
+    assert.isNone(d.getStr("port"), "int as str");
+    assert.isNone(d.getBool("port"), "int as bool");
+    assert.isNone(d.getArray("tls"), "bool as array");
+    assert.isNone(d.getStr("missing"), "missing key");
+
+    // Overwrite existing key (including changing type)
+    d.setStr("name", "lumen-v2");
+    assert.eqStr(assert.isSome(d.getStr("name"), "overwrite str"), "lumen-v2", "name v2");
+    d.setInt("tls", 1i64);
+    assert.isNone(d.getBool("tls"), "tls no longer bool");
+    assert.eqI64(assert.isSome(d.getInt("tls"), "tls now int"), 1i64, "tls int");
+}
+
+@test
+func testParseSectionsCommentsEscapesAndArrays() {
+    var src = String.new();
+    src.pushStr("# Top comment\n");
+    src.pushStr("title = \"hello \\\"world\\\" # not a comment\"\n");
+    src.pushStr("count = -42 # inline comment\n");
+    src.pushStr("enabled = false\n\n");
+    src.pushStr("[server]\n");
+    src.pushStr("host = \"127.0.0.1\"\n");
+    src.pushStr("port = 9000\n");
+    src.pushStr("tls = true\n");
+    src.pushStr("features = [\"http2\", \"gzip\", \"metrics\"]\n");
+    src.pushStr("empty = []\n\n");
+    src.pushStr("[db.primary]\n");
+    src.pushStr("url = \"line1\\nline2\\t\\\\end\"\n");
+
+    let doc = assert.isOk(parseDoc(src), "parseDoc");
+    assert.eqStr(assert.isSome(doc.getStr("title"), "title"), "hello \"world\" # not a comment", "title");
+    assert.eqI64(assert.isSome(doc.getInt("count"), "count"), -42i64, "count");
+    assert.isFalse(assert.isSome(doc.getBool("enabled"), "enabled"), "enabled");
+
+    assert.eqStr(assert.isSome(doc.getStr("server.host"), "host"), "127.0.0.1", "host");
+    assert.eqI64(assert.isSome(doc.getInt("server.port"), "port"), 9000i64, "port");
+    assert.isTrue(assert.isSome(doc.getBool("server.tls"), "tls"), "tls");
+
+    let feats = assert.isSome(doc.getArray("server.features"), "features");
+    assert.eqUsize(feats.len(), 3usize, "3 features");
+    assert.eqStr(feats[0usize], "http2", "f0");
+    assert.eqStr(feats[1usize], "gzip", "f1");
+    assert.eqStr(feats[2usize], "metrics", "f2");
+
+    let empty_arr = assert.isSome(doc.getArray("server.empty"), "empty arr");
+    assert.eqUsize(empty_arr.len(), 0usize, "empty arr len");
+
+    assert.eqStr(assert.isSome(doc.getStr("db.primary.url"), "db url"), "line1\nline2\t\\end", "escapes");
+
+    // keysWithPrefix
+    let skeys = doc.keysWithPrefix("server.");
+    assert.eqUsize(skeys.len(), 5usize, "5 server keys");
+    assert.eqStr(skeys[0usize], "server.host", "sk0");
+    assert.eqStr(skeys[4usize], "server.empty", "sk4");
+    assert.eqUsize(doc.keysWithPrefix("none.").len(), 0usize, "no matching prefix");
+}
+
+@test
+func testStringifyRoundTrip() {
+    var d = docNew();
+    d.setStr("app.name", "demo \"quoted\"\nnext");
+    d.setInt("app.max", 123456789i64);
+    d.setBool("app.debug", true);
+    d.setBool("app.prod", false);
+    var arr = List.new!(String)();
+    arr.push(String.from("alpha"));
+    arr.push(String.from("beta"));
+    d.setArray("app.list", arr);
+    d.setArray("app.none", List.new!(String)());
+
+    let serialized = stringify(d);
+    let reparsed = assert.isOk(parseDoc(serialized), "reparse stringify");
+    assert.eqStr(assert.isSome(reparsed.getStr("app.name"), "rt name"), "demo \"quoted\"\nnext", "rt name");
+    assert.eqI64(assert.isSome(reparsed.getInt("app.max"), "rt max"), 123456789i64, "rt max");
+    assert.isTrue(assert.isSome(reparsed.getBool("app.debug"), "rt debug"), "rt debug");
+    assert.isFalse(assert.isSome(reparsed.getBool("app.prod"), "rt prod"), "rt prod");
+    let rt_arr = assert.isSome(reparsed.getArray("app.list"), "rt list");
+    assert.eqUsize(rt_arr.len(), 2usize, "rt list len");
+    assert.eqStr(rt_arr[0usize], "alpha", "rt a0");
+    assert.eqStr(rt_arr[1usize], "beta", "rt a1");
+    assert.eqUsize(assert.isSome(reparsed.getArray("app.none"), "rt none").len(), 0usize, "rt none");
+}
+
+@test
+func testMalformedSyntaxErrors() {
+    let _ = assert.isErr(parseDoc("missing_equals_line"), "missing =");
+    let _ = assert.isErr(parseDoc("= \"no_key\""), "empty key");
+    let _ = assert.isErr(parseDoc("x = not_a_valid_value"), "bad value");
+    let _ = assert.isErr(parseDoc("s = \"unterminated"), "unterminated str");
+    let _ = assert.isErr(parseDoc("s = \"bad\\qescape\""), "bad escape");
+    let _ = assert.isErr(parseDoc("a = [\"unclosed\""), "unclosed array");
+    let _ = assert.isErr(parseDoc("a = [\"bad\\q\"]"), "bad array item");
+    let _ = assert.isErr(parseDoc("[unclosed_section"), "unclosed section");
+
+    // Empty / comment-only doc is valid
+    let empty = assert.isOk(parseDoc("  \n# only comments\n\n"), "empty doc");
+    assert.eqUsize(empty.keysWithPrefix("").len(), 0usize, "0 keys");
+}

@@ -1,0 +1,7 @@
+// EXPECT_ERROR: moved
+func main() {
+    let a = Allocator.global();
+    let s1 = String.newIn(a);
+    let s2 = String.newIn(a);
+    let _ = (s1, s2);
+}

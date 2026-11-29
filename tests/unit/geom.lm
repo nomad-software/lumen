@@ -1,0 +1,20 @@
+// Sample module tested by sibling geom_test.lm (verifies private access).
+
+import std.math;
+
+// Private struct & private field tested by sibling geom_test.lm
+struct Circle {
+    r: f64,
+}
+
+func makeCircle(r: f64) -> Circle {
+    return Circle { r: r };
+}
+
+func area(self: in Circle) -> f64 {
+    return math.PI * self.r * self.r;
+}
+
+func secretScale(x: i64) -> i64 {
+    return x * 3i64 + 1i64;
+}

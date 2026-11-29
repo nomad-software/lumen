@@ -1,0 +1,2119 @@
+// Allocator-aware heap collections: `Map`, `Set`, `IndexedMap`, `IndexedSet`, `Deque`,
+// `BinaryHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `LruCache`, and generational `Pool`/`Handle`.
+
+import std.alloc;
+import std.alloc.{AllocError};
+import std.bits;
+import std.cmp.{Eq, Ord, Ordering, isEqual, isGreater, isLess};
+import std.hash.{Hash, Hasher};
+import std.mem;
+import std.mem.{Clone};
+
+extern "C" {
+    func lm_alloc_try_bytes(a: in Allocator, size: usize, align: usize) -> *inout u8;
+    func lm_alloc_free_bytes(a: in Allocator, ptr: *inout u8, size: usize, align: usize);
+    func lm_bytes_zero(dst: *inout u8, n: usize);
+}
+
+// =========================================================================
+// Map!(K: Hash + Eq, V) — SwissTable-inspired flat hash map (8-byte SWAR
+// control groups, triangular probing, single-allocation backing, 87.5% load)
+// =========================================================================
+
+const CTRL_EMPTY: u8 = 0u8;
+const CTRL_TOMB: u8 = 1u8;
+const SWAR_ONES: u64 = 0x0101010101010101u64;
+const SWAR_HIGHS: u64 = 0x8080808080808080u64;
+const SWAR_IDX_MUL: u64 = 0x0001020304050607u64;
+
+func swarFirstByte(m: u64) -> usize {
+    let low = m & (0u64 -% m);
+    return cast!(usize)(((low >> 7u64) *% SWAR_IDX_MUL) >> 56u64);
+}
+
+struct MapHasher {
+    state: u64,
+}
+
+func mapHasherNew() -> MapHasher {
+    return MapHasher { state: 0x517cc1b727220a95u64 };
+}
+
+func write(self: inout MapHasher, bytes: in[u8]) {
+    let n = bytes.len();
+    var h = self.state;
+    if n == 8usize {
+        let v = cast!(u64)(bytes[0usize]) |
+        (cast!(u64)(bytes[1usize]) << 8u64) |
+        (cast!(u64)(bytes[2usize]) << 16u64) |
+        (cast!(u64)(bytes[3usize]) << 24u64) |
+        (cast!(u64)(bytes[4usize]) << 32u64) |
+        (cast!(u64)(bytes[5usize]) << 40u64) |
+        (cast!(u64)(bytes[6usize]) << 48u64) |
+        (cast!(u64)(bytes[7usize]) << 56u64);
+        h = (bits.rotateLeft(h, 5u32) ^ v) *% 0x517cc1b727220a95u64;
+        self.state = h;
+        return;
+    }
+    let n8 = n >> 3usize;
+    for k in 0usize..n8 {
+        let off = k << 3usize;
+        let v = cast!(u64)(bytes[off]) |
+        (cast!(u64)(bytes[off + 1usize]) << 8u64) |
+        (cast!(u64)(bytes[off + 2usize]) << 16u64) |
+        (cast!(u64)(bytes[off + 3usize]) << 24u64) |
+        (cast!(u64)(bytes[off + 4usize]) << 32u64) |
+        (cast!(u64)(bytes[off + 5usize]) << 40u64) |
+        (cast!(u64)(bytes[off + 6usize]) << 48u64) |
+        (cast!(u64)(bytes[off + 7usize]) << 56u64);
+        h = (bits.rotateLeft(h, 5u32) ^ v) *% 0x517cc1b727220a95u64;
+    }
+    for i in(n8 << 3usize)..n {
+        h = (bits.rotateLeft(h, 5u32) ^ cast!(u64)(bytes[i])) *% 0x517cc1b727220a95u64;
+    }
+    self.state = h;
+}
+
+func finish(self: in MapHasher) -> u64 {
+    var h = self.state;
+    h = (h ^ (h >> 30u64)) *% 0xbf58476d1ce4e5b9u64;
+    h = h ^ (h >> 27u64);
+    return h;
+}
+
+impl Hasher for MapHasher;
+
+func hashKey!(K: Hash)(k: in K) -> u64 {
+    var h = mapHasherNew();
+    k.hash!(MapHasher)(h);
+    return h.finish();
+}
+
+func h2Tag(h: u64) -> u8 {
+    return cast!(u8)(h >> 57u64) | 0x80u8;
+}
+
+struct MapEntry!(K, V) {
+    key: K,
+    val: V,
+}
+
+struct MapRaw!(K, V) {
+    ctrl: *inout u8,
+    entries: *inout MapEntry!(K, V),
+    cap: usize,
+    alloc_bytes: usize,
+    alloc_align: usize,
+    alloc: Allocator,
+}
+
+unsafe impl!(K: Send, V: Send) Send for MapRaw!(K, V);
+
+func drop!(K, V)(self: inout MapRaw!(K, V)) {
+    if self.cap > 0usize {
+        unsafe {
+            for i in 0usize..self.cap {
+                let c = __ptrRead!(u8)(cast!(*const u8)(self.ctrl.offset(cast!(isize)(i))));
+                if c >= 0x80u8 {
+                    let _ = __ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(self.entries.offset(cast!(isize)(i))));
+                }
+            }
+            lm_alloc_free_bytes(self.alloc, self.ctrl, self.alloc_bytes, self.alloc_align);
+            self.ctrl = cast!(*inout u8)(0usize);
+            self.entries = cast!(*inout MapEntry!(K, V))(0usize);
+            self.cap = 0usize;
+            self.alloc_bytes = 0usize;
+        }
+    }
+}
+
+// Open-addressing hash map with 8-byte SWAR control groups, triangular probing, and allocator support.
+pub struct Map!(K: Hash + Eq, V) {
+    raw: MapRaw!(K, V),
+    count: usize,
+    tombstones: usize,
+}
+
+// Creates an empty `Map` backed by allocator `a`.
+pub func mapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> Map!(K, V) {
+    return Map!(K, V) {
+        raw: MapRaw!(K, V) {
+            ctrl: unsafe(cast!(*inout u8)(0usize)),
+            entries: unsafe(cast!(*inout MapEntry!(K, V))(0usize)),
+            cap: 0usize,
+            alloc_bytes: 0usize,
+            alloc_align: 8usize,
+            alloc: a,
+        },
+        count: 0usize,
+        tombstones: 0usize,
+    };
+}
+
+// Creates an empty `Map` using the global allocator.
+pub func mapNew!(K: Hash + Eq, V)() -> Map!(K, V) {
+    return mapNewIn!(K, V)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(K: Hash + Eq, V)(self: in Map!(K, V)) -> Allocator {
+    return self.raw.alloc.clone();
+}
+
+// Returns the number of live key-value entries in `self`.
+pub func len!(K: Hash + Eq, V)(self: in Map!(K, V)) -> usize {
+    return self.count;
+}
+
+// Returns `true` if `self` contains no entries.
+pub func isEmpty!(K: Hash + Eq, V)(self: in Map!(K, V)) -> bool {
+    return self.count == 0usize;
+}
+
+// Removes all entries and tombstones from `self`, retaining allocated slot capacity.
+pub func clear!(K: Hash + Eq, V)(self: inout Map!(K, V)) {
+    if self.raw.cap > 0usize {
+        unsafe {
+            for i in 0usize..self.raw.cap {
+                let c = __ptrRead!(u8)(cast!(*const u8)(self.raw.ctrl.offset(cast!(isize)(i))));
+                if c >= 0x80u8 {
+                    let _ = __ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(i))));
+                }
+            }
+            lm_bytes_zero(self.raw.ctrl, self.raw.cap);
+        }
+    }
+    self.count = 0usize;
+    self.tombstones = 0usize;
+}
+
+func entryKeyMatches!(K: Eq, V)(ep: *const MapEntry!(K, V), key: in K) -> bool {
+    return unsafe((*ep).key.eq(key));
+}
+
+func entryCloneVal!(K, V: Clone)(ep: *const MapEntry!(K, V)) -> V {
+    return unsafe((*ep).val.clone());
+}
+
+func mapRehash!(K: Hash + Eq, V)(self: inout Map!(K, V), new_cap: usize) -> bool {
+    let esize = mem.sizeOf!(MapEntry!(K, V))();
+    var ealign = mem.alignOf!(MapEntry!(K, V))();
+    if ealign < 8usize { ealign = 8usize; }
+    let max_usize = 0usize -% 1usize;
+    if new_cap > max_usize - ealign {
+        return false;
+    }
+    let entries_off = (new_cap + ealign - 1usize) & ~(ealign - 1usize);
+    if esize > 0usize && new_cap > (max_usize - entries_off) / esize {
+        return false;
+    }
+    let total_bytes = entries_off + new_cap * esize;
+
+    let mem_ptr = unsafe(lm_alloc_try_bytes(self.raw.alloc, total_bytes, ealign));
+    if unsafe(cast!(usize)(mem_ptr) == 0usize) {
+        return false;
+    }
+    unsafe(lm_bytes_zero(mem_ptr, new_cap));
+    let new_entries = unsafe(cast!(*inout MapEntry!(K, V))(mem_ptr.offset(cast!(isize)(entries_off))));
+
+    let old_ctrl = self.raw.ctrl;
+    let old_entries = self.raw.entries;
+    let old_cap = self.raw.cap;
+    let old_bytes = self.raw.alloc_bytes;
+    let old_align = self.raw.alloc_align;
+
+    self.raw.ctrl = mem_ptr;
+    self.raw.entries = new_entries;
+    self.raw.cap = new_cap;
+    self.raw.alloc_bytes = total_bytes;
+    self.raw.alloc_align = ealign;
+    self.tombstones = 0usize;
+
+    if old_cap > 0usize {
+        let gmask = (new_cap - 1usize) & ~7usize;
+        let ngroups = new_cap >> 3usize;
+        for i in 0usize..old_cap {
+            let c = unsafe(__ptrRead!(u8)(cast!(*const u8)(old_ctrl.offset(cast!(isize)(i)))));
+            if c >= 0x80u8 {
+                let ent = unsafe(__ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(old_entries.offset(cast!(isize)(i)))));
+                let h = hashKey!(K)(ent.key);
+                let tag = h2Tag(h);
+                var pos = cast!(usize)(h) & gmask;
+                var step: usize = 0usize;
+                for _ in 0usize..ngroups {
+                    let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(mem_ptr.offset(cast!(isize)(pos)))));
+                    let avail = (~w) & SWAR_HIGHS;
+                    if avail != 0u64 {
+                        let target = pos + swarFirstByte(avail);
+                        unsafe(__ptrWrite!(u8)(mem_ptr.offset(cast!(isize)(target)), tag));
+                        unsafe(__ptrWrite!(MapEntry!(K, V))(new_entries.offset(cast!(isize)(target)), ent));
+                        break;
+                    }
+                    step += 8usize;
+                    pos = (pos + step) & gmask;
+                }
+            }
+        }
+        unsafe(lm_alloc_free_bytes(self.raw.alloc, old_ctrl, old_bytes, old_align));
+    }
+    return true;
+}
+
+func mapFindSlot!(K: Hash + Eq, V)(self: in Map!(K, V), key: in K) -> Option!(usize) {
+    let cap = self.raw.cap;
+    if cap == 0usize { return None; }
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let h = hashKey!(K)(key);
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(self.raw.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let idx = pos + swarFirstByte(m);
+            let ep = unsafe(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(idx))));
+            if entryKeyMatches!(K, V)(ep, key) {
+                return Some(idx);
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            return None;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+    return None;
+}
+
+// Fallibly inserts `(key, val)`, returning `Ok(Some(old_val))` on replacement or `Ok(None)` on new insertion.
+// Returns `Err(AllocError)` carrying `(key, val)` back to the caller if growing the table fails.
+pub func tryInsert!(K: Hash + Eq, V)(self: inout Map!(K, V), key: own K, val: own V) -> Result!(Option!(V), alloc.AllocError!((K, V))) {
+    if self.raw.cap == 0usize || (self.count + self.tombstones + 1usize) * 8usize >= self.raw.cap * 7usize {
+        var ncap: usize = 16usize;
+        if self.raw.cap > 0usize {
+            if self.count * 2usize < self.raw.cap { ncap = self.raw.cap; }
+            else { ncap = self.raw.cap * 2usize; }
+        }
+        if !mapRehash!(K, V)(self, ncap) {
+            return Err(alloc.AllocError!((K, V)) { value: (key, val) });
+        }
+    }
+    let cap = self.raw.cap;
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let h = hashKey!(K)(key);
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    var has_tomb = false;
+    var first_tomb: usize = 0usize;
+
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(self.raw.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let idx = pos + swarFirstByte(m);
+            let ep = unsafe(self.raw.entries.offset(cast!(isize)(idx)));
+            if entryKeyMatches!(K, V)(unsafe(cast!(*const MapEntry!(K, V))(ep)), key) {
+                let prev = unsafe(__ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(ep)));
+                unsafe(__ptrWrite!(MapEntry!(K, V))(ep, MapEntry!(K, V) { key: key, val: val }));
+                let MapEntry { key: _, val: old_v } = prev;
+                return Ok(Some(old_v));
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            var target: usize = 0usize;
+            if has_tomb {
+                target = first_tomb;
+                self.tombstones -= 1usize;
+            }else {
+                target = pos + swarFirstByte(em);
+            }
+            unsafe(__ptrWrite!(u8)(self.raw.ctrl.offset(cast!(isize)(target)), tag));
+            unsafe(__ptrWrite!(MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(target)), MapEntry!(K, V) { key: key, val: val }));
+            self.count += 1usize;
+            return Ok(None);
+        }
+        if !has_tomb {
+            let avail = (~w) & SWAR_HIGHS;
+            if avail != 0u64 {
+                first_tomb = pos + swarFirstByte(avail);
+                has_tomb = true;
+            }
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+    return Err(alloc.AllocError!((K, V)) { value: (key, val) });
+}
+
+// Inserts `(key, val)`, returning the previous value if `key` was already present.
+// Panics on allocation failure.
+pub func insert!(K: Hash + Eq, V)(self: inout Map!(K, V), key: own K, val: own V) -> Option!(V) {
+    return self.tryInsert(key, val).orPanic("Map.insert out of memory");
+}
+
+// Returns `true` if `self` contains an entry for `key`.
+pub func contains!(K: Hash + Eq, V)(self: in Map!(K, V), key: in K) -> bool {
+    return mapFindSlot!(K, V)(self, key).isSome();
+}
+
+// Removes and returns the value associated with `key`, or `None` if absent.
+pub func remove!(K: Hash + Eq, V)(self: inout Map!(K, V), key: in K) -> Option!(V) {
+    match mapFindSlot!(K, V)(self, key) {
+        None => { return None; }
+        Some(idx) => {
+            let gstart = idx & ~7usize;
+            let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(self.raw.ctrl.offset(cast!(isize)(gstart)))));
+            let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+            if em != 0u64 {
+                unsafe(__ptrWrite!(u8)(self.raw.ctrl.offset(cast!(isize)(idx)), CTRL_EMPTY));
+            }else {
+                unsafe(__ptrWrite!(u8)(self.raw.ctrl.offset(cast!(isize)(idx)), CTRL_TOMB));
+                self.tombstones += 1usize;
+            }
+            let prev = unsafe(__ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(idx)))));
+            self.count -= 1usize;
+            let MapEntry { key: _, val: v } = prev;
+            return Some(v);
+        }
+    }
+}
+
+// Returns a cloned copy of the value associated with `key`, or `None` if absent.
+pub func get!(K: Hash + Eq, V: Clone)(self: in Map!(K, V), key: in K) -> Option!(V) {
+    let cap = self.raw.cap;
+    if cap == 0usize { return None; }
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let h = hashKey!(K)(key);
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(self.raw.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let idx = pos + swarFirstByte(m);
+            let ep = unsafe(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(idx))));
+            if entryKeyMatches!(K, V)(ep, key) {
+                return Some(entryCloneVal!(K, V)(ep));
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            return None;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+    return None;
+}
+
+// Invokes `f` with an immutable borrow of the value for `key` if present.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func withRef!(K: Hash + Eq, V)(self: in Map!(K, V), key: in K, f: inout func(in V)) -> bool {
+    match mapFindSlot!(K, V)(self, key) {
+        None => { return false; }
+        Some(idx) => {
+            let ep = unsafe(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(idx))));
+            unsafe(f((*ep).val));
+            return true;
+        }
+    }
+}
+
+// Invokes `f` with a mutable borrow of the value for `key` if present.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func with!(K: Hash + Eq, V)(self: inout Map!(K, V), key: in K, f: inout func(inout V)) -> bool {
+    match mapFindSlot!(K, V)(self, key) {
+        None => { return false; }
+        Some(idx) => {
+            let ep = unsafe(self.raw.entries.offset(cast!(isize)(idx)));
+            unsafe(f((*ep).val));
+            return true;
+        }
+    }
+}
+
+// Visits every live `(key, val)` pair in `self` in arbitrary order while `f` returns `true`.
+// Stops early if `f` returns `false`.
+pub func each!(K: Hash + Eq, V)(self: in Map!(K, V), f: inout func(in K, in V) -> bool) {
+    for i in 0usize..self.raw.cap {
+        let c = unsafe(__ptrRead!(u8)(cast!(*const u8)(self.raw.ctrl.offset(cast!(isize)(i)))));
+        if c >= 0x80u8 {
+            let ep = unsafe(cast!(*const MapEntry!(K, V))(self.raw.entries.offset(cast!(isize)(i))));
+            if !unsafe(f((*ep).key, (*ep).val)) {
+                return;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Set!(T: Hash + Eq) — hash set
+// =========================================================================
+
+// Hash set backed by `Map!(T, u8)`.
+pub struct Set!(T: Hash + Eq) {
+    inner: Map!(T, u8),
+}
+
+// Creates an empty `Set` backed by allocator `a`.
+pub func setNewIn!(T: Hash + Eq)(a: own Allocator) -> Set!(T) {
+    return Set!(T) { inner: mapNewIn!(T, u8)(a) };
+}
+
+// Creates an empty `Set` using the global allocator.
+pub func setNew!(T: Hash + Eq)() -> Set!(T) {
+    return setNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T: Hash + Eq)(self: in Set!(T)) -> Allocator { return self.inner.allocator(); }
+// Returns the number of elements in `self`.
+pub func len!(T: Hash + Eq)(self: in Set!(T)) -> usize { return self.inner.len(); }
+// Returns `true` if `self` contains no elements.
+pub func isEmpty!(T: Hash + Eq)(self: in Set!(T)) -> bool { return self.inner.isEmpty(); }
+// Removes all elements from `self`.
+pub func clear!(T: Hash + Eq)(self: inout Set!(T)) { self.inner.clear(); }
+
+// Inserts `item` into `self`, returning `true` if it was newly inserted or `false` if already present.
+// Panics on allocation failure.
+pub func insert!(T: Hash + Eq)(self: inout Set!(T), item: own T) -> bool {
+    return self.inner.insert(item, 1u8).isNone();
+}
+
+// Fallibly inserts `item` into `self`, returning `Ok(true)` if newly inserted or `Ok(false)` if present.
+// Returns `Err(AllocError)` carrying `item` back if allocation fails.
+pub func tryInsert!(T: Hash + Eq)(self: inout Set!(T), item: own T) -> Result!(bool, alloc.AllocError!(T)) {
+    match self.inner.tryInsert(item, 1u8) {
+        Ok(prev) => { return Ok(prev.isNone()); }
+        Err(ae) => {
+            let AllocError { value } = ae;
+            let(k, _) = value;
+            return Err(alloc.AllocError!(T) { value: k });
+        }
+    }
+}
+
+// Returns `true` if `self` contains `item`.
+pub func contains!(T: Hash + Eq)(self: in Set!(T), item: in T) -> bool {
+    return self.inner.contains(item);
+}
+
+// Removes `item` from `self`, returning `true` if it was present.
+pub func remove!(T: Hash + Eq)(self: inout Set!(T), item: in T) -> bool {
+    return self.inner.remove(item).isSome();
+}
+
+// Inserts cloned copies of every element in `other` into `self` (`self = self ∪ other`).
+pub func unionWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)) {
+    other.inner.each(func(k: in T, _v: in u8) -> bool {
+            let _ = self.insert(k.clone());
+            return true;
+    });
+}
+
+// Replaces `self` with the intersection of `self` and `other` (`self = self ∩ other`).
+pub func intersectWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)) {
+    var keep = setNewIn!(T)(self.allocator());
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if other.contains(k) { let _ = keep.insert(k.clone()); }
+            return true;
+    });
+    let Set { inner } = keep;
+    self.inner = inner;
+}
+
+// Removes from `self` all elements that appear in `other` (`self = self \ other`).
+pub func diffWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)) {
+    var keep = setNewIn!(T)(self.allocator());
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if !other.contains(k) { let _ = keep.insert(k.clone()); }
+            return true;
+    });
+    let Set { inner } = keep;
+    self.inner = inner;
+}
+
+// Returns `true` if every element of `self` is contained in `other`.
+pub func isSubsetOf!(T: Hash + Eq)(self: in Set!(T), other: in Set!(T)) -> bool {
+    var ok = true;
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if !other.contains(k) { ok = false; return false; }
+            return true;
+    });
+    return ok;
+}
+
+// =========================================================================
+// Deque!(T) — ring-buffer double-ended queue
+// =========================================================================
+
+// Growable ring-buffer double-ended queue supporting O(1) amortized pushes and pops at both ends.
+pub struct Deque!(T) {
+    buf: List!(Option!(T)),
+    head: usize,
+    count: usize,
+    alloc: Allocator,
+}
+
+// Creates an empty `Deque` backed by allocator `a`.
+pub func dequeNewIn!(T)(a: own Allocator) -> Deque!(T) {
+    return Deque!(T) {
+        buf: List.newIn!(Option!(T))(a.clone()),
+        head: 0usize,
+        count: 0usize,
+        alloc: a,
+    };
+}
+
+// Creates an empty `Deque` using the global allocator.
+pub func dequeNew!(T)() -> Deque!(T) {
+    return dequeNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T)(self: in Deque!(T)) -> Allocator { return self.alloc.clone(); }
+// Returns the number of elements stored in `self`.
+pub func len!(T)(self: in Deque!(T)) -> usize { return self.count; }
+// Returns `true` if `self` contains no elements.
+pub func isEmpty!(T)(self: in Deque!(T)) -> bool { return self.count == 0usize; }
+
+// Removes all elements from `self`, retaining allocated ring-buffer capacity.
+pub func clear!(T)(self: inout Deque!(T)) {
+    let cap = self.buf.len();
+    for i in 0usize..self.count {
+        let idx = (self.head + i) % cap;
+        let _ = self.buf.replace(idx, None);
+    }
+    self.head = 0usize;
+    self.count = 0usize;
+}
+
+func dequeGrow!(T)(self: inout Deque!(T)) -> bool {
+    var ncap: usize = 8usize;
+    let ocap = self.buf.len();
+    if ocap > 0usize { ncap = ocap * 2usize; }
+    var nb = List.newIn!(Option!(T))(self.alloc.clone());
+    for _ in 0usize..ncap {
+        if nb.tryPush(None).isErr() { return false; }
+    }
+    for i in 0usize..self.count {
+        let oidx = (self.head + i) % ocap;
+        let item = self.buf.replace(oidx, None);
+        let _ = nb.replace(i, item);
+    }
+    self.buf = nb;
+    self.head = 0usize;
+    return true;
+}
+
+// Fallibly appends `val` to the back of `self`, returning `Err(AllocError)` on OOM.
+pub func tryPushBack!(T)(self: inout Deque!(T), val: own T) -> Result!(void, alloc.AllocError!(T)) {
+    if self.count == self.buf.len() {
+        if !dequeGrow!(T)(self) { return Err(alloc.AllocError!(T) { value: val }); }
+    }
+    let idx = (self.head + self.count) % self.buf.len();
+    let _ = self.buf.replace(idx, Some(val));
+    self.count += 1usize;
+    return Ok(());
+}
+
+// Appends `val` to the back of `self`. Panics on allocation failure.
+pub func pushBack!(T)(self: inout Deque!(T), val: own T) {
+    self.tryPushBack(val).orPanic("Deque.pushBack out of memory");
+}
+
+// Fallibly prepends `val` to the front of `self`, returning `Err(AllocError)` on OOM.
+pub func tryPushFront!(T)(self: inout Deque!(T), val: own T) -> Result!(void, alloc.AllocError!(T)) {
+    if self.count == self.buf.len() {
+        if !dequeGrow!(T)(self) { return Err(alloc.AllocError!(T) { value: val }); }
+    }
+    let cap = self.buf.len();
+    if self.head == 0usize { self.head = cap - 1usize; }
+    else { self.head -= 1usize; }
+    let _ = self.buf.replace(self.head, Some(val));
+    self.count += 1usize;
+    return Ok(());
+}
+
+// Prepends `val` to the front of `self`. Panics on allocation failure.
+pub func pushFront!(T)(self: inout Deque!(T), val: own T) {
+    self.tryPushFront(val).orPanic("Deque.pushFront out of memory");
+}
+
+// Removes and returns the front element of `self`, or `None` if empty.
+pub func popFront!(T)(self: inout Deque!(T)) -> Option!(T) {
+    if self.count == 0usize { return None; }
+    let item = self.buf.replace(self.head, None);
+    self.head = (self.head + 1usize) % self.buf.len();
+    self.count -= 1usize;
+    return item;
+}
+
+// Removes and returns the back element of `self`, or `None` if empty.
+pub func popBack!(T)(self: inout Deque!(T)) -> Option!(T) {
+    if self.count == 0usize { return None; }
+    self.count -= 1usize;
+    let idx = (self.head + self.count) % self.buf.len();
+    return self.buf.replace(idx, None);
+}
+
+// Returns a clone of the front element without removing it, or `None` if empty.
+pub func front!(T: Clone)(self: in Deque!(T)) -> Option!(T) {
+    if self.count == 0usize { return None; }
+    var res: Option!(T) = None;
+    self.buf.withRef(self.head, func(o: in Option!(T)) {
+            match o { Some(v) => { res = Some(v.clone()); }None => {} }
+    });
+    return res;
+}
+
+// Returns a clone of the back element without removing it, or `None` if empty.
+pub func back!(T: Clone)(self: in Deque!(T)) -> Option!(T) {
+    if self.count == 0usize { return None; }
+    let idx = (self.head + self.count - 1usize) % self.buf.len();
+    var res: Option!(T) = None;
+    self.buf.withRef(idx, func(o: in Option!(T)) {
+            match o { Some(v) => { res = Some(v.clone()); }None => {} }
+    });
+    return res;
+}
+
+// Invokes `f` with a mutable borrow of the element at logical index `i`.
+// Panics if `i >= self.len()`.
+pub func with!(T)(self: inout Deque!(T), i: usize, f: inout func(inout T)) {
+    if i >= self.count { panic("Deque.with index out of bounds"); }
+    let idx = (self.head + i) % self.buf.len();
+    let item = self.buf.replace(idx, None);
+    match item {
+        Some(v) => {
+            var mv = v;
+            f(mv);
+            let _ = self.buf.replace(idx, Some(mv));
+        }
+        None => { panic("Deque internal corruption"); }
+    }
+}
+
+// Rotates the deque left by `k` positions (modulo `self.len()`), moving front elements to the back.
+pub func rotateLeft!(T)(self: inout Deque!(T), k: usize) {
+    if self.count <= 1usize { return; }
+    let steps = k % self.count;
+    for _ in 0usize..steps {
+        match self.popFront() {
+            Some(v) => { self.pushBack(v); }
+            None => {}
+        }
+    }
+}
+
+// Rotates the deque right by `k` positions (modulo `self.len()`), moving back elements to the front.
+pub func rotateRight!(T)(self: inout Deque!(T), k: usize) {
+    if self.count <= 1usize { return; }
+    let steps = k % self.count;
+    for _ in 0usize..steps {
+        match self.popBack() {
+            Some(v) => { self.pushFront(v); }
+            None => {}
+        }
+    }
+}
+
+// =========================================================================
+// BinaryHeap!(T: Ord) — binary max-heap priority queue
+// =========================================================================
+
+// Binary max-heap priority queue ordered by `Ord`.
+pub struct BinaryHeap!(T: Ord) {
+    data: List!(T),
+    alloc: Allocator,
+}
+
+// Creates an empty `BinaryHeap` backed by allocator `a`.
+pub func binaryHeapNewIn!(T: Ord)(a: own Allocator) -> BinaryHeap!(T) {
+    return BinaryHeap!(T) {
+        data: List.newIn!(T)(a.clone()),
+        alloc: a,
+    };
+}
+
+// Creates an empty `BinaryHeap` using the global allocator.
+pub func binaryHeapNew!(T: Ord)() -> BinaryHeap!(T) {
+    return binaryHeapNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T: Ord)(self: in BinaryHeap!(T)) -> Allocator { return self.alloc.clone(); }
+// Returns the number of elements in the heap.
+pub func len!(T: Ord)(self: in BinaryHeap!(T)) -> usize { return self.data.len(); }
+// Returns `true` if the heap contains no elements.
+pub func isEmpty!(T: Ord)(self: in BinaryHeap!(T)) -> bool { return self.data.isEmpty(); }
+// Removes all elements from the heap.
+pub func clear!(T: Ord)(self: inout BinaryHeap!(T)) { self.data.clear(); }
+
+func sliceLessAt!(T: Ord)(xs: in[T], i: usize, j: usize) -> bool {
+    return xs[i].cmp(xs[j]).isLess();
+}
+
+func heapLessAt!(T: Ord)(xs: in List!(T), i: usize, j: usize) -> bool {
+    return sliceLessAt!(T)(xs, i, j);
+}
+
+func siftUp!(T: Ord)(xs: inout List!(T), start_idx: usize) {
+    var idx = start_idx;
+    while idx > 0usize {
+        let parent = (idx - 1usize) / 2usize;
+        if heapLessAt!(T)(xs, parent, idx) {
+            xs.swap(parent, idx);
+            idx = parent;
+        }else {
+            break;
+        }
+    }
+}
+
+func siftDown!(T: Ord)(xs: inout List!(T), start_idx: usize) {
+    let n = xs.len();
+    var idx = start_idx;
+    while true {
+        let left = idx * 2usize + 1usize;
+        if left >= n { break; }
+        var best = left;
+        let right = left + 1usize;
+        if right < n && heapLessAt!(T)(xs, best, right) {
+            best = right;
+        }
+        if heapLessAt!(T)(xs, idx, best) {
+            xs.swap(idx, best);
+            idx = best;
+        }else {
+            break;
+        }
+    }
+}
+
+// Fallibly pushes `val` onto the heap, returning `Err(AllocError)` on allocation failure.
+pub func tryPush!(T: Ord)(self: inout BinaryHeap!(T), val: own T) -> Result!(void, alloc.AllocError!(T)) {
+    self.data.tryPush(val)?;
+    siftUp!(T)(self.data, self.data.len() - 1usize);
+    return Ok(());
+}
+
+// Pushes `val` onto the heap in O(log n) time. Panics on allocation failure.
+pub func push!(T: Ord)(self: inout BinaryHeap!(T), val: own T) {
+    self.data.push(val);
+    siftUp!(T)(self.data, self.data.len() - 1usize);
+}
+
+// Removes and returns the greatest element in O(log n) time, or `None` if empty.
+pub func pop!(T: Ord)(self: inout BinaryHeap!(T)) -> Option!(T) {
+    if self.data.len() == 0usize { return None; }
+    let top = self.data.swapRemove(0usize);
+    if self.data.len() > 1usize {
+        siftDown!(T)(self.data, 0usize);
+    }
+    return Some(top);
+}
+
+// Returns a clone of the greatest element without removing it, or `None` if empty.
+pub func peek!(T: Ord + Clone)(self: in BinaryHeap!(T)) -> Option!(T) {
+    if self.data.len() == 0usize { return None; }
+    var out: Option!(T) = None;
+    self.data.withRef(0usize, func(v: in T) { out = Some(v.clone()); });
+    return out;
+}
+
+// =========================================================================
+// BitSet — growable dense bit set
+// =========================================================================
+
+// Growable dense bit set backed by 64-bit words.
+pub struct BitSet {
+    words: List!(u64),
+    alloc: Allocator,
+}
+
+// Creates an empty `BitSet` backed by allocator `a`.
+pub func bitSetNewIn(a: own Allocator) -> BitSet {
+    return BitSet { words: List.newIn!(u64)(a.clone()), alloc: a };
+}
+
+// Creates an empty `BitSet` using the global allocator.
+pub func bitSetNew() -> BitSet {
+    return bitSetNewIn(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator(self: in BitSet) -> Allocator { return self.alloc.clone(); }
+
+// Returns the current bit capacity of `self` (always a multiple of 64).
+pub func len(self: in BitSet) -> usize {
+    return self.words.len() * 64usize;
+}
+
+func ensureWord(self: inout BitSet, widx: usize) {
+    while self.words.len() <= widx {
+        self.words.push(0u64);
+    }
+}
+
+// Sets `bit` to `1`, growing the backing word array as needed.
+pub func set(self: inout BitSet, bit: usize) {
+    let w = bit / 64usize;
+    let b = cast!(u64)(bit % 64usize);
+    ensureWord(self, w);
+    self.words[w] = self.words[w] | (1u64 << b);
+}
+
+// Clears `bit` to `0`. No-op if `bit` is beyond the current backing capacity.
+pub func clearBit(self: inout BitSet, bit: usize) {
+    let w = bit / 64usize;
+    if w >= self.words.len() { return; }
+    let b = cast!(u64)(bit % 64usize);
+    self.words[w] = self.words[w] & (~(1u64 << b));
+}
+
+// Flips `bit` between `0` and `1`, growing the backing word array as needed.
+pub func toggle(self: inout BitSet, bit: usize) {
+    let w = bit / 64usize;
+    let b = cast!(u64)(bit % 64usize);
+    ensureWord(self, w);
+    self.words[w] = self.words[w] ^ (1u64 << b);
+}
+
+// Returns `true` if `bit` is set to `1`, or `false` if cleared or out of range.
+pub func test(self: in BitSet, bit: usize) -> bool {
+    let w = bit / 64usize;
+    if w >= self.words.len() { return false; }
+    let b = cast!(u64)(bit % 64usize);
+    return(self.words[w] & (1u64 << b)) != 0u64;
+}
+
+// Returns the total number of `1` bits (population count) in `self`.
+pub func countOnes(self: in BitSet) -> usize {
+    var total: usize = 0usize;
+    for i in 0usize..self.words.len() {
+        var v = self.words[i];
+        while v != 0u64 {
+            v = v & (v - 1u64);
+            total += 1usize;
+        }
+    }
+    return total;
+}
+
+// Returns the lowest index of a set bit in `self`, or `None` if no bits are set.
+pub func firstSet(self: in BitSet) -> Option!(usize) {
+    for i in 0usize..self.words.len() {
+        let w = self.words[i];
+        if w != 0u64 {
+            for b in 0usize..64usize {
+                if(w & (1u64 << cast!(u64)(b))) != 0u64 {
+                    return Some(i * 64usize + b);
+                }
+            }
+        }
+    }
+    return None;
+}
+
+// Sets every bit in `self` that is set in `other` (`self |= other`), growing if needed.
+pub func unionWith(self: inout BitSet, other: in BitSet) {
+    for i in 0usize..other.words.len() {
+        ensureWord(self, i);
+        self.words[i] = self.words[i] | other.words[i];
+    }
+}
+
+// Retains only bits set in both `self` and `other` (`self &= other`).
+pub func intersectWith(self: inout BitSet, other: in BitSet) {
+    for i in 0usize..self.words.len() {
+        if i < other.words.len() {
+            self.words[i] = self.words[i] & other.words[i];
+        }else {
+            self.words[i] = 0u64;
+        }
+    }
+}
+
+// =========================================================================
+// BTreeMap!(K: Ord, V) & BTreeSet!(T: Ord) — ordered associative containers
+// =========================================================================
+
+struct OrdEntry!(K, V) {
+    key: K,
+    val: V,
+}
+
+// Ordered map storing key-value entries sorted by `Ord` with binary search lookup.
+pub struct BTreeMap!(K: Ord, V) {
+    entries: List!(OrdEntry!(K, V)),
+    alloc: Allocator,
+}
+
+// Creates an empty `BTreeMap` backed by allocator `a`.
+pub func btreeMapNewIn!(K: Ord, V)(a: own Allocator) -> BTreeMap!(K, V) {
+    return BTreeMap!(K, V) {
+        entries: List.newIn!(OrdEntry!(K, V))(a.clone()),
+        alloc: a,
+    };
+}
+
+// Creates an empty `BTreeMap` using the global allocator.
+pub func btreeMapNew!(K: Ord, V)() -> BTreeMap!(K, V) {
+    return btreeMapNewIn!(K, V)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(K: Ord, V)(self: in BTreeMap!(K, V)) -> Allocator { return self.alloc.clone(); }
+// Returns the number of entries in `self`.
+pub func len!(K: Ord, V)(self: in BTreeMap!(K, V)) -> usize { return self.entries.len(); }
+// Returns `true` if `self` contains no entries.
+pub func isEmpty!(K: Ord, V)(self: in BTreeMap!(K, V)) -> bool { return self.entries.isEmpty(); }
+// Removes all entries from `self`.
+pub func clear!(K: Ord, V)(self: inout BTreeMap!(K, V)) { self.entries.clear(); }
+
+// Returns the index of the first entry with key `>= key` (or `self.len()` if all keys are smaller).
+pub func lowerBound!(K: Ord, V)(self: in BTreeMap!(K, V), key: in K) -> usize {
+    var lo: usize = 0usize;
+    var hi = self.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        var lt = false;
+        self.entries.withRef(mid, func(e: in OrdEntry!(K, V)) {
+                lt = e.key.cmp(key).isLess();
+        });
+        if lt { lo = mid + 1usize; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Fallibly inserts `(key, val)` in sorted order, returning `Ok(Some(old_val))` on replacement
+// or `Ok(None)` on new insertion, or `Err(AllocError)` carrying `(key, val)` on OOM.
+pub func tryInsert!(K: Ord, V)(self: inout BTreeMap!(K, V), key: own K, val: own V) -> Result!(Option!(V), alloc.AllocError!((K, V))) {
+    let idx = self.lowerBound(key);
+    if idx < self.entries.len() {
+        var is_eq = false;
+        self.entries.withRef(idx, func(e: in OrdEntry!(K, V)) {
+                is_eq = e.key.cmp(key).isEqual();
+        });
+        if is_eq {
+            let old = self.entries.replace(idx, OrdEntry!(K, V) { key: key, val: val });
+            let OrdEntry { key: _, val: ov } = old;
+            return Ok(Some(ov));
+        }
+    }
+    match self.entries.tryPush(OrdEntry!(K, V) { key: key, val: val }) {
+        Err(ae) => {
+            let AllocError { value } = ae;
+            let OrdEntry { key: rk, val: rv } = value;
+            return Err(alloc.AllocError!((K, V)) { value: (rk, rv) });
+        }
+        Ok(_) => {
+            var pos = self.entries.len() - 1usize;
+            while pos > idx {
+                self.entries.swap(pos - 1usize, pos);
+                pos -= 1usize;
+            }
+            return Ok(None);
+        }
+    }
+}
+
+// Inserts `(key, val)` in sorted order, returning the previous value if `key` existed.
+// Panics on allocation failure.
+pub func insert!(K: Ord, V)(self: inout BTreeMap!(K, V), key: own K, val: own V) -> Option!(V) {
+    return self.tryInsert(key, val).orPanic("BTreeMap.insert out of memory");
+}
+
+// Returns `true` if `self` contains `key`.
+pub func contains!(K: Ord, V)(self: in BTreeMap!(K, V), key: in K) -> bool {
+    let idx = self.lowerBound(key);
+    if idx >= self.entries.len() { return false; }
+    var eq_k = false;
+    self.entries.withRef(idx, func(e: in OrdEntry!(K, V)) { eq_k = e.key.cmp(key).isEqual(); });
+    return eq_k;
+}
+
+// Removes and returns the value associated with `key`, or `None` if absent.
+pub func remove!(K: Ord, V)(self: inout BTreeMap!(K, V), key: in K) -> Option!(V) {
+    let idx = self.lowerBound(key);
+    if idx >= self.entries.len() { return None; }
+    var eq_k = false;
+    self.entries.withRef(idx, func(e: in OrdEntry!(K, V)) { eq_k = e.key.cmp(key).isEqual(); });
+    if !eq_k { return None; }
+    let removed = self.entries.take(idx);
+    let OrdEntry { key: _, val } = removed;
+    return Some(val);
+}
+
+// Returns a cloned copy of the value associated with `key`, or `None` if absent.
+pub func get!(K: Ord, V: Clone)(self: in BTreeMap!(K, V), key: in K) -> Option!(V) {
+    let idx = self.lowerBound(key);
+    if idx >= self.entries.len() { return None; }
+    var out: Option!(V) = None;
+    self.entries.withRef(idx, func(e: in OrdEntry!(K, V)) {
+            if e.key.cmp(key).isEqual() { out = Some(e.val.clone()); }
+    });
+    return out;
+}
+
+func ordEntryWith!(K, V)(entries: inout[OrdEntry!(K, V)], idx: usize, f: inout func(inout V)) {
+    f(entries[idx].val);
+}
+
+// Invokes `f` with a mutable borrow of the value for `key` if present.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func with!(K: Ord, V)(self: inout BTreeMap!(K, V), key: in K, f: inout func(inout V)) -> bool {
+    let idx = self.lowerBound(key);
+    if idx >= self.entries.len() { return false; }
+    var eq_k = false;
+    self.entries.withRef(idx, func(e: in OrdEntry!(K, V)) { eq_k = e.key.cmp(key).isEqual(); });
+    if !eq_k { return false; }
+    ordEntryWith!(K, V)(self.entries, idx, f);
+    return true;
+}
+
+// Returns a clone of the smallest key in `self`, or `None` if empty.
+pub func minKey!(K: Ord + Clone, V)(self: in BTreeMap!(K, V)) -> Option!(K) {
+    if self.entries.len() == 0usize { return None; }
+    var out: Option!(K) = None;
+    self.entries.withRef(0usize, func(e: in OrdEntry!(K, V)) { out = Some(e.key.clone()); });
+    return out;
+}
+
+// Returns a clone of the largest key in `self`, or `None` if empty.
+pub func maxKey!(K: Ord + Clone, V)(self: in BTreeMap!(K, V)) -> Option!(K) {
+    if self.entries.len() == 0usize { return None; }
+    var out: Option!(K) = None;
+    self.entries.withRef(self.entries.len() - 1usize, func(e: in OrdEntry!(K, V)) { out = Some(e.key.clone()); });
+    return out;
+}
+
+// Ordered set of unique elements sorted by `Ord`, backed by `BTreeMap!(T, u8)`.
+pub struct BTreeSet!(T: Ord) {
+    inner: BTreeMap!(T, u8),
+}
+
+// Creates an empty `BTreeSet` backed by allocator `a`.
+pub func btreeSetNewIn!(T: Ord)(a: own Allocator) -> BTreeSet!(T) {
+    return BTreeSet!(T) { inner: btreeMapNewIn!(T, u8)(a) };
+}
+
+// Creates an empty `BTreeSet` using the global allocator.
+pub func btreeSetNew!(T: Ord)() -> BTreeSet!(T) {
+    return btreeSetNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T: Ord)(self: in BTreeSet!(T)) -> Allocator { return self.inner.allocator(); }
+// Returns the number of elements in `self`.
+pub func len!(T: Ord)(self: in BTreeSet!(T)) -> usize { return self.inner.len(); }
+// Returns `true` if `self` contains no elements.
+pub func isEmpty!(T: Ord)(self: in BTreeSet!(T)) -> bool { return self.inner.isEmpty(); }
+// Removes all elements from `self`.
+pub func clear!(T: Ord)(self: inout BTreeSet!(T)) { self.inner.clear(); }
+// Inserts `val` into `self`, returning `true` if newly inserted or `false` if already present.
+pub func insert!(T: Ord)(self: inout BTreeSet!(T), val: own T) -> bool { return self.inner.insert(val, 1u8).isNone(); }
+// Returns `true` if `self` contains `val`.
+pub func contains!(T: Ord)(self: in BTreeSet!(T), val: in T) -> bool { return self.inner.contains(val); }
+// Removes `val` from `self`, returning `true` if it was present.
+pub func remove!(T: Ord)(self: inout BTreeSet!(T), val: in T) -> bool { return self.inner.remove(val).isSome(); }
+// Returns a clone of the smallest element in `self`, or `None` if empty.
+pub func minKey!(T: Ord + Clone)(self: in BTreeSet!(T)) -> Option!(T) { return self.inner.minKey(); }
+// Returns a clone of the largest element in `self`, or `None` if empty.
+pub func maxKey!(T: Ord + Clone)(self: in BTreeSet!(T)) -> Option!(T) { return self.inner.maxKey(); }
+
+// =========================================================================
+// LruCache!(K: Hash + Eq, V) — bounded least-recently-used cache
+// =========================================================================
+
+struct LruEntry!(K, V) {
+    key: K,
+    val: V,
+    last_used: u64,
+}
+
+// Bounded least-recently-used (LRU) cache that evicts the least recently accessed entry when full.
+pub struct LruCache!(K: Hash + Eq, V) {
+    cap: usize,
+    clock: u64,
+    items: List!(LruEntry!(K, V)),
+    alloc: Allocator,
+}
+
+// Creates an empty `LruCache` backed by allocator `a` with capacity `max(cap, 1)`.
+pub func lruCacheNewIn!(K: Hash + Eq, V)(a: own Allocator, cap: usize) -> LruCache!(K, V) {
+    var c = cap;
+    if c == 0usize { c = 1usize; }
+    return LruCache!(K, V) {
+        cap: c,
+        clock: 0u64,
+        items: List.newIn!(LruEntry!(K, V))(a.clone()),
+        alloc: a,
+    };
+}
+
+// Creates an empty `LruCache` using the global allocator with capacity `max(cap, 1)`.
+pub func lruCacheNew!(K: Hash + Eq, V)(cap: usize) -> LruCache!(K, V) {
+    return lruCacheNewIn!(K, V)(Allocator.global(), cap);
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(K: Hash + Eq, V)(self: in LruCache!(K, V)) -> Allocator { return self.alloc.clone(); }
+// Returns the number of entries currently cached in `self`.
+pub func len!(K: Hash + Eq, V)(self: in LruCache!(K, V)) -> usize { return self.items.len(); }
+
+func lruFind!(K: Hash + Eq, V)(self: in LruCache!(K, V), key: in K) -> Option!(usize) {
+    for i in 0usize..self.items.len() {
+        var hit = false;
+        self.items.withRef(i, func(e: in LruEntry!(K, V)) { hit = e.key.eq(key); });
+        if hit { return Some(i); }
+    }
+    return None;
+}
+
+// Returns `true` if `key` is present in `self` without updating its recency.
+pub func contains!(K: Hash + Eq, V)(self: in LruCache!(K, V), key: in K) -> bool {
+    return lruFind!(K, V)(self, key).isSome();
+}
+
+// Fallibly inserts `(key, val)` and marks it most-recently-used, evicting the LRU entry if at capacity.
+// Returns `Ok(Some(old_val))` on replacement, `Ok(None)` on new insertion, or `Err(AllocError)` on OOM.
+pub func tryInsert!(K: Hash + Eq, V)(self: inout LruCache!(K, V), key: own K, val: own V) -> Result!(Option!(V), alloc.AllocError!((K, V))) {
+    self.clock += 1u64;
+    let ts = self.clock;
+    match lruFind!(K, V)(self, key) {
+        Some(idx) => {
+            let old = self.items.replace(idx, LruEntry!(K, V) { key: key, val: val, last_used: ts });
+            let LruEntry { key: _, val: ov, last_used: _ } = old;
+            return Ok(Some(ov));
+        }
+        None => {}
+    }
+    if self.items.len() >= self.cap {
+        var evict_idx: usize = 0usize;
+        var min_ts: u64 = 18446744073709551615u64;
+        for i in 0usize..self.items.len() {
+            self.items.withRef(i, func(e: in LruEntry!(K, V)) {
+                    if e.last_used < min_ts {
+                        min_ts = e.last_used;
+                        evict_idx = i;
+                }
+            });
+        }
+        let _ = self.items.replace(evict_idx, LruEntry!(K, V) { key: key, val: val, last_used: ts });
+        return Ok(None);
+    }
+    match self.items.tryPush(LruEntry!(K, V) { key: key, val: val, last_used: ts }) {
+        Ok(_) => { return Ok(None); }
+        Err(ae) => {
+            let AllocError { value } = ae;
+            let LruEntry { key: rk, val: rv, last_used: _ } = value;
+            return Err(alloc.AllocError!((K, V)) { value: (rk, rv) });
+        }
+    }
+}
+
+// Inserts `(key, val)` and marks it most-recently-used, evicting the LRU entry if at capacity.
+// Returns the previous value if `key` already existed. Panics on allocation failure.
+pub func insert!(K: Hash + Eq, V)(self: inout LruCache!(K, V), key: own K, val: own V) -> Option!(V) {
+    return self.tryInsert(key, val).orPanic("LruCache.insert out of memory");
+}
+
+// Returns a clone of the value for `key` and refreshes its recency, or `None` if absent.
+pub func get!(K: Hash + Eq, V: Clone)(self: inout LruCache!(K, V), key: in K) -> Option!(V) {
+    match lruFind!(K, V)(self, key) {
+        None => { return None; }
+        Some(idx) => {
+            self.clock += 1u64;
+            let ts = self.clock;
+            var out: Option!(V) = None;
+            self.items.with(idx, func(e: inout LruEntry!(K, V)) {
+                    e.last_used = ts;
+                    out = Some(e.val.clone());
+            });
+            return out;
+        }
+    }
+}
+
+func lruEntryWith!(K, V)(items: inout[LruEntry!(K, V)], idx: usize, ts: u64, f: inout func(inout V)) {
+    items[idx].last_used = ts;
+    f(items[idx].val);
+}
+
+// Invokes `f` with a mutable borrow of the value for `key` and refreshes its recency.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func with!(K: Hash + Eq, V)(self: inout LruCache!(K, V), key: in K, f: inout func(inout V)) -> bool {
+    match lruFind!(K, V)(self, key) {
+        None => { return false; }
+        Some(idx) => {
+            self.clock += 1u64;
+            let ts = self.clock;
+            lruEntryWith!(K, V)(self.items, idx, ts, f);
+            return true;
+        }
+    }
+}
+
+// =========================================================================
+// Pool!(T) & Handle!(T) — generational arena pool with Copy handles
+// =========================================================================
+
+// Generational `Copy` handle referencing a slot inside a `Pool!(T)`.
+pub struct Handle!(T) {
+    // Zero-based slot index within the pool.
+    pub index: u32,
+    // Generation counter used to reject stale handles after removal and slot reuse.
+    pub generation: u32,
+}
+
+struct PoolSlot!(T) {
+    generation: u32,
+    value: Option!(T),
+}
+
+// Generational arena pool that allocates stable `Handle!(T)` tokens and safely rejects stale handles.
+pub struct Pool!(T) {
+    slots: List!(PoolSlot!(T)),
+    free_list: List!(u32),
+    count: usize,
+    alloc: Allocator,
+}
+
+// Creates an empty `Pool` backed by allocator `a`.
+pub func poolNewIn!(T)(a: own Allocator) -> Pool!(T) {
+    return Pool!(T) {
+        slots: List.newIn!(PoolSlot!(T))(a.clone()),
+        free_list: List.newIn!(u32)(a.clone()),
+        count: 0usize,
+        alloc: a,
+    };
+}
+
+// Creates an empty `Pool` using the global allocator.
+pub func poolNew!(T)() -> Pool!(T) {
+    return poolNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T)(self: in Pool!(T)) -> Allocator { return self.alloc.clone(); }
+// Returns the number of live elements currently stored in `self`.
+pub func len!(T)(self: in Pool!(T)) -> usize { return self.count; }
+
+// Inserts `val` into a free or newly appended slot and returns its generational `Handle!(T)`.
+pub func insert!(T)(self: inout Pool!(T), val: own T) -> Handle!(T) {
+    match self.free_list.pop() {
+        Some(idx) => {
+            var gen: u32 = 1u32;
+            self.slots.withRef(cast!(usize)(idx), func(s: in PoolSlot!(T)) { gen = s.generation; });
+            let _ = self.slots.replace(cast!(usize)(idx), PoolSlot!(T) { generation: gen, value: Some(val) });
+            self.count += 1usize;
+            return Handle!(T) { index: idx, generation: gen };
+        }
+        None => {
+            let idx = cast!(u32)(self.slots.len());
+            self.slots.push(PoolSlot!(T) { generation: 1u32, value: Some(val) });
+            self.count += 1usize;
+            return Handle!(T) { index: idx, generation: 1u32 };
+        }
+    }
+}
+
+// Returns `true` if `h` refers to a currently occupied slot with a matching generation.
+pub func contains!(T)(self: in Pool!(T), h: Handle!(T)) -> bool {
+    let idx = cast!(usize)(h.index);
+    if idx >= self.slots.len() { return false; }
+    var ok = false;
+    self.slots.withRef(idx, func(s: in PoolSlot!(T)) {
+            ok = (s.generation == h.generation) && s.value.isSome();
+    });
+    return ok;
+}
+
+// Removes and returns the value referenced by `h`, incrementing the slot's generation to
+// invalidate stale handles. Returns `None` if `h` is invalid or stale.
+pub func remove!(T)(self: inout Pool!(T), h: Handle!(T)) -> Option!(T) {
+    if !self.contains(h) { return None; }
+    let idx = cast!(usize)(h.index);
+    let next_gen = h.generation +% 1u32;
+    let empty_v: Option!(T) = None;
+    let old = self.slots.replace(idx, PoolSlot!(T) { generation: next_gen, value: empty_v });
+    self.free_list.push(h.index);
+    self.count -= 1usize;
+    let PoolSlot { generation: _, value } = old;
+    return value;
+}
+
+func optClone!(T: Clone)(o: in Option!(T)) -> Option!(T) {
+    match o {
+        Some(v) => { return Some(v.clone()); }
+        None => { return None; }
+    }
+}
+
+// Returns a clone of the value referenced by `h`, or `None` if `h` is invalid or stale.
+pub func get!(T: Clone)(self: in Pool!(T), h: Handle!(T)) -> Option!(T) {
+    if !self.contains(h) { return None; }
+    var out: Option!(T) = None;
+    self.slots.withRef(cast!(usize)(h.index), func(s: in PoolSlot!(T)) {
+            out = optClone!(T)(s.value);
+    });
+    return out;
+}
+
+// Invokes `f` with a mutable borrow of the value referenced by `h`.
+// Returns `true` if `h` is live, or `false` if invalid or stale.
+pub func with!(T)(self: inout Pool!(T), h: Handle!(T), f: inout func(inout T)) -> bool {
+    if !self.contains(h) { return false; }
+    let idx = cast!(usize)(h.index);
+    let empty_v: Option!(T) = None;
+    let old = self.slots.replace(idx, PoolSlot!(T) { generation: h.generation, value: empty_v });
+    let PoolSlot { generation, value } = old;
+    match value {
+        Some(v) => {
+            var mv = v;
+            f(mv);
+            let _ = self.slots.replace(idx, PoolSlot!(T) { generation: generation, value: Some(mv) });
+            return true;
+        }
+        None => { return false; }
+    }
+}
+
+// =========================================================================
+// IndexedMap!(K: Hash + Eq, V) — insertion-ordered hash map with O(1) indexing
+// =========================================================================
+
+struct IndexedEntry!(K, V) {
+    hash: u64,
+    key: K,
+    val: V,
+}
+
+struct IndexTableRaw {
+    ctrl: *inout u8,
+    indices: *inout usize,
+    cap: usize,
+    alloc_bytes: usize,
+    alloc_align: usize,
+    alloc: Allocator,
+}
+
+unsafe impl Send for IndexTableRaw;
+
+func drop(self: inout IndexTableRaw) {
+    if self.cap > 0usize {
+        unsafe {
+            lm_alloc_free_bytes(self.alloc, self.ctrl, self.alloc_bytes, self.alloc_align);
+            self.ctrl = cast!(*inout u8)(0usize);
+            self.indices = cast!(*inout usize)(0usize);
+            self.cap = 0usize;
+            self.alloc_bytes = 0usize;
+        }
+    }
+}
+
+// Insertion-ordered hash map pairing a dense entry list with an 8-byte SWAR hash index table.
+// Supports O(1) hash lookup, O(1) positional indexing, deterministic insertion-order iteration,
+// O(1) `swapRemove`, and order-preserving `shiftRemove` / `remove`.
+pub struct IndexedMap!(K: Hash + Eq, V) {
+    table: IndexTableRaw,
+    entries: List!(IndexedEntry!(K, V)),
+    tombstones: usize,
+}
+
+// Creates an empty `IndexedMap` backed by allocator `a`.
+pub func indexedMapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> IndexedMap!(K, V) {
+    let entries_alloc = a.clone();
+    return IndexedMap!(K, V) {
+        table: IndexTableRaw {
+            ctrl: unsafe(cast!(*inout u8)(0usize)),
+            indices: unsafe(cast!(*inout usize)(0usize)),
+            cap: 0usize,
+            alloc_bytes: 0usize,
+            alloc_align: 8usize,
+            alloc: a,
+        },
+        entries: List.newIn!(IndexedEntry!(K, V))(entries_alloc),
+        tombstones: 0usize,
+    };
+}
+
+// Creates an empty `IndexedMap` using the global allocator.
+pub func indexedMapNew!(K: Hash + Eq, V)() -> IndexedMap!(K, V) {
+    return indexedMapNewIn!(K, V)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(K: Hash + Eq, V)(self: in IndexedMap!(K, V)) -> Allocator {
+    return self.table.alloc.clone();
+}
+
+// Returns the number of live key-value entries in `self`.
+pub func len!(K: Hash + Eq, V)(self: in IndexedMap!(K, V)) -> usize {
+    return self.entries.len();
+}
+
+// Returns `true` if `self` contains no entries.
+pub func isEmpty!(K: Hash + Eq, V)(self: in IndexedMap!(K, V)) -> bool {
+    return self.entries.len() == 0usize;
+}
+
+// Removes all entries and tombstones from `self`, retaining allocated capacity.
+pub func clear!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V)) {
+    self.entries.clear();
+    if self.table.cap > 0usize {
+        unsafe(lm_bytes_zero(self.table.ctrl, self.table.cap));
+    }
+    self.tombstones = 0usize;
+}
+
+func indexTableInsertSlot(table: inout IndexTableRaw, tombstones: inout usize, h: u64, eidx: usize) {
+    let cap = table.cap;
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let tag = h2Tag(h);
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(table.ctrl.offset(cast!(isize)(pos)))));
+        let avail = (~w) & SWAR_HIGHS;
+        if avail != 0u64 {
+            let target = pos + swarFirstByte(avail);
+            let old_c = unsafe(__ptrRead!(u8)(cast!(*const u8)(table.ctrl.offset(cast!(isize)(target)))));
+            if old_c == CTRL_TOMB {
+                tombstones -= 1usize;
+            }
+            unsafe(__ptrWrite!(u8)(table.ctrl.offset(cast!(isize)(target)), tag));
+            unsafe(__ptrWrite!(usize)(table.indices.offset(cast!(isize)(target)), eidx));
+            return;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+}
+
+func indexTableDeleteEntry(table: inout IndexTableRaw, tombstones: inout usize, h: u64, target_eidx: usize) {
+    let cap = table.cap;
+    if cap == 0usize { return; }
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(table.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let slot = pos + swarFirstByte(m);
+            let eidx = unsafe(__ptrRead!(usize)(cast!(*const usize)(table.indices.offset(cast!(isize)(slot)))));
+            if eidx == target_eidx {
+                let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+                if em != 0u64 {
+                    unsafe(__ptrWrite!(u8)(table.ctrl.offset(cast!(isize)(slot)), CTRL_EMPTY));
+                }else {
+                    unsafe(__ptrWrite!(u8)(table.ctrl.offset(cast!(isize)(slot)), CTRL_TOMB));
+                    tombstones += 1usize;
+                }
+                return;
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            return;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+}
+
+func indexTableUpdateEntry(table: inout IndexTableRaw, h: u64, old_eidx: usize, new_eidx: usize) {
+    let cap = table.cap;
+    if cap == 0usize { return; }
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(table.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let slot = pos + swarFirstByte(m);
+            let eidx = unsafe(__ptrRead!(usize)(cast!(*const usize)(table.indices.offset(cast!(isize)(slot)))));
+            if eidx == old_eidx {
+                unsafe(__ptrWrite!(usize)(table.indices.offset(cast!(isize)(slot)), new_eidx));
+                return;
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            return;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+}
+
+func indexedRehash!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), new_cap: usize) -> bool {
+    let isize_bytes = mem.sizeOf!(usize)();
+    var ialign = mem.alignOf!(usize)();
+    if ialign < 8usize { ialign = 8usize; }
+    let max_usize = 0usize -% 1usize;
+    if new_cap > max_usize - ialign {
+        return false;
+    }
+    let indices_off = (new_cap + ialign - 1usize) & ~(ialign - 1usize);
+    if isize_bytes > 0usize && new_cap > (max_usize - indices_off) / isize_bytes {
+        return false;
+    }
+    let total_bytes = indices_off + new_cap * isize_bytes;
+
+    let mem_ptr = unsafe(lm_alloc_try_bytes(self.table.alloc, total_bytes, ialign));
+    if unsafe(cast!(usize)(mem_ptr) == 0usize) {
+        return false;
+    }
+    unsafe(lm_bytes_zero(mem_ptr, new_cap));
+    let new_indices = unsafe(cast!(*inout usize)(mem_ptr.offset(cast!(isize)(indices_off))));
+
+    let old_ctrl = self.table.ctrl;
+    let old_cap = self.table.cap;
+    let old_bytes = self.table.alloc_bytes;
+    let old_align = self.table.alloc_align;
+
+    self.table.ctrl = mem_ptr;
+    self.table.indices = new_indices;
+    self.table.cap = new_cap;
+    self.table.alloc_bytes = total_bytes;
+    self.table.alloc_align = ialign;
+    self.tombstones = 0usize;
+
+    let n = self.entries.len();
+    for i in 0usize..n {
+        var h: u64 = 0u64;
+        self.entries.withRef(i, func(e: in IndexedEntry!(K, V)) {
+                h = e.hash;
+        });
+        indexTableInsertSlot(self.table, self.tombstones, h, i);
+    }
+
+    if old_cap > 0usize {
+        unsafe(lm_alloc_free_bytes(self.table.alloc, old_ctrl, old_bytes, old_align));
+    }
+    return true;
+}
+
+func indexedFindEntry!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), key: in K, h: u64) -> Option!(usize) {
+    let cap = self.table.cap;
+    if cap == 0usize { return None; }
+    let gmask = (cap - 1usize) & ~7usize;
+    let ngroups = cap >> 3usize;
+    let tag = h2Tag(h);
+    let pat = cast!(u64)(tag) *% SWAR_ONES;
+    var pos = cast!(usize)(h) & gmask;
+    var step: usize = 0usize;
+    for _ in 0usize..ngroups {
+        let w = unsafe(__ptrRead!(u64)(cast!(*const u64)(self.table.ctrl.offset(cast!(isize)(pos)))));
+        let x = w ^ pat;
+        var m = (x -% SWAR_ONES) & (~x) & SWAR_HIGHS;
+        for _ in 0usize..8usize {
+            if m == 0u64 { break; }
+            let slot = pos + swarFirstByte(m);
+            let eidx = unsafe(__ptrRead!(usize)(cast!(*const usize)(self.table.indices.offset(cast!(isize)(slot)))));
+            var matched = false;
+            self.entries.withRef(eidx, func(e: in IndexedEntry!(K, V)) {
+                    if e.hash == h && e.key.eq(key) {
+                        matched = true;
+                }
+            });
+            if matched {
+                return Some(eidx);
+            }
+            m = m & (m -% 1u64);
+        }
+        let em = (w -% SWAR_ONES) & (~w) & SWAR_HIGHS;
+        if em != 0u64 {
+            return None;
+        }
+        step += 8usize;
+        pos = (pos + step) & gmask;
+    }
+    return None;
+}
+
+// Fallibly inserts `(key, val)`, preserving existing position on replacement or appending at the end.
+// Returns `Ok(Some(old_val))` on replacement, `Ok(None)` on new insertion, or `Err(AllocError)` carrying `(key, val)` on OOM.
+pub func tryInsert!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: own K, val: own V) -> Result!(Option!(V), alloc.AllocError!((K, V))) {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        Some(eidx) => {
+            let old = self.entries.replace(eidx, IndexedEntry!(K, V) { hash: h, key: key, val: val });
+            let IndexedEntry { hash: _, key: _, val: old_v } = old;
+            return Ok(Some(old_v));
+        }
+        None => {}
+    }
+
+    if self.table.cap == 0usize || (self.entries.len() + self.tombstones + 1usize) * 8usize >= self.table.cap * 7usize {
+        var ncap: usize = 16usize;
+        if self.table.cap > 0usize {
+            if self.entries.len() * 2usize < self.table.cap { ncap = self.table.cap; }
+            else { ncap = self.table.cap * 2usize; }
+        }
+        if !indexedRehash!(K, V)(self, ncap) {
+            return Err(alloc.AllocError!((K, V)) { value: (key, val) });
+        }
+    }
+
+    let new_idx = self.entries.len();
+    match self.entries.tryPush(IndexedEntry!(K, V) { hash: h, key: key, val: val }) {
+        Ok(_) => {}
+        Err(ae) => {
+            let AllocError { value } = ae;
+            let IndexedEntry { hash: _, key: rk, val: rv } = value;
+            return Err(alloc.AllocError!((K, V)) { value: (rk, rv) });
+        }
+    }
+    indexTableInsertSlot(self.table, self.tombstones, h, new_idx);
+    return Ok(None);
+}
+
+// Inserts `(key, val)`, preserving existing position on replacement or appending at the end.
+// Returns the previous value if `key` was already present. Panics on allocation failure.
+pub func insert!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: own K, val: own V) -> Option!(V) {
+    return self.tryInsert(key, val).orPanic("IndexedMap.insert out of memory");
+}
+
+// Returns `true` if `self` contains an entry for `key`.
+pub func contains!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), key: in K) -> bool {
+    let h = hashKey!(K)(key);
+    return indexedFindEntry!(K, V)(self, key, h).isSome();
+}
+
+// Returns the dense positional index (`0..len()`) of `key`, or `None` if absent.
+pub func indexOf!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), key: in K) -> Option!(usize) {
+    let h = hashKey!(K)(key);
+    return indexedFindEntry!(K, V)(self, key, h);
+}
+
+// Returns a cloned copy of the value associated with `key`, or `None` if absent.
+pub func get!(K: Hash + Eq, V: Clone)(self: in IndexedMap!(K, V), key: in K) -> Option!(V) {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        None => { return None; }
+        Some(eidx) => {
+            var out: Option!(V) = None;
+            self.entries.withRef(eidx, func(e: in IndexedEntry!(K, V)) {
+                    out = Some(e.val.clone());
+            });
+            return out;
+        }
+    }
+}
+
+// Invokes `f` with an immutable borrow of the value for `key` if present.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func withRef!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), key: in K, f: inout func(in V)) -> bool {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        None => { return false; }
+        Some(eidx) => {
+            self.entries.withRef(eidx, func(e: in IndexedEntry!(K, V)) {
+                    f(e.val);
+            });
+            return true;
+        }
+    }
+}
+
+// Invokes `f` with a mutable borrow of the value for `key` if present.
+// Returns `true` if `key` was found, or `false` otherwise.
+pub func with!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: in K, f: inout func(inout V)) -> bool {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        None => { return false; }
+        Some(eidx) => {
+            self.entries.with(eidx, func(e: inout IndexedEntry!(K, V)) {
+                    f(e.val);
+            });
+            return true;
+        }
+    }
+}
+
+// Returns a cloned `(key, val)` pair at positional `index`, or `None` if out of bounds.
+pub func getIndex!(K: Hash + Eq + Clone, V: Clone)(self: in IndexedMap!(K, V), index: usize) -> Option!((K, V)) {
+    if index >= self.entries.len() { return None; }
+    var out: Option!((K, V)) = None;
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            out = Some((e.key.clone(), e.val.clone()));
+    });
+    return out;
+}
+
+// Returns a clone of the key at positional `index`, or `None` if out of bounds.
+pub func keyAt!(K: Hash + Eq + Clone, V)(self: in IndexedMap!(K, V), index: usize) -> Option!(K) {
+    if index >= self.entries.len() { return None; }
+    var out: Option!(K) = None;
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            out = Some(e.key.clone());
+    });
+    return out;
+}
+
+// Returns a clone of the value at positional `index`, or `None` if out of bounds.
+pub func valAt!(K: Hash + Eq, V: Clone)(self: in IndexedMap!(K, V), index: usize) -> Option!(V) {
+    if index >= self.entries.len() { return None; }
+    var out: Option!(V) = None;
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            out = Some(e.val.clone());
+    });
+    return out;
+}
+
+// Invokes `f` with immutable borrows of `(key, val)` at positional `index`.
+// Returns `true` if `index` is in bounds, or `false` otherwise.
+pub func withIndexRef!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), index: usize, f: inout func(in K, in V)) -> bool {
+    if index >= self.entries.len() { return false; }
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            f(e.key, e.val);
+    });
+    return true;
+}
+
+// Invokes `f` with an immutable borrow of `key` and mutable borrow of `val` at positional `index`.
+// Returns `true` if `index` is in bounds, or `false` otherwise.
+pub func withIndex!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), index: usize, f: inout func(in K, inout V)) -> bool {
+    if index >= self.entries.len() { return false; }
+    self.entries.with(index, func(e: inout IndexedEntry!(K, V)) {
+            f(e.key, e.val);
+    });
+    return true;
+}
+
+// Returns a cloned `(key, val)` pair for the first (oldest) entry, or `None` if empty.
+pub func first!(K: Hash + Eq + Clone, V: Clone)(self: in IndexedMap!(K, V)) -> Option!((K, V)) {
+    return self.getIndex(0usize);
+}
+
+// Returns a cloned `(key, val)` pair for the last (most recently inserted) entry, or `None` if empty.
+pub func last!(K: Hash + Eq + Clone, V: Clone)(self: in IndexedMap!(K, V)) -> Option!((K, V)) {
+    let n = self.entries.len();
+    if n == 0usize { return None; }
+    return self.getIndex(n - 1usize);
+}
+
+// Removes and returns the `(key, val)` pair at positional `index` in O(1) time by swapping
+// the last entry into `index` (does not preserve the relative order of the last entry).
+pub func swapRemoveIndex!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), index: usize) -> Option!((K, V)) {
+    let n = self.entries.len();
+    if index >= n { return None; }
+    let last_idx = n - 1usize;
+    var rem_h: u64 = 0u64;
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            rem_h = e.hash;
+    });
+    indexTableDeleteEntry(self.table, self.tombstones, rem_h, index);
+    let removed = self.entries.swapRemove(index);
+    if index != last_idx {
+        var moved_h: u64 = 0u64;
+        self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+                moved_h = e.hash;
+        });
+        indexTableUpdateEntry(self.table, moved_h, last_idx, index);
+    }
+    let IndexedEntry { hash: _, key, val } = removed;
+    return Some((key, val));
+}
+
+// Removes and returns the `(key, val)` pair at positional `index` in O(n) time,
+// shifting subsequent entries left to preserve exact insertion order.
+pub func shiftRemoveIndex!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), index: usize) -> Option!((K, V)) {
+    let n = self.entries.len();
+    if index >= n { return None; }
+    var rem_h: u64 = 0u64;
+    self.entries.withRef(index, func(e: in IndexedEntry!(K, V)) {
+            rem_h = e.hash;
+    });
+    indexTableDeleteEntry(self.table, self.tombstones, rem_h, index);
+    let removed = self.entries.take(index);
+    let new_len = self.entries.len();
+    for i in index..new_len {
+        var moved_h: u64 = 0u64;
+        self.entries.withRef(i, func(e: in IndexedEntry!(K, V)) {
+                moved_h = e.hash;
+        });
+        indexTableUpdateEntry(self.table, moved_h, i + 1usize, i);
+    }
+    let IndexedEntry { hash: _, key, val } = removed;
+    return Some((key, val));
+}
+
+// Removes and returns the value for `key` in O(1) time by swapping the last entry into its slot.
+pub func swapRemove!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: in K) -> Option!(V) {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        None => { return None; }
+        Some(eidx) => {
+            match self.swapRemoveIndex(eidx) {
+                Some(pair) => {
+                    let(_, v) = pair;
+                    return Some(v);
+                }
+                None => { return None; }
+            }
+        }
+    }
+}
+
+// Removes and returns the value for `key` in O(n) time while preserving exact insertion order.
+pub func shiftRemove!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: in K) -> Option!(V) {
+    let h = hashKey!(K)(key);
+    match indexedFindEntry!(K, V)(self, key, h) {
+        None => { return None; }
+        Some(eidx) => {
+            match self.shiftRemoveIndex(eidx) {
+                Some(pair) => {
+                    let(_, v) = pair;
+                    return Some(v);
+                }
+                None => { return None; }
+            }
+        }
+    }
+}
+
+// Removes and returns the value for `key`, preserving insertion order (alias for `shiftRemove`).
+// Use `swapRemove` for O(1) removal when preserving order is not required.
+pub func remove!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: in K) -> Option!(V) {
+    return self.shiftRemove(key);
+}
+
+// Removes and returns the last (most recently inserted) `(key, val)` pair in O(1) time, or `None` if empty.
+pub func pop!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V)) -> Option!((K, V)) {
+    let n = self.entries.len();
+    if n == 0usize { return None; }
+    return self.swapRemoveIndex(n - 1usize);
+}
+
+// Visits every `(key, val)` pair in deterministic insertion order while `f` returns `true`.
+// Stops early if `f` returns `false`.
+pub func each!(K: Hash + Eq, V)(self: in IndexedMap!(K, V), f: inout func(in K, in V) -> bool) {
+    let n = self.entries.len();
+    for i in 0usize..n {
+        var keep = true;
+        self.entries.withRef(i, func(e: in IndexedEntry!(K, V)) {
+                keep = f(e.key, e.val);
+        });
+        if !keep { return; }
+    }
+}
+
+// =========================================================================
+// IndexedSet!(T: Hash + Eq) — insertion-ordered hash set with O(1) indexing
+// =========================================================================
+
+// Insertion-ordered hash set backed by `IndexedMap!(T, u8)`.
+// Supports O(1) lookup, O(1) positional indexing, insertion-order iteration (`each` / `for x in set`),
+// O(1) `swapRemove`, and order-preserving `shiftRemove` / `remove`.
+pub struct IndexedSet!(T: Hash + Eq): Iterable!(T) {
+    inner: IndexedMap!(T, u8),
+}
+
+// Creates an empty `IndexedSet` backed by allocator `a`.
+pub func indexedSetNewIn!(T: Hash + Eq)(a: own Allocator) -> IndexedSet!(T) {
+    return IndexedSet!(T) { inner: indexedMapNewIn!(T, u8)(a) };
+}
+
+// Creates an empty `IndexedSet` using the global allocator.
+pub func indexedSetNew!(T: Hash + Eq)() -> IndexedSet!(T) {
+    return indexedSetNewIn!(T)(Allocator.global());
+}
+
+// Returns a clone of the allocator backing `self`.
+pub func allocator!(T: Hash + Eq)(self: in IndexedSet!(T)) -> Allocator { return self.inner.allocator(); }
+// Returns the number of elements in `self`.
+pub func len!(T: Hash + Eq)(self: in IndexedSet!(T)) -> usize { return self.inner.len(); }
+// Returns `true` if `self` contains no elements.
+pub func isEmpty!(T: Hash + Eq)(self: in IndexedSet!(T)) -> bool { return self.inner.isEmpty(); }
+// Removes all elements from `self`.
+pub func clear!(T: Hash + Eq)(self: inout IndexedSet!(T)) { self.inner.clear(); }
+
+// Inserts `item` into `self` at the end if absent, returning `true` if newly inserted or `false` if already present.
+// Panics on allocation failure.
+pub func insert!(T: Hash + Eq)(self: inout IndexedSet!(T), item: own T) -> bool {
+    return self.inner.insert(item, 1u8).isNone();
+}
+
+// Fallibly inserts `item` into `self`, returning `Ok(true)` if newly inserted or `Ok(false)` if already present.
+// Returns `Err(AllocError)` carrying `item` back if allocation fails.
+pub func tryInsert!(T: Hash + Eq)(self: inout IndexedSet!(T), item: own T) -> Result!(bool, alloc.AllocError!(T)) {
+    match self.inner.tryInsert(item, 1u8) {
+        Ok(prev) => { return Ok(prev.isNone()); }
+        Err(ae) => {
+            let AllocError { value } = ae;
+            let(k, _) = value;
+            return Err(alloc.AllocError!(T) { value: k });
+        }
+    }
+}
+
+// Returns `true` if `self` contains `item`.
+pub func contains!(T: Hash + Eq)(self: in IndexedSet!(T), item: in T) -> bool {
+    return self.inner.contains(item);
+}
+
+// Returns the dense positional index (`0..len()`) of `item`, or `None` if absent.
+pub func indexOf!(T: Hash + Eq)(self: in IndexedSet!(T), item: in T) -> Option!(usize) {
+    return self.inner.indexOf(item);
+}
+
+// Returns a clone of the element at positional `index`, or `None` if out of bounds.
+pub func getIndex!(T: Hash + Eq + Clone)(self: in IndexedSet!(T), index: usize) -> Option!(T) {
+    return self.inner.keyAt(index);
+}
+
+// Invokes `f` with an immutable borrow of the element at positional `index`.
+// Returns `true` if `index` is in bounds, or `false` otherwise.
+pub func withIndexRef!(T: Hash + Eq)(self: in IndexedSet!(T), index: usize, f: inout func(in T)) -> bool {
+    return self.inner.withIndexRef(index, func(k: in T, _v: in u8) {
+            f(k);
+    });
+}
+
+// Returns a clone of the first (oldest) element, or `None` if empty.
+pub func first!(T: Hash + Eq + Clone)(self: in IndexedSet!(T)) -> Option!(T) {
+    return self.inner.keyAt(0usize);
+}
+
+// Returns a clone of the last (most recently inserted) element, or `None` if empty.
+pub func last!(T: Hash + Eq + Clone)(self: in IndexedSet!(T)) -> Option!(T) {
+    let n = self.inner.len();
+    if n == 0usize { return None; }
+    return self.inner.keyAt(n - 1usize);
+}
+
+// Removes `item` in O(1) time by swapping the last element into its slot, returning `true` if present.
+pub func swapRemove!(T: Hash + Eq)(self: inout IndexedSet!(T), item: in T) -> bool {
+    return self.inner.swapRemove(item).isSome();
+}
+
+// Removes `item` in O(n) time while preserving exact insertion order, returning `true` if present.
+pub func shiftRemove!(T: Hash + Eq)(self: inout IndexedSet!(T), item: in T) -> bool {
+    return self.inner.shiftRemove(item).isSome();
+}
+
+// Removes `item`, preserving insertion order (alias for `shiftRemove`), returning `true` if present.
+pub func remove!(T: Hash + Eq)(self: inout IndexedSet!(T), item: in T) -> bool {
+    return self.inner.shiftRemove(item).isSome();
+}
+
+// Removes and returns the element at positional `index` in O(1) time by swapping the last element into `index`.
+pub func swapRemoveIndex!(T: Hash + Eq)(self: inout IndexedSet!(T), index: usize) -> Option!(T) {
+    match self.inner.swapRemoveIndex(index) {
+        Some(pair) => {
+            let(k, _) = pair;
+            return Some(k);
+        }
+        None => { return None; }
+    }
+}
+
+// Removes and returns the element at positional `index` in O(n) time, preserving exact insertion order.
+pub func shiftRemoveIndex!(T: Hash + Eq)(self: inout IndexedSet!(T), index: usize) -> Option!(T) {
+    match self.inner.shiftRemoveIndex(index) {
+        Some(pair) => {
+            let(k, _) = pair;
+            return Some(k);
+        }
+        None => { return None; }
+    }
+}
+
+// Removes and returns the last (most recently inserted) element in O(1) time, or `None` if empty.
+pub func pop!(T: Hash + Eq)(self: inout IndexedSet!(T)) -> Option!(T) {
+    match self.inner.pop() {
+        Some(pair) => {
+            let(k, _) = pair;
+            return Some(k);
+        }
+        None => { return None; }
+    }
+}
+
+// Visits every element of `self` in deterministic insertion order while `f` returns `true`.
+pub func each!(T: Hash + Eq)(self: in IndexedSet!(T), f: inout func(in T) -> bool) {
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            return f(k);
+    });
+}
+
+// Appends cloned copies of every element in `other` (in `other`'s insertion order) into `self` (`self = self ∪ other`).
+pub func unionWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in IndexedSet!(T)) {
+    other.inner.each(func(k: in T, _v: in u8) -> bool {
+            let _ = self.insert(k.clone());
+            return true;
+    });
+}
+
+// Replaces `self` with the intersection of `self` and `other`, preserving `self`'s insertion order (`self = self ∩ other`).
+pub func intersectWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in IndexedSet!(T)) {
+    var keep = indexedSetNewIn!(T)(self.allocator());
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if other.contains(k) { let _ = keep.insert(k.clone()); }
+            return true;
+    });
+    let IndexedSet { inner } = keep;
+    self.inner = inner;
+}
+
+// Removes from `self` all elements that appear in `other`, preserving `self`'s insertion order (`self = self \ other`).
+pub func diffWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in IndexedSet!(T)) {
+    var keep = indexedSetNewIn!(T)(self.allocator());
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if !other.contains(k) { let _ = keep.insert(k.clone()); }
+            return true;
+    });
+    let IndexedSet { inner } = keep;
+    self.inner = inner;
+}
+
+// Returns `true` if every element of `self` is contained in `other`.
+pub func isSubsetOf!(T: Hash + Eq)(self: in IndexedSet!(T), other: in IndexedSet!(T)) -> bool {
+    var ok = true;
+    self.inner.each(func(k: in T, _v: in u8) -> bool {
+            if !other.contains(k) { ok = false; return false; }
+            return true;
+    });
+    return ok;
+}

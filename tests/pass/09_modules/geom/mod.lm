@@ -1,0 +1,7 @@
+pub struct Circle {
+    pub r: i32,
+}
+
+pub func area(self: in Circle) -> i32 {
+    return self.r * self.r * 3;
+}

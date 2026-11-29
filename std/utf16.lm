@@ -1,0 +1,117 @@
+// UTF-16 surrogate encoding/decoding (freestanding *Into, hosted decodeSlice).
+
+import std.utf8;
+
+// Errors returned by UTF-16 encoding and decoding operations.
+pub enum Error {
+    // Destination buffer does not have enough capacity to hold the encoded UTF-16 code units.
+    BufferTooSmall,
+    // Encountered an unpaired high or low UTF-16 surrogate code unit.
+    LoneSurrogate,
+    // Input byte sequence contained malformed UTF-8.
+    InvalidUtf8,
+}
+
+// Returns true if `u` is any UTF-16 surrogate code unit (`0xD800`..=`0xDFFF`).
+pub func isSurrogate(u: u16) -> bool {
+    return u >= 0xD800u16 && u <= 0xDFFFu16;
+}
+
+// Returns true if `u` is a UTF-16 high (leading) surrogate (`0xD800`..=`0xDBFF`).
+pub func isHighSurrogate(u: u16) -> bool {
+    return u >= 0xD800u16 && u <= 0xDBFFu16;
+}
+
+// Returns true if `u` is a UTF-16 low (trailing) surrogate (`0xDC00`..=`0xDFFF`).
+pub func isLowSurrogate(u: u16) -> bool {
+    return u >= 0xDC00u16 && u <= 0xDFFFu16;
+}
+
+// Combines a high surrogate `hi` and low surrogate `lo` into their Unicode scalar value.
+// Returns `None` if `hi` is not a high surrogate or `lo` is not a low surrogate.
+pub func decodeSurrogate(hi: u16, lo: u16) -> Option!(char) {
+    if !isHighSurrogate(hi) || !isLowSurrogate(lo) {
+        return None;
+    }
+    let cp = 0x10000u32 + ((cast!(u32)(hi - 0xD800u16) << 10u32) | cast!(u32)(lo - 0xDC00u16));
+    return char.fromU32(cp);
+}
+
+// Encodes `c` as 1 (BMP) or 2 (surrogate pair) UTF-16 code units at the start of `dst`.
+// Returns the number of code units written, or `0` if `dst` is too small.
+pub func encodeChar(c: char, dst: inout [u16]) -> usize {
+    let cp = cast!(u32)(c);
+    if cp < 0x10000u32 {
+        if dst.len() < 1usize { return 0usize; }
+        dst[0usize] = cast!(u16)(cp);
+        return 1usize;
+    }
+    if dst.len() < 2usize { return 0usize; }
+    let v = cp - 0x10000u32;
+    dst[0usize] = cast!(u16)(0xD800u32 + (v >> 10u32));
+    dst[1usize] = cast!(u16)(0xDC00u32 + (v & 0x3FFu32));
+    return 2usize;
+}
+
+func encodeBytesInto(bs: in [u8], dst: inout [u16]) -> Result!(usize, Error) {
+    var pos: usize = 0usize;
+    var out_n: usize = 0usize;
+    while pos < bs.len() {
+        match utf8.decodeCharChecked(bs[pos..bs.len()]) {
+            Ok(pair) => {
+                let (c, step) = pair;
+                pos += step;
+                let cp = cast!(u32)(c);
+                if cp < 0x10000u32 {
+                    if out_n >= dst.len() { return Err(Error.BufferTooSmall); }
+                    dst[out_n] = cast!(u16)(cp);
+                    out_n += 1usize;
+                } else {
+                    if out_n + 2usize > dst.len() { return Err(Error.BufferTooSmall); }
+                    let v = cp - 0x10000u32;
+                    dst[out_n] = cast!(u16)(0xD800u32 + (v >> 10u32));
+                    dst[out_n + 1usize] = cast!(u16)(0xDC00u32 + (v & 0x3FFu32));
+                    out_n += 2usize;
+                }
+            }
+            Err(_) => { return Err(Error.InvalidUtf8); }
+        }
+    }
+    return Ok(out_n);
+}
+
+// Encodes the UTF-8 string `s` into UTF-16 code units in `dst`, returning the number of units written.
+// Returns `Err(Error.BufferTooSmall)` if `dst` cannot hold the result, or `Err(Error.InvalidUtf8)` on malformed bytes.
+pub func encodeInto(s: in str, dst: inout [u16]) -> Result!(usize, Error) {
+    return encodeBytesInto(s.bytes(), dst);
+}
+
+// Decodes a slice of UTF-16 code units into an owned UTF-8 `String`.
+// Returns `Err(Error.LoneSurrogate)` if any high or low surrogate is unpaired.
+pub func decodeSlice(units: in [u16]) -> Result!(String, Error) {
+    var out = String.withCap(units.len());
+    var i: usize = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        if isHighSurrogate(u) {
+            if i + 1usize >= units.len() { return Err(Error.LoneSurrogate); }
+            let lo = units[i + 1usize];
+            match decodeSurrogate(u, lo) {
+                Some(c) => {
+                    out.push(c);
+                    i += 2usize;
+                }
+                None => { return Err(Error.LoneSurrogate); }
+            }
+        } else if isLowSurrogate(u) {
+            return Err(Error.LoneSurrogate);
+        } else {
+            match char.fromU32(cast!(u32)(u)) {
+                Some(c) => { out.push(c); }
+                None => { return Err(Error.LoneSurrogate); }
+            }
+            i += 1usize;
+        }
+    }
+    return Ok(out);
+}

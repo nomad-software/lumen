@@ -1,0 +1,174 @@
+// Exhaustive unit tests for std.algorithm.cmp.
+
+import std.testing.assert;
+
+struct Tagged {
+    key: i64,
+    tag: i64,
+}
+
+func eq(self: in Tagged, other: in Tagged) -> bool {
+    return self.key == other.key;
+}
+
+func cmp(self: in Tagged, other: in Tagged) -> Ordering {
+    if self.key < other.key { return Ordering.Less; }
+    if self.key > other.key { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+impl Eq for Tagged;
+impl Ord for Tagged;
+
+@test
+func testMinAndMaxPrimitivesAndTies() {
+    assert.eqI64(min!(i64)(3i64, 7i64), 3i64, "min(3, 7)");
+    assert.eqI64(min!(i64)(7i64, 3i64), 3i64, "min(7, 3)");
+    assert.eqI64(min!(i64)(-10i64, 0i64), -10i64, "min negative");
+    assert.eqI64(min!(i64)(5i64, 5i64), 5i64, "min equal");
+
+    assert.eqI64(max!(i64)(3i64, 7i64), 7i64, "max(3, 7)");
+    assert.eqI64(max!(i64)(7i64, 3i64), 7i64, "max(7, 3)");
+    assert.eqI64(max!(i64)(-10i64, -2i64), -2i64, "max negative");
+    assert.eqI64(max!(i64)(5i64, 5i64), 5i64, "max equal");
+
+    // Verify tie-breaking returns first argument (`a`)
+    let ta = Tagged { key: 10i64, tag: 1i64 };
+    let tb = Tagged { key: 10i64, tag: 2i64 };
+    let rmin = min!(Tagged)(ta, tb);
+    assert.eqI64(rmin.tag, 1i64, "min tie returns first argument");
+
+    let tc = Tagged { key: 10i64, tag: 3i64 };
+    let td = Tagged { key: 10i64, tag: 4i64 };
+    let rmax = max!(Tagged)(tc, td);
+    assert.eqI64(rmax.tag, 3i64, "max tie returns first argument");
+
+    // Works with owned String (move type)
+    let s1 = String.from("apple");
+    let s2 = String.from("banana");
+    let sm = min!(String)(s1, s2);
+    assert.eqStr(sm, "apple", "min String");
+    let s3 = String.from("apple");
+    let s4 = String.from("banana");
+    let sx = max!(String)(s3, s4);
+    assert.eqStr(sx, "banana", "max String");
+}
+
+@test
+func testClamp() {
+    assert.eqI64(clamp!(i64)(5i64, 0i64, 10i64), 5i64, "in range");
+    assert.eqI64(clamp!(i64)(-5i64, 0i64, 10i64), 0i64, "below lo");
+    assert.eqI64(clamp!(i64)(15i64, 0i64, 10i64), 10i64, "above hi");
+    assert.eqI64(clamp!(i64)(0i64, 0i64, 10i64), 0i64, "at lo boundary");
+    assert.eqI64(clamp!(i64)(10i64, 0i64, 10i64), 10i64, "at hi boundary");
+    assert.eqI64(clamp!(i64)(42i64, 7i64, 7i64), 7i64, "degenerate range hi");
+    assert.eqI64(clamp!(i64)(-42i64, 7i64, 7i64), 7i64, "degenerate range lo");
+    assert.eqI64(clamp!(i64)(7i64, 7i64, 7i64), 7i64, "degenerate range equal");
+}
+
+@test
+func testEqualSlices() {
+    let empty_a: List!(i64) = List.new!(i64)();
+    let empty_b: List!(i64) = List.new!(i64)();
+    assert.isTrue(equal!(i64)(empty_a, empty_b), "empty == empty");
+
+    var a = List.new!(i64)();
+    a.push(1i64);
+    a.push(2i64);
+    a.push(3i64);
+    var b = List.new!(i64)();
+    b.push(1i64);
+    b.push(2i64);
+    b.push(3i64);
+    assert.isTrue(equal!(i64)(a, b), "identical slices");
+    assert.isFalse(equal!(i64)(a, empty_a), "non-empty != empty");
+
+    b[2usize] = 4i64;
+    assert.isFalse(equal!(i64)(a, b), "differs at last index");
+    b[2usize] = 3i64;
+    b[0usize] = 9i64;
+    assert.isFalse(equal!(i64)(a, b), "differs at first index");
+
+    b[0usize] = 1i64;
+    b.push(4i64);
+    assert.isFalse(equal!(i64)(a, b), "different lengths");
+}
+
+@test
+func testCompareSlices() {
+    let empty_a = List.new!(i64)();
+    let empty_b = List.new!(i64)();
+    assert.isTrue(compare!(i64)(empty_a, empty_b).isEqual(), "empty vs empty");
+
+    var a = List.new!(i64)();
+    a.push(1i64);
+    a.push(2i64);
+    var b = List.new!(i64)();
+    b.push(1i64);
+    b.push(2i64);
+    b.push(3i64);
+
+    assert.isTrue(compare!(i64)(empty_a, a).isLess(), "empty < non-empty");
+    assert.isTrue(compare!(i64)(a, empty_a).isGreater(), "non-empty > empty");
+    assert.isTrue(compare!(i64)(a, b).isLess(), "prefix < longer");
+    assert.isTrue(compare!(i64)(b, a).isGreater(), "longer > prefix");
+
+    var c = List.new!(i64)();
+    c.push(1i64);
+    c.push(3i64);
+    assert.isTrue(compare!(i64)(a, c).isLess(), "[1,2] < [1,3]");
+    assert.isTrue(compare!(i64)(c, a).isGreater(), "[1,3] > [1,2]");
+    assert.isTrue(compare!(i64)(b, c).isLess(), "[1,2,3] < [1,3]");
+    assert.isTrue(compare!(i64)(c, c).isEqual(), "self equal");
+}
+
+@test
+func testMismatch() {
+    let empty_a = List.new!(i64)();
+    let empty_b = List.new!(i64)();
+    assert.isNone!(usize)(mismatch!(i64)(empty_a, empty_b), "both empty");
+
+    var a = List.new!(i64)();
+    a.push(10i64);
+    a.push(20i64);
+    a.push(30i64);
+
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(empty_a, a), "empty vs non-empty"), 0usize, "mismatch at 0");
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(a, empty_a), "non-empty vs empty"), 0usize, "mismatch at 0 rev");
+
+    var b = List.new!(i64)();
+    b.push(10i64);
+    b.push(20i64);
+    b.push(30i64);
+    assert.isNone!(usize)(mismatch!(i64)(a, b), "identical slices");
+
+    b.push(40i64);
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(a, b), "prefix mismatch"), 3usize, "prefix mismatch at len");
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(b, a), "prefix mismatch rev"), 3usize, "prefix mismatch rev at len");
+
+    b[1usize] = 99i64;
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(a, b), "middle mismatch"), 1usize, "middle mismatch at 1");
+
+    b[0usize] = 88i64;
+    assert.eqUsize(assert.isSome!(usize)(mismatch!(i64)(a, b), "first mismatch"), 0usize, "first mismatch at 0");
+}
+
+@test
+func testEditDistance() {
+    assert.eqUsize(editDistance("", ""), 0usize, "empty to empty");
+    assert.eqUsize(editDistance("", "abc"), 3usize, "empty to abc");
+    assert.eqUsize(editDistance("abcd", ""), 4usize, "abcd to empty");
+    assert.eqUsize(editDistance("same", "same"), 0usize, "identical");
+    assert.eqUsize(editDistance("kitten", "sitting"), 3usize, "kitten -> sitting");
+    assert.eqUsize(editDistance("sitting", "kitten"), 3usize, "symmetry");
+    assert.eqUsize(editDistance("saturday", "sunday"), 3usize, "saturday -> sunday");
+    assert.eqUsize(editDistance("flaw", "lawn"), 2usize, "flaw -> lawn");
+    assert.eqUsize(editDistance("a", "b"), 1usize, "single substitution");
+    assert.eqUsize(editDistance("abc", "def"), 3usize, "all substitutions");
+
+    // Multi-byte UTF-8 measured in Unicode scalar values (chars), not bytes
+    assert.eqUsize(editDistance("café", "cafe"), 1usize, "accented char substitution");
+    assert.eqUsize(editDistance("日本語", "日本"), 1usize, "CJK single deletion");
+    assert.eqUsize(editDistance("🚀🌟", "🚀✨"), 1usize, "emoji single substitution");
+    assert.eqUsize(editDistance("", "αβγ"), 3usize, "empty to Greek 3 chars");
+}

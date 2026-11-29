@@ -1,0 +1,490 @@
+// RFC 1951 raw DEFLATE compression (stored and LZ77 + fixed Huffman) and decompression
+// (stored, fixed Huffman, and dynamic Huffman blocks).
+
+// Errors returned by DEFLATE decompression.
+pub enum Error {
+    UnexpectedEof,    // Compressed bitstream ended before the final block or symbol completed.
+    InvalidBlockType, // Block header specified reserved block type `3`.
+    InvalidStoredLen, // Stored block `LEN` and one's-complement `NLEN` did not match (`LEN ^ NLEN != 0xFFFF`).
+    InvalidHuffman,   // Malformed Huffman tree, code length sequence, or out-of-range symbol.
+    InvalidDistance,  // Back-reference distance was zero, reserved (`>= 30`), or exceeded output length.
+    CorruptStream,    // General DEFLATE stream corruption error.
+}
+
+// Output of `decompressPrefix`, pairing the inflated bytes with the number of input bytes consumed.
+pub struct Inflated {
+    pub data: List!(u8), // Decompressed output bytes.
+    pub consumed: usize, // Number of bytes consumed from the input DEFLATE stream.
+}
+
+// =========================================================================
+// BitReader (LSB-first per RFC 1951)
+// =========================================================================
+
+struct BitReader {
+    data: List!(u8),
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+func copyBytes(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+func brNew(bs: in [u8]) -> BitReader {
+    return BitReader { data: copyBytes(bs), byte_pos: 0usize, bit_buf: 0u64, bit_cnt: 0u32 };
+}
+
+func brEnsure(br: inout BitReader, n: u32) -> bool {
+    while br.bit_cnt < n {
+        if br.byte_pos >= br.data.len() { return false; }
+        br.bit_buf = br.bit_buf | (cast!(u64)(br.data[br.byte_pos]) << cast!(u64)(br.bit_cnt));
+        br.byte_pos += 1usize;
+        br.bit_cnt += 8u32;
+    }
+    return true;
+}
+
+func brRead(br: inout BitReader, n: u32) -> Result!(u32, Error) {
+    if n == 0u32 { return Ok(0u32); }
+    if !brEnsure(br, n) { return Err(Error.UnexpectedEof); }
+    let mask = (1u64 << cast!(u64)(n)) - 1u64;
+    let val = cast!(u32)(br.bit_buf & mask);
+    br.bit_buf = br.bit_buf >> cast!(u64)(n);
+    br.bit_cnt -= n;
+    return Ok(val);
+}
+
+func brAlignByte(br: inout BitReader) {
+    let drop_bits = br.bit_cnt % 8u32;
+    br.bit_buf = br.bit_buf >> cast!(u64)(drop_bits);
+    br.bit_cnt -= drop_bits;
+}
+
+func brReadByteAligned(br: inout BitReader) -> Result!(u8, Error) {
+    let v = brRead(br, 8u32)?;
+    return Ok(cast!(u8)(v));
+}
+
+func brBytesConsumed(br: in BitReader) -> usize {
+    return br.byte_pos - cast!(usize)(br.bit_cnt / 8u32);
+}
+
+// =========================================================================
+// Canonical Huffman Decoder (RFC 1951 §3.2.2)
+// =========================================================================
+
+struct HuffTree {
+    counts: [16]u16,
+    symbols: List!(u16),
+}
+
+func huffBuild(lens: in [u8]) -> Result!(HuffTree, Error) {
+    var counts: [16]u16 = [0u16; 16];
+    var total: usize = 0usize;
+    for i in 0usize..lens.len() {
+        let l = cast!(usize)(lens[i]);
+        if l > 15usize { return Err(Error.InvalidHuffman); }
+        if l > 0usize {
+            counts[l] += 1u16;
+            total += 1usize;
+        }
+    }
+    var offsets: [16]usize = [0usize; 16];
+    var off: usize = 0usize;
+    for bits in 1usize..16usize {
+        offsets[bits] = off;
+        off += cast!(usize)(counts[bits]);
+    }
+    var symbols = List.withCap!(u16)(total);
+    for _ in 0usize..total { symbols.push(0u16); }
+    for sym in 0usize..lens.len() {
+        let l = cast!(usize)(lens[sym]);
+        if l > 0usize {
+            symbols[offsets[l]] = cast!(u16)(sym);
+            offsets[l] += 1usize;
+        }
+    }
+    return Ok(HuffTree { counts: counts, symbols: symbols });
+}
+
+func huffDecode(br: inout BitReader, tree: in HuffTree) -> Result!(u16, Error) {
+    var code: i32 = 0i32;
+    var first: i32 = 0i32;
+    var index: usize = 0usize;
+    for bits in 1usize..16usize {
+        let bit = cast!(i32)(brRead(br, 1u32)?);
+        code = (code << 1i32) | bit;
+        let cnt = cast!(i32)(tree.counts[bits]);
+        if code - cnt < first {
+            let idx = index + cast!(usize)(code - first);
+            if idx >= tree.symbols.len() { return Err(Error.InvalidHuffman); }
+            return Ok(tree.symbols[idx]);
+        }
+        index += cast!(usize)(cnt);
+        first = (first + cnt) << 1i32;
+    }
+    return Err(Error.InvalidHuffman);
+}
+
+func buildFixedLitLen() -> HuffTree {
+    var lens: [288]u8 = [0u8; 288];
+    for i in 0usize..144usize { lens[i] = 8u8; }
+    for i in 144usize..256usize { lens[i] = 9u8; }
+    for i in 256usize..280usize { lens[i] = 7u8; }
+    for i in 280usize..288usize { lens[i] = 8u8; }
+    return huffBuild(lens).orPanic("fixed litlen");
+}
+
+func buildFixedDist() -> HuffTree {
+    var lens: [32]u8 = [5u8; 32];
+    return huffBuild(lens).orPanic("fixed dist");
+}
+
+func lenBase(idx: usize) -> usize {
+    let tbl: [29]usize = [
+        3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize,
+        11usize, 13usize, 15usize, 17usize, 19usize, 23usize, 27usize, 31usize,
+        35usize, 43usize, 51usize, 59usize, 67usize, 83usize, 99usize, 115usize,
+        131usize, 163usize, 195usize, 227usize, 258usize,
+    ];
+    return tbl[idx];
+}
+
+func lenExtra(idx: usize) -> u32 {
+    let tbl: [29]u32 = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ];
+    return tbl[idx];
+}
+
+func distBase(idx: usize) -> usize {
+    let tbl: [30]usize = [
+        1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 9usize, 13usize,
+        17usize, 25usize, 33usize, 49usize, 65usize, 97usize, 129usize, 193usize,
+        257usize, 385usize, 513usize, 769usize, 1025usize, 1537usize, 2049usize, 3073usize,
+        4097usize, 6145usize, 8193usize, 12289usize, 16385usize, 24577usize,
+    ];
+    return tbl[idx];
+}
+
+func distExtra(idx: usize) -> u32 {
+    let tbl: [30]u32 = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ];
+    return tbl[idx];
+}
+
+func inflateBlockHuffman(br: inout BitReader, litlen: in HuffTree, dist_tree: in HuffTree, out: inout List!(u8)) -> Result!(void, Error) {
+    while true {
+        let sym = huffDecode(br, litlen)?;
+        if sym < 256u16 {
+            out.push(cast!(u8)(sym));
+        } else if sym == 256u16 {
+            return Ok(());
+        } else {
+            let lidx = cast!(usize)(sym - 257u16);
+            if lidx >= 29usize { return Err(Error.InvalidHuffman); }
+            let extra_l = brRead(br, lenExtra(lidx))?;
+            let length = lenBase(lidx) + cast!(usize)(extra_l);
+
+            let dsym = cast!(usize)(huffDecode(br, dist_tree)?);
+            if dsym >= 30usize { return Err(Error.InvalidDistance); }
+            let extra_d = brRead(br, distExtra(dsym))?;
+            let distance = distBase(dsym) + cast!(usize)(extra_d);
+            if distance == 0usize || distance > out.len() { return Err(Error.InvalidDistance); }
+
+            for _ in 0usize..length {
+                let b = out[out.len() - distance];
+                out.push(b);
+            }
+        }
+    }
+    return Ok(());
+}
+
+// Decompresses a single RFC 1951 DEFLATE stream from the beginning of `src`.
+// Returns both the decompressed payload and the exact number of input bytes consumed,
+// allowing callers (such as GZIP/ZLIB) to read trailers immediately following the stream.
+pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
+    var br = brNew(src);
+    var out = List.new!(u8)();
+    let cl_order: [19]usize = [
+        16usize, 17usize, 18usize, 0usize, 8usize, 7usize, 9usize, 6usize, 10usize,
+        5usize, 11usize, 4usize, 12usize, 3usize, 13usize, 2usize, 14usize, 1usize, 15usize,
+    ];
+
+    while true {
+        let bfinal = brRead(br, 1u32)?;
+        let btype = brRead(br, 2u32)?;
+        if btype == 0u32 {
+            brAlignByte(br);
+            let lo = cast!(u16)(brReadByteAligned(br)?);
+            let hi = cast!(u16)(brReadByteAligned(br)?);
+            let nlo = cast!(u16)(brReadByteAligned(br)?);
+            let nhi = cast!(u16)(brReadByteAligned(br)?);
+            let blen = lo | (hi << 8u16);
+            let nlen = nlo | (nhi << 8u16);
+            if (blen ^ nlen) != 0xFFFFu16 { return Err(Error.InvalidStoredLen); }
+            for _ in 0usize..cast!(usize)(blen) {
+                let b = brReadByteAligned(br)?;
+                out.push(b);
+            }
+        } else if btype == 1u32 {
+            let ll = buildFixedLitLen();
+            let dt = buildFixedDist();
+            inflateBlockHuffman(br, ll, dt, out)?;
+        } else if btype == 2u32 {
+            let hlit = cast!(usize)(brRead(br, 5u32)?) + 257usize;
+            let hdist = cast!(usize)(brRead(br, 5u32)?) + 1usize;
+            let hclen = cast!(usize)(brRead(br, 4u32)?) + 4usize;
+            var cl_lens: [19]u8 = [0u8; 19];
+            for i in 0usize..hclen {
+                cl_lens[cl_order[i]] = cast!(u8)(brRead(br, 3u32)?);
+            }
+            let cl_tree = huffBuild(cl_lens)?;
+            let total_codes = hlit + hdist;
+            var all_lens = List.withCap!(u8)(total_codes);
+            while all_lens.len() < total_codes {
+                let sym = huffDecode(br, cl_tree)?;
+                if sym < 16u16 {
+                    all_lens.push(cast!(u8)(sym));
+                } else if sym == 16u16 {
+                    if all_lens.len() == 0usize { return Err(Error.InvalidHuffman); }
+                    let prev = all_lens[all_lens.len() - 1usize];
+                    let rep = cast!(usize)(brRead(br, 2u32)?) + 3usize;
+                    for _ in 0usize..rep {
+                        if all_lens.len() >= total_codes { return Err(Error.InvalidHuffman); }
+                        all_lens.push(prev);
+                    }
+                } else if sym == 17u16 {
+                    let rep = cast!(usize)(brRead(br, 3u32)?) + 3usize;
+                    for _ in 0usize..rep {
+                        if all_lens.len() >= total_codes { return Err(Error.InvalidHuffman); }
+                        all_lens.push(0u8);
+                    }
+                } else if sym == 18u16 {
+                    let rep = cast!(usize)(brRead(br, 7u32)?) + 11usize;
+                    for _ in 0usize..rep {
+                        if all_lens.len() >= total_codes { return Err(Error.InvalidHuffman); }
+                        all_lens.push(0u8);
+                    }
+                } else {
+                    return Err(Error.InvalidHuffman);
+                }
+            }
+            let ll = buildSliceHuff(all_lens, 0usize, hlit)?;
+            let dt = buildSliceHuff(all_lens, hlit, hlit + hdist)?;
+            inflateBlockHuffman(br, ll, dt, out)?;
+        } else {
+            return Err(Error.InvalidBlockType);
+        }
+        if bfinal == 1u32 { break; }
+    }
+    return Ok(Inflated { data: out, consumed: brBytesConsumed(br) });
+}
+
+func buildSliceHuff(xs: in [u8], lo: usize, hi: usize) -> Result!(HuffTree, Error) {
+    return huffBuild(xs[lo..hi]);
+}
+
+// Decompresses a raw RFC 1951 DEFLATE stream `src` into an owned byte `List!(u8)`.
+pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
+    let inf = decompressPrefix(src)?;
+    let Inflated { data, consumed: _ } = inf;
+    return Ok(data);
+}
+
+// =========================================================================
+// BitWriter + LZ77 Fixed-Huffman Compressor
+// =========================================================================
+
+struct BitWriter {
+    out: List!(u8),
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+func bwWrite(bw: inout BitWriter, val: u32, n: u32) {
+    bw.bit_buf = bw.bit_buf | (cast!(u64)(val) << cast!(u64)(bw.bit_cnt));
+    bw.bit_cnt += n;
+    while bw.bit_cnt >= 8u32 {
+        bw.out.push(cast!(u8)(bw.bit_buf & 0xFFu64));
+        bw.bit_buf = bw.bit_buf >> 8u64;
+        bw.bit_cnt -= 8u32;
+    }
+}
+
+func bwFlush(bw: inout BitWriter) {
+    if bw.bit_cnt > 0u32 {
+        bw.out.push(cast!(u8)(bw.bit_buf & 0xFFu64));
+        bw.bit_buf = 0u64;
+        bw.bit_cnt = 0u32;
+    }
+}
+
+func revBits(val: u32, n: u32) -> u32 {
+    var v = val;
+    var r: u32 = 0u32;
+    for _ in 0u32..n {
+        r = (r << 1u32) | (v & 1u32);
+        v = v >> 1u32;
+    }
+    return r;
+}
+
+func emitFixedLitLen(bw: inout BitWriter, sym: u32) {
+    if sym <= 143u32 {
+        bwWrite(bw, revBits(0x30u32 + sym, 8u32), 8u32);
+    } else if sym <= 255u32 {
+        bwWrite(bw, revBits(0x190u32 + (sym - 144u32), 9u32), 9u32);
+    } else if sym <= 279u32 {
+        bwWrite(bw, revBits(sym - 256u32, 7u32), 7u32);
+    } else {
+        bwWrite(bw, revBits(0xC0u32 + (sym - 280u32), 8u32), 8u32);
+    }
+}
+
+func emitMatchLen(bw: inout BitWriter, length: usize) {
+    var idx: usize = 28usize;
+    for i in 0usize..29usize {
+        if i == 28usize || length < lenBase(i + 1usize) {
+            idx = i;
+            break;
+        }
+    }
+    emitFixedLitLen(bw, 257u32 + cast!(u32)(idx));
+    let eb = lenExtra(idx);
+    if eb > 0u32 {
+        bwWrite(bw, cast!(u32)(length - lenBase(idx)), eb);
+    }
+}
+
+func emitMatchDist(bw: inout BitWriter, dist: usize) {
+    var idx: usize = 29usize;
+    for i in 0usize..30usize {
+        if i == 29usize || dist < distBase(i + 1usize) {
+            idx = i;
+            break;
+        }
+    }
+    bwWrite(bw, revBits(cast!(u32)(idx), 5u32), 5u32);
+    let eb = distExtra(idx);
+    if eb > 0u32 {
+        bwWrite(bw, cast!(u32)(dist - distBase(idx)), eb);
+    }
+}
+
+// Encodes `src` as one or more uncompressed (stored, BTYPE=00) RFC 1951 DEFLATE blocks
+// of up to 65,535 bytes each.
+pub func compressStored(src: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(src.len() + 16usize);
+    if src.len() == 0usize {
+        out.push(1u8); // BFINAL=1, BTYPE=00
+        out.push(0u8); out.push(0u8);
+        out.push(0xFFu8); out.push(0xFFu8);
+        return out;
+    }
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        var chunk = src.len() - pos;
+        if chunk > 65535usize { chunk = 65535usize; }
+        let is_last = (pos + chunk == src.len());
+        var hdr: u8 = 0u8;
+        if is_last { hdr = 1u8; }
+        out.push(hdr);
+        let blen = cast!(u16)(chunk);
+        let nlen = ~blen;
+        out.push(cast!(u8)(blen & 0xFFu16));
+        out.push(cast!(u8)(blen >> 8u16));
+        out.push(cast!(u8)(nlen & 0xFFu16));
+        out.push(cast!(u8)(nlen >> 8u16));
+        for i in 0usize..chunk { out.push(src[pos + i]); }
+        pos += chunk;
+    }
+    return out;
+}
+
+func hash3(src: in [u8], pos: usize) -> usize {
+    let v = (cast!(u32)(src[pos]) << 16u32) | (cast!(u32)(src[pos + 1usize]) << 8u32) | cast!(u32)(src[pos + 2usize]);
+    return cast!(usize)(((v *% 2654435761u32) >> 18u32) & 0x3FFFu32); // 16K table
+}
+
+// Compresses `src` into a raw RFC 1951 DEFLATE stream using LZ77 matching and fixed Huffman coding.
+pub func compress(src: in [u8]) -> List!(u8) {
+    var bw = BitWriter { out: List.withCap!(u8)(src.len() + 16usize), bit_buf: 0u64, bit_cnt: 0u32 };
+    bwWrite(bw, 1u32, 1u32); // BFINAL = 1
+    bwWrite(bw, 1u32, 2u32); // BTYPE = 01 (fixed Huffman)
+
+    var head = List.withCap!(i32)(16384usize);
+    for _ in 0usize..16384usize { head.push(-1i32); }
+
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        var best_len: usize = 0usize;
+        var best_dist: usize = 0usize;
+        if pos + 3usize <= src.len() {
+            let h = hash3(src, pos);
+            let prev = head[h];
+            head[h] = cast!(i32)(pos);
+            if prev >= 0i32 {
+                let p = cast!(usize)(prev);
+                let dist = pos - p;
+                if dist > 0usize && dist <= 32768usize {
+                    var max_l = src.len() - pos;
+                    if max_l > 258usize { max_l = 258usize; }
+                    var mlen: usize = 0usize;
+                    while mlen < max_l && src[p + mlen] == src[pos + mlen] {
+                        mlen += 1usize;
+                    }
+                    if mlen >= 3usize {
+                        best_len = mlen;
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+        if best_len >= 3usize {
+            emitMatchLen(bw, best_len);
+            emitMatchDist(bw, best_dist);
+            pos += best_len;
+        } else {
+            emitFixedLitLen(bw, cast!(u32)(src[pos]));
+            pos += 1usize;
+        }
+    }
+    emitFixedLitLen(bw, 256u32); // EOB
+    bwFlush(bw);
+    let BitWriter { out, bit_buf: _, bit_cnt: _ } = bw;
+    return out;
+}
+
+// Buffered streaming-style DEFLATE compressor that accumulates writes and compresses on `finish`.
+pub struct Writer {
+    buf: List!(u8),
+}
+
+// Creates a new empty DEFLATE `Writer`.
+pub func writerNew() -> Writer {
+    return Writer { buf: List.new!(u8)() };
+}
+
+// Appends `data` to the writer's uncompressed input buffer.
+pub func write(self: inout Writer, data: in [u8]) {
+    for i in 0usize..data.len() { self.buf.push(data[i]); }
+}
+
+// Consumes `self` and returns the DEFLATE-compressed output of all written bytes.
+pub func finish(self: own Writer) -> List!(u8) {
+    let Writer { buf } = self;
+    return compress(buf);
+}

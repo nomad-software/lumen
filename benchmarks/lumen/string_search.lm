@@ -1,0 +1,32 @@
+// Benchmark: string_search
+// Substring search across a ~4 MB structured log corpus (50 passes x 4 patterns)
+// using `std.strings.count`.
+
+import std.io;
+import std.strings;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    let line = "2026-12-13T12:34:56Z INFO worker=07 request_id=9f8a7b6c path=/api/v1/items status=200 latency_ms=14\n";
+    let err_line = "2026-12-13T12:34:56Z ERROR worker=07 request_id=9f8a7b6c path=/api/v1/orders status=503 latency_ms=912\n";
+    var buf = String.withCap(4200000usize);
+    for i in 0usize..40000usize {
+        if i % 200usize == 199usize {
+            buf.pushStr(err_line);
+        } else {
+            buf.pushStr(line);
+        }
+    }
+
+    let t0 = time.now();
+    var total: u64 = 0u64;
+    for _ in 0..50 {
+        total += cast!(u64)(strings.count(buf, "status=503"));
+        total += cast!(u64)(strings.count(buf, "ERROR worker=07"));
+        total += cast!(u64)(strings.count(buf, "latency_ms=912"));
+        total += cast!(u64)(strings.count(buf, "NONEXISTENT_TOKEN_XYZ"));
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH string_search %f %u\n", elapsed_ms, total);
+}

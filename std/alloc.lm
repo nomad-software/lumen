@@ -1,0 +1,164 @@
+// Arena, fixed-buffer, aligned, free-list, fallback, and leak-tracking allocators.
+// Note: `AllocError!(V)` and `Arena` are compiler-known types injected into this module.
+
+extern "C" {
+    func lm_alloc_fixed_new(buf: *inout u8, cap: usize) -> Allocator;
+    func lm_alloc_fixed_owned_new(cap: usize) -> Allocator;
+    func lm_alloc_fixed_reset(a: in Allocator);
+    func lm_alloc_fixed_check_unique(a: in Allocator);
+    func lm_alloc_fixed_used(a: in Allocator) -> usize;
+    func lm_alloc_aligned_new(parent: in Allocator, min_align: usize) -> Allocator;
+    func lm_alloc_freelist_new(initial_cap: usize) -> Allocator;
+    func lm_alloc_fallback_new(primary: in Allocator, secondary: in Allocator) -> Allocator;
+    func lm_alloc_tracking_new(parent: in Allocator) -> Allocator;
+    func lm_alloc_tracking_stats(a: in Allocator,
+                                 allocs: inout u64, frees: inout u64,
+                                 b_alloc: inout u64, b_freed: inout u64,
+                                 live: inout u64, peak: inout u64);
+}
+
+// Bump allocator backed by a fixed-size byte buffer.
+// Allocations fail with `AllocError` once capacity is exhausted until `reset` is called.
+pub struct FixedBufferAllocator {
+    handle: Allocator,
+}
+
+// Creates a fixed-buffer bump allocator that owns its own `cap`-byte backing buffer.
+pub func fixedBufferOwned(cap: usize) -> FixedBufferAllocator {
+    let h = unsafe(lm_alloc_fixed_owned_new(cap));
+    return FixedBufferAllocator { handle: h };
+}
+
+// Runs `f` with a fixed-buffer allocator backed by `buf` for the duration of the call.
+// Traps if any allocation or cloned `Allocator` handle escapes `f`.
+pub func withFixedBuffer(buf: inout [u8], f: inout func(inout FixedBufferAllocator)) {
+    let p = unsafe(__sliceMutPtr!(u8)(buf));
+    var fba = FixedBufferAllocator { handle: unsafe(lm_alloc_fixed_new(p, buf.len())) };
+    f(fba);
+    unsafe(lm_alloc_fixed_check_unique(fba.handle));
+}
+
+// Returns a cloned `Allocator` handle referencing this fixed-buffer allocator.
+pub func allocator(self: in FixedBufferAllocator) -> Allocator {
+    return self.handle.clone();
+}
+
+// Resets the bump cursor to zero, reclaiming the entire backing buffer for reuse.
+// Traps if any allocations or cloned `Allocator` handles are still live.
+pub func reset(self: inout FixedBufferAllocator) {
+    unsafe(lm_alloc_fixed_reset(self.handle));
+}
+
+// Returns the number of bytes currently consumed from the backing buffer.
+pub func used(self: in FixedBufferAllocator) -> usize {
+    return unsafe(lm_alloc_fixed_used(self.handle));
+}
+
+// Allocator adapter that enforces a minimum byte alignment on all allocations
+// delegated to its parent allocator.
+pub struct AlignedAllocator {
+    handle: Allocator,
+}
+
+// Creates an aligned allocator wrapping `parent` that guarantees every allocation
+// is aligned to at least `min_align` bytes (rounded up to a power of two if needed).
+pub func alignedNew(parent: in Allocator, min_align: usize) -> AlignedAllocator {
+    let h = unsafe(lm_alloc_aligned_new(parent, min_align));
+    return AlignedAllocator { handle: h };
+}
+
+// Returns a cloned `Allocator` handle referencing this aligned allocator.
+pub func allocator(self: in AlignedAllocator) -> Allocator {
+    return self.handle.clone();
+}
+
+// General-purpose allocator that recycles freed blocks through an internal free list.
+pub struct FreeListAllocator {
+    handle: Allocator,
+}
+
+// Creates a free-list allocator pre-seeded with `initial_cap` bytes of backing capacity.
+pub func freeListNew(initial_cap: usize) -> FreeListAllocator {
+    let h = unsafe(lm_alloc_freelist_new(initial_cap));
+    return FreeListAllocator { handle: h };
+}
+
+// Returns a cloned `Allocator` handle referencing this free-list allocator.
+pub func allocator(self: in FreeListAllocator) -> Allocator {
+    return self.handle.clone();
+}
+
+// Composite allocator that attempts allocations on a primary allocator and falls
+// back to a secondary allocator when the primary fails.
+pub struct FallbackAllocator {
+    handle: Allocator,
+}
+
+// Creates a fallback allocator that tries `primary` first and delegates to `secondary`
+// whenever `primary` cannot satisfy an allocation.
+pub func fallbackNew(primary: in Allocator, secondary: in Allocator) -> FallbackAllocator {
+    let h = unsafe(lm_alloc_fallback_new(primary, secondary));
+    return FallbackAllocator { handle: h };
+}
+
+// Returns a cloned `Allocator` handle referencing this fallback allocator.
+pub func allocator(self: in FallbackAllocator) -> Allocator {
+    return self.handle.clone();
+}
+
+// Snapshot of allocation and deallocation counters recorded by `TrackingAllocator`.
+pub struct TrackingStats {
+    // Total number of allocation operations performed.
+    pub alloc_count: u64,
+    // Total number of deallocation operations performed.
+    pub free_count: u64,
+    // Cumulative number of bytes allocated across all requests.
+    pub bytes_allocated: u64,
+    // Cumulative number of bytes freed across all deallocations.
+    pub bytes_freed: u64,
+    // Number of bytes currently allocated and not yet freed.
+    pub live_bytes: u64,
+    // High-water mark of `live_bytes` observed since allocator creation.
+    pub peak_bytes: u64,
+}
+
+// Instrumenting allocator wrapper that tracks allocation counts, live bytes, and peak usage.
+pub struct TrackingAllocator {
+    handle: Allocator,
+}
+
+// Creates a tracking allocator wrapping `parent`.
+pub func trackingNew(parent: in Allocator) -> TrackingAllocator {
+    let h = unsafe(lm_alloc_tracking_new(parent));
+    return TrackingAllocator { handle: h };
+}
+
+// Creates a tracking allocator wrapping the process-wide global allocator.
+pub func trackingGlobal() -> TrackingAllocator {
+    let g = Allocator.global();
+    return trackingNew(g);
+}
+
+// Returns a cloned `Allocator` handle referencing this tracking allocator.
+pub func allocator(self: in TrackingAllocator) -> Allocator {
+    return self.handle.clone();
+}
+
+// Returns a snapshot of the current allocation statistics.
+pub func stats(self: in TrackingAllocator) -> TrackingStats {
+    var allocs: u64 = 0u64;
+    var frees: u64 = 0u64;
+    var b_alloc: u64 = 0u64;
+    var b_freed: u64 = 0u64;
+    var live: u64 = 0u64;
+    var peak: u64 = 0u64;
+    unsafe(lm_alloc_tracking_stats(self.handle, allocs, frees, b_alloc, b_freed, live, peak));
+    return TrackingStats {
+        alloc_count: allocs,
+        free_count: frees,
+        bytes_allocated: b_alloc,
+        bytes_freed: b_freed,
+        live_bytes: live,
+        peak_bytes: peak,
+    };
+}

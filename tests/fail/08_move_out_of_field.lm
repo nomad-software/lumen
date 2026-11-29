@@ -1,0 +1,12 @@
+// EXPECT_ERROR: struct field
+struct User {
+    name: String,
+    age: i32,
+}
+func consume(s: own String) {
+    let _ = s;
+}
+func main() {
+    let u = User { name: String.from("ada"), age: 30 };
+    consume(u.name);
+}

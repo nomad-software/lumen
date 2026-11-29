@@ -1,0 +1,9 @@
+// EXPECT_ERROR: ambiguous
+interface Show {
+    func show(self: in Self) -> i32;
+}
+func show!(T)(self: in T) -> i32 { return 0; }
+func f!(T: Show)(x: in T) -> i32 {
+    return x.show();
+}
+func main() {}

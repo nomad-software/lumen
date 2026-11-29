@@ -1,0 +1,154 @@
+// Unit tests for std.parse (integer, float, boolean parsing, and string unquoting).
+
+import std.math;
+import std.testing.assert;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.Empty => 1,
+        Error.InvalidSyntax => 2,
+        Error.Overflow => 3,
+        Error.BufferTooSmall => 4,
+    };
+}
+
+@test
+func test_to_u64() {
+    assert.eqI64(cast!(i64)(assert.isOk(toU64("0"), "0")), 0i64, "0");
+    assert.eqI64(cast!(i64)(assert.isOk(toU64("00042"), "leading zeros")), 42i64, "00042");
+    assert.isTrue(assert.isOk(toU64("18446744073709551615"), "u64 max") == 18446744073709551615u64, "u64 max");
+
+    // Errors
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64(""), "empty"))), 1i64, "Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("-1"), "neg"))), 2i64, "InvalidSyntax on '-'");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("+1"), "plus"))), 2i64, "InvalidSyntax on '+'");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64(" 1"), "space"))), 2i64, "InvalidSyntax on space");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("12a"), "alpha"))), 2i64, "InvalidSyntax on alpha");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("18446744073709551616"), "u64 max+1"))), 3i64, "Overflow at max+1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("18446744073709551620"), "u64 acc>max_div10"))), 3i64, "Overflow");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU64("999999999999999999999"), "huge"))), 3i64, "Overflow huge");
+}
+
+@test
+func test_to_i64() {
+    assert.eqI64(assert.isOk(toI64("0"), "0"), 0i64, "0");
+    assert.eqI64(assert.isOk(toI64("-0"), "-0"), 0i64, "-0");
+    assert.eqI64(assert.isOk(toI64("+0"), "+0"), 0i64, "+0");
+    assert.eqI64(assert.isOk(toI64("+12345"), "+12345"), 12345i64, "+12345");
+    assert.eqI64(assert.isOk(toI64("-12345"), "-12345"), -12345i64, "-12345");
+    assert.eqI64(assert.isOk(toI64("9223372036854775807"), "i64 max"), 9223372036854775807i64, "i64 max");
+    assert.eqI64(assert.isOk(toI64("-9223372036854775808"), "i64 min"), -9223372036854775807i64 - 1i64, "i64 min");
+
+    // Errors
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64(""), "empty"))), 1i64, "Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("-"), "bare minus"))), 2i64, "InvalidSyntax bare -");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("+"), "bare plus"))), 2i64, "InvalidSyntax bare +");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("--1"), "double minus"))), 2i64, "InvalidSyntax --1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("9223372036854775808"), "i64 max+1"))), 3i64, "Overflow max+1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("-9223372036854775809"), "i64 min-1"))), 3i64, "Overflow min-1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI64("999999999999999999999"), "huge"))), 3i64, "Overflow huge");
+}
+
+@test
+func test_to_u32_and_to_i32() {
+    assert.eqI64(cast!(i64)(assert.isOk(toU32("0"), "u32 0")), 0i64, "u32 0");
+    assert.isTrue(assert.isOk(toU32("4294967295"), "u32 max") == 4294967295u32, "u32 max");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU32("4294967296"), "u32 max+1"))), 3i64, "u32 Overflow");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU32(""), "u32 empty"))), 1i64, "u32 Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toU32("-1"), "u32 neg"))), 2i64, "u32 InvalidSyntax");
+
+    assert.eqI64(cast!(i64)(assert.isOk(toI32("0"), "i32 0")), 0i64, "i32 0");
+    assert.eqI64(cast!(i64)(assert.isOk(toI32("2147483647"), "i32 max")), 2147483647i64, "i32 max");
+    assert.eqI64(cast!(i64)(assert.isOk(toI32("-2147483648"), "i32 min")), -2147483648i64, "i32 min");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI32("2147483648"), "i32 max+1"))), 3i64, "i32 Overflow max+1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI32("-2147483649"), "i32 min-1"))), 3i64, "i32 Overflow min-1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI32(""), "i32 empty"))), 1i64, "i32 Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toI32("xyz"), "i32 invalid"))), 2i64, "i32 InvalidSyntax");
+}
+
+@test
+func test_to_f64_and_to_f32() {
+    assert.approxEq(assert.isOk(toF64("0"), "0"), 0.0, 1e-12, "f64 0");
+    assert.approxEq(assert.isOk(toF64("-3.14159"), "-pi"), -3.14159, 1e-12, "f64 -3.14159");
+    assert.approxEq(assert.isOk(toF64("1.5e-4"), "sci neg"), 0.00015, 1e-15, "f64 sci neg");
+    assert.approxEq(assert.isOk(toF64("+2.5E3"), "sci pos"), 2500.0, 1e-9, "f64 sci pos");
+
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toF64(""), "f64 empty"))), 1i64, "f64 Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toF64("abc"), "f64 abc"))), 2i64, "f64 InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toF64("12.34xyz"), "f64 trailing"))), 2i64, "f64 trailing garbage");
+
+    let f = assert.isOk(toF32("2.25"), "f32 2.25");
+    assert.isTrue(math.isClose(cast!(f64)(f), 2.25, 1e-6, 1e-6), "f32 value");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toF32(""), "f32 empty"))), 1i64, "f32 Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toF32("notfloat"), "f32 invalid"))), 2i64, "f32 InvalidSyntax");
+}
+
+@test
+func test_to_bool() {
+    assert.isTrue(assert.isOk(toBool("true"), "true"), "true");
+    assert.isFalse(assert.isOk(toBool("false"), "false"), "false");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toBool(""), "empty"))), 1i64, "Empty");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toBool("True"), "True"))), 2i64, "InvalidSyntax True");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toBool("FALSE"), "FALSE"))), 2i64, "InvalidSyntax FALSE");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toBool("1"), "1"))), 2i64, "InvalidSyntax 1");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(toBool("0"), "0"))), 2i64, "InvalidSyntax 0");
+}
+
+@test
+func test_unquote_all_escapes() {
+    assert.eqStr(assert.isOk(unquote("\"\""), "empty quoted"), "", "empty quoted");
+    assert.eqStr(assert.isOk(unquote("\"hello world\""), "plain"), "hello world", "plain");
+    assert.eqStr(assert.isOk(unquote("\"a\\nb\\rc\\td\\\\e\\\"f\\'g\""), "basic escapes"), "a\nb\rc\td\\e\"f'g", "basic escapes");
+
+    // \0 escape produces NUL byte
+    var buf: [16]u8 = [0u8; 16];
+    let n0 = assert.isOk(unquoteInto("\"a\\0b\"", buf), "nul escape");
+    assert.eqUsize(n0, 3usize, "a\\0b length 3");
+    assert.eqI64(cast!(i64)(buf[0usize]), 97i64, "a");
+    assert.eqI64(cast!(i64)(buf[1usize]), 0i64, "NUL");
+    assert.eqI64(cast!(i64)(buf[2usize]), 98i64, "b");
+
+    // \xHH hex escapes (lower and upper hex)
+    assert.eqStr(assert.isOk(unquote("\"\\x41\\x7a\\x2F\""), "hex escapes"), "Az/", "hex escapes");
+
+    // \u{...} unicode escapes (1-, 2-, 3-, 4-byte UTF-8)
+    assert.eqStr(assert.isOk(unquote("\"\\u{41}\\u{e9}\\u{20AC}\\u{1F600}\""), "unicode escapes"), "Aé€😀", "unicode escapes");
+    var max_s = String.new();
+    max_s.push(char.fromU32(0x10FFFFu32).orPanic("max scalar"));
+    assert.eqStr(assert.isOk(unquote("\"\\u{10FFFF}\""), "max unicode"), max_s, "max scalar");
+}
+
+@test
+func test_unquote_errors_and_buffer_too_small() {
+    // Missing quotes / too short
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote(""), "empty"))), 2i64, "empty -> InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\""), "single quote"))), 2i64, "single quote -> InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("abc"), "unquoted"))), 2i64, "unquoted -> InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"abc"), "unclosed"))), 2i64, "unclosed -> InvalidSyntax");
+
+    // Invalid escapes
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\\""), "trailing backslash"))), 2i64, "trailing \\");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\q\""), "unknown escape"))), 2i64, "unknown \\q");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\x4\""), "short hex"))), 2i64, "short \\x");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\xGG\""), "bad hex"))), 2i64, "bad \\xGG");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u41\""), "missing brace"))), 2i64, "\\u without {");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u{}\""), "empty unicode"))), 2i64, "\\u{}");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u{1234567}\""), "too many hex"))), 2i64, "7 hex digits");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u{41\""), "unclosed brace"))), 2i64, "unclosed \\u{");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u{D800}\""), "surrogate"))), 2i64, "surrogate scalar");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\u{110000}\""), "out of range"))), 2i64, "out of range scalar");
+
+    // Non-UTF-8 byte via \xFF fails in unquote (UTF-8 check) but succeeds in unquoteInto
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\xFF\""), "invalid utf8 in unquote"))), 2i64, "unquote rejects non-UTF-8");
+    var raw: [4]u8 = [0u8; 4];
+    let rn = assert.isOk(unquoteInto("\"\\xFF\"", raw), "unquoteInto allows raw byte");
+    assert.eqUsize(rn, 1usize, "raw byte count 1");
+    assert.eqI64(cast!(i64)(raw[0usize]), 0xFFi64, "raw byte 0xFF");
+
+    // BufferTooSmall in unquoteInto (plain char, escaped char, multi-byte unicode)
+    var b1: [1]u8 = [0u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquoteInto("\"ab\"", b1), "plain overflow"))), 4i64, "BufferTooSmall plain");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquoteInto("\"a\\n\"", b1), "esc overflow"))), 4i64, "BufferTooSmall escape");
+    var b3: [3]u8 = [0u8; 3];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquoteInto("\"\\u{1F600}\"", b3), "unicode overflow"))), 4i64, "BufferTooSmall unicode");
+}

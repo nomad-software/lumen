@@ -1,0 +1,91 @@
+// RFC 1952 GZIP compression and decompression with IEEE CRC-32 and ISIZE verification.
+
+import std.compress.deflate;
+import std.compress.deflate.{Inflated};
+import std.encoding.binary;
+import std.hash;
+import std.hash.{write, finish};
+
+// Errors returned by GZIP decompression.
+pub enum Error {
+    InvalidHeader,     // Input is shorter than 18 bytes, lacks magic `0x1F 0x8B`, or has truncated optional header fields.
+    UnsupportedMethod, // Compression method byte is not `8` (DEFLATE).
+    CorruptStream,     // Underlying DEFLATE payload failed to decompress.
+    CrcMismatch,       // Decompressed data IEEE CRC-32 does not match the 4-byte trailer CRC.
+    SizeMismatch,      // Decompressed length (mod 2^32) does not match the 4-byte trailer ISIZE.
+}
+
+func crc32Ieee(bs: in [u8]) -> u32 {
+    var c = hash.crc32Ieee();
+    c.write(bs);
+    return c.finish();
+}
+
+// Compresses `src` into an RFC 1952 GZIP stream with a 10-byte header, DEFLATE payload,
+// and 8-byte little-endian CRC-32 and ISIZE trailer.
+pub func compress(src: in [u8]) -> List!(u8) {
+    let body = deflate.compress(src);
+    var out = List.withCap!(u8)(10usize + body.len() + 8usize);
+    // RFC 1952 10-byte header
+    out.push(0x1Fu8); out.push(0x8Bu8); // ID1, ID2
+    out.push(8u8);                      // CM = deflate
+    out.push(0u8);                      // FLG
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8); // MTIME
+    out.push(0u8);                      // XFL
+    out.push(255u8);                    // OS = unknown
+    for i in 0usize..body.len() { out.push(body[i]); }
+    let crc = crc32Ieee(src);
+    let isize = cast!(u32)(src.len() & 0xFFFFFFFFusize);
+    var trailer: [8]u8 = [0u8; 8];
+    let _ = binary.writeU32Le(trailer[0usize..4usize], crc);
+    let _ = binary.writeU32Le(trailer[4usize..8usize], isize);
+    for i in 0usize..8usize { out.push(trailer[i]); }
+    return out;
+}
+
+// Decompresses an RFC 1952 GZIP stream `src`, skipping optional `FEXTRA`, `FNAME`, `FCOMMENT`,
+// and `FHCRC` header fields and verifying the trailing IEEE CRC-32 and uncompressed size.
+pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
+    if src.len() < 18usize { return Err(Error.InvalidHeader); }
+    if src[0usize] != 0x1Fu8 || src[1usize] != 0x8Bu8 { return Err(Error.InvalidHeader); }
+    if src[2usize] != 8u8 { return Err(Error.UnsupportedMethod); }
+    let flg = src[3usize];
+    var pos: usize = 10usize;
+    if (flg & 0x04u8) != 0u8 { // FEXTRA
+        if pos + 2usize > src.len() { return Err(Error.InvalidHeader); }
+        let xlen = cast!(usize)(binary.readU16Le(src[pos..(pos + 2usize)]).orPanic("xlen"));
+        pos += 2usize + xlen;
+        if pos > src.len() { return Err(Error.InvalidHeader); }
+    }
+    if (flg & 0x08u8) != 0u8 { // FNAME
+        while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
+        if pos >= src.len() { return Err(Error.InvalidHeader); }
+        pos += 1usize;
+    }
+    if (flg & 0x10u8) != 0u8 { // FCOMMENT
+        while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
+        if pos >= src.len() { return Err(Error.InvalidHeader); }
+        pos += 1usize;
+    }
+    if (flg & 0x02u8) != 0u8 { // FHCRC
+        if pos + 2usize > src.len() { return Err(Error.InvalidHeader); }
+        pos += 2usize;
+    }
+    if pos + 8usize > src.len() { return Err(Error.InvalidHeader); }
+    var inf_data = List.new!(u8)();
+    match deflate.decompressPrefix(src[pos..(src.len() - 8usize)]) {
+        Ok(x) => {
+            let Inflated { data, consumed: _ } = x;
+            inf_data = data;
+        }
+        Err(_) => { return Err(Error.CorruptStream); }
+    }
+    let trailer_off = src.len() - 8usize;
+    let expect_crc = binary.readU32Le(src[trailer_off..(trailer_off + 4usize)]).orPanic("crc");
+    let expect_sz = binary.readU32Le(src[(trailer_off + 4usize)..src.len()]).orPanic("isize");
+    let actual_crc = crc32Ieee(inf_data);
+    if actual_crc != expect_crc { return Err(Error.CrcMismatch); }
+    let actual_sz = cast!(u32)(inf_data.len() & 0xFFFFFFFFusize);
+    if actual_sz != expect_sz { return Err(Error.SizeMismatch); }
+    return Ok(inf_data);
+}

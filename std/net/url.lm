@@ -1,0 +1,266 @@
+// RFC 3986 URL parsing, resolution, and percent/query encoding.
+// Supports `scheme://host[:port][/path][?query][#fragment]` syntax, IPv6 host literals,
+// form-urlencoded query encoding/decoding, and relative reference resolution.
+
+import std.strings;
+import std.ascii;
+
+// Parsed components of a URL or relative URI reference.
+pub struct Url {
+    // Lowercased scheme without `://` (empty for relative references).
+    pub scheme: String,
+    // Host name, IPv4 address, or bracketed IPv6 literal such as `[::1]`.
+    pub host: String,
+    // Port number string without leading `:` (empty if omitted).
+    pub port: String,
+    // Path component (may be empty or begin with `/`).
+    pub path: String,
+    // Raw query string without leading `?` (empty if omitted).
+    pub query: String,
+    // Fragment identifier without leading `#` (empty if omitted).
+    pub fragment: String,
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("url utf8");
+}
+
+// Parses a full URL (`scheme://host[:port][/path][?query][#fragment]`) or relative reference.
+// The scheme is normalized to ASCII lowercase. Returns `Err` if an IPv6 host literal is unclosed.
+pub func parse(raw: in str) -> Result!(Url, String) {
+    var rest = String.from(raw);
+    var scheme = String.new();
+    var host = String.new();
+    var port = String.new();
+    var path = String.new();
+    var query = String.new();
+    var fragment = String.new();
+
+    // Fragment (#...)
+    match strings.find(rest, "#") {
+        Some(idx) => {
+            fragment = sliceStr(rest.bytes(), idx + 1usize, rest.len());
+            rest = sliceStr(rest.bytes(), 0usize, idx);
+        }
+        None => {}
+    }
+    // Query (?...)
+    match strings.find(rest, "?") {
+        Some(idx) => {
+            query = sliceStr(rest.bytes(), idx + 1usize, rest.len());
+            rest = sliceStr(rest.bytes(), 0usize, idx);
+        }
+        None => {}
+    }
+    // Scheme (scheme://...)
+    match strings.find(rest, "://") {
+        Some(idx) => {
+            scheme = strings.toAsciiLower(sliceStr(rest.bytes(), 0usize, idx));
+            rest = sliceStr(rest.bytes(), idx + 3usize, rest.len());
+            var auth = String.new();
+            match strings.find(rest, "/") {
+                Some(sl) => {
+                    auth = sliceStr(rest.bytes(), 0usize, sl);
+                    path = sliceStr(rest.bytes(), sl, rest.len());
+                }
+                None => {
+                    auth = rest;
+                    path = String.new();
+                }
+            }
+            // Host[:port] (handle IPv6 [::1]:8080)
+            if strings.startsWith(auth, "[") {
+                match strings.find(auth, "]") {
+                    Some(rb) => {
+                        host = sliceStr(auth.bytes(), 0usize, rb + 1usize);
+                        if rb + 2usize <= auth.len() && strings.startsWith(sliceStr(auth.bytes(), rb + 1usize, auth.len()), ":") {
+                            port = sliceStr(auth.bytes(), rb + 2usize, auth.len());
+                        }
+                    }
+                    None => { return Err(String.from("unclosed IPv6 literal in URL")); }
+                }
+            } else {
+                match strings.findLast(auth, ":") {
+                    Some(col) => {
+                        host = sliceStr(auth.bytes(), 0usize, col);
+                        port = sliceStr(auth.bytes(), col + 1usize, auth.len());
+                    }
+                    None => { host = auth; }
+                }
+            }
+        }
+        None => {
+            path = rest;
+        }
+    }
+    return Ok(Url {
+        scheme: scheme,
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+        fragment: fragment,
+    });
+}
+
+// Formats `self` back into its string representation.
+pub func format(self: in Url) -> String {
+    var out = String.new();
+    if self.scheme.len() > 0usize {
+        out.pushStr(self.scheme);
+        out.pushStr("://");
+        out.pushStr(self.host);
+        if self.port.len() > 0usize {
+            out.push(':');
+            out.pushStr(self.port);
+        }
+    }
+    out.pushStr(self.path);
+    if self.query.len() > 0usize {
+        out.push('?');
+        out.pushStr(self.query);
+    }
+    if self.fragment.len() > 0usize {
+        out.push('#');
+        out.pushStr(self.fragment);
+    }
+    return out;
+}
+
+func isUnreserved(b: u8) -> bool {
+    return ascii.isAlphaNum(b) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8;
+}
+
+func hexUpper(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v; }
+    return 55u8 + v;
+}
+
+func decHex(b: u8) -> Option!(u8) {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8); }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8); }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8); }
+    return None;
+}
+
+func encodeQueryBytes(bs: in [u8]) -> String {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if isUnreserved(b) { out.push(b); }
+        else if b == 32u8 { out.push(43u8); } // '+'
+        else {
+            out.push(37u8); // '%'
+            out.push(hexUpper(b >> 4u8));
+            out.push(hexUpper(b & 0x0Fu8));
+        }
+    }
+    return String.fromUtf8(out).orPanic("encQuery");
+}
+
+// Percent-encodes `s` for `application/x-www-form-urlencoded` query strings.
+// Leaves RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) intact,
+// encodes ASCII spaces as `+`, and percent-encodes all other bytes with uppercase hex.
+pub func encodeQuery(s: in str) -> String {
+    return encodeQueryBytes(s.bytes());
+}
+
+func decodeQueryBytes(bs: in [u8]) -> Result!(String, String) {
+    var out = List.withCap!(u8)(bs.len());
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == 43u8 { out.push(32u8); i += 1usize; }
+        else if b == 37u8 {
+            if i + 2usize >= bs.len() { return Err(String.from("truncated percent escape")); }
+            var hi: u8 = 0u8; var lo: u8 = 0u8;
+            match decHex(bs[i + 1usize]) { Some(v) => { hi = v; } None => { return Err(String.from("invalid hex")); } }
+            match decHex(bs[i + 2usize]) { Some(v) => { lo = v; } None => { return Err(String.from("invalid hex")); } }
+            out.push((hi << 4u8) | lo);
+            i += 3usize;
+        } else {
+            out.push(b);
+            i += 1usize;
+        }
+    }
+    match String.fromUtf8(out) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(String.from("invalid utf8 in query")); }
+    }
+}
+
+// Decodes an `application/x-www-form-urlencoded` query component, translating `+` to space
+// and `%XX` sequences to bytes.
+// Returns `Err` on truncated escapes, invalid hex digits, or non-UTF-8 output bytes.
+pub func decodeQuery(s: in str) -> Result!(String, String) {
+    return decodeQueryBytes(s.bytes());
+}
+
+// A single decoded `key=value` pair from a URL query string.
+pub struct QueryPair {
+    // Decoded parameter name.
+    pub key: String,
+    // Decoded parameter value (empty if `=` was absent or followed by nothing).
+    pub value: String,
+}
+
+// Splits a `&`-delimited query string into decoded `QueryPair` entries.
+// Empty segments are skipped, and keys without `=` receive an empty value.
+// Returns `Err` if any key or value contains an invalid percent escape or invalid UTF-8.
+pub func parseQuery(q: in str) -> Result!(List!(QueryPair), String) {
+    var out = List.new!(QueryPair)();
+    if q.len() == 0usize { return Ok(out); }
+    let parts = strings.split(q, "&");
+    for i in 0usize..parts.len() {
+        if parts[i].len() == 0usize { continue; }
+        var k = String.new();
+        var v = String.new();
+        let has_eq = strings.splitOnce(parts[i], "=", func(a: in str, b: in str) {
+            k = String.from(a);
+            v = String.from(b);
+        });
+        if !has_eq { k = String.from(parts[i]); }
+        let dk = decodeQuery(k)?;
+        let dv = decodeQuery(v)?;
+        out.push(QueryPair { key: dk, value: dv });
+    }
+    return Ok(out);
+}
+
+// Resolves a relative or absolute reference `rel_str` against `base`.
+// If `rel_str` includes a scheme, it is returned directly; otherwise it inherits `base`'s
+// scheme, host, and port, resolving rooted, relative, query-only, and fragment-only references.
+// Returns `Err` if `rel_str` fails to parse.
+pub func resolve(base: in Url, rel_str: in str) -> Result!(Url, String) {
+    let rel = parse(rel_str)?;
+    if rel.scheme.len() > 0usize { return Ok(rel); }
+    var out_path = String.new();
+    if strings.startsWith(rel.path, "/") {
+        out_path = String.from(rel.path);
+    } else if rel.path.len() == 0usize {
+        out_path = String.from(base.path);
+    } else {
+        match strings.findLast(base.path, "/") {
+            Some(sl) => {
+                out_path = sliceStr(base.path.bytes(), 0usize, sl + 1usize);
+                out_path.pushStr(rel.path);
+            }
+            None => {
+                out_path.push('/');
+                out_path.pushStr(rel.path);
+            }
+        }
+    }
+    var out_query = String.from(rel.query);
+    if rel.path.len() == 0usize && rel.query.len() == 0usize {
+        out_query = String.from(base.query);
+    }
+    return Ok(Url {
+        scheme: String.from(base.scheme),
+        host: String.from(base.host),
+        port: String.from(base.port),
+        path: out_path,
+        query: out_query,
+        fragment: String.from(rel.fragment),
+    });
+}

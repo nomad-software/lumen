@@ -1,0 +1,230 @@
+// Equality, total ordering interfaces, and three-way comparisons (freestanding).
+// Defines `Ordering`, `Eq`, and `Ord` along with helper comparators and conformances
+// for primitive scalar types and `String`.
+
+// Result of a three-way comparison between two ordered values.
+pub enum Ordering {
+    // The left operand is strictly less than the right operand.
+    Less,
+    // The two operands are equal.
+    Equal,
+    // The left operand is strictly greater than the right operand.
+    Greater,
+}
+
+// Interface for types supporting value equality.
+pub interface Eq {
+    // Returns `true` if `self` and `other` are equal.
+    func eq(self: in Self, other: in Self) -> bool;
+}
+
+// Interface for types supporting a total three-way ordering.
+pub interface Ord {
+    // Compares `self` with `other`, returning `Less`, `Equal`, or `Greater`.
+    func cmp(self: in Self, other: in Self) -> Ordering;
+}
+
+// Reverses an `Ordering`: `Less` becomes `Greater`, `Greater` becomes `Less`, and `Equal` stays `Equal`.
+pub func reverse(self: Ordering) -> Ordering {
+    return match self {
+        Ordering.Less => Ordering.Greater,
+        Ordering.Equal => Ordering.Equal,
+        Ordering.Greater => Ordering.Less,
+    };
+}
+
+// Chains two orderings lexicographically: returns `next` when `self` is `Equal`, otherwise returns `self`.
+pub func then(self: Ordering, next: Ordering) -> Ordering {
+    return match self {
+        Ordering.Equal => next,
+        Ordering.Less => Ordering.Less,
+        Ordering.Greater => Ordering.Greater,
+    };
+}
+
+// Returns `true` if `self` is `Ordering.Less`.
+pub func isLess(self: Ordering) -> bool {
+    return match self {
+        Ordering.Less => true,
+        _ => false,
+    };
+}
+
+// Returns `true` if `self` is `Ordering.Equal`.
+pub func isEqual(self: Ordering) -> bool {
+    return match self {
+        Ordering.Equal => true,
+        _ => false,
+    };
+}
+
+// Returns `true` if `self` is `Ordering.Greater`.
+pub func isGreater(self: Ordering) -> bool {
+    return match self {
+        Ordering.Greater => true,
+        _ => false,
+    };
+}
+
+// Compares two signed 64-bit integers and returns their `Ordering`.
+pub func ofI64(a: i64, b: i64) -> Ordering {
+    if a < b { return Ordering.Less; }
+    if a > b { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+// Compares two unsigned 64-bit integers and returns their `Ordering`.
+pub func ofU64(a: u64, b: u64) -> Ordering {
+    if a < b { return Ordering.Less; }
+    if a > b { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+// Compares two signed 32-bit integers and returns their `Ordering`.
+pub func ofI32(a: i32, b: i32) -> Ordering {
+    if a < b { return Ordering.Less; }
+    if a > b { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+// Compares two pointer-sized unsigned integers and returns their `Ordering`.
+pub func ofUsize(a: usize, b: usize) -> Ordering {
+    if a < b { return Ordering.Less; }
+    if a > b { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+extern "C" {
+    func lm_rt_memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+// Lexicographically compares two byte slices unsigned byte by byte, breaking ties by length.
+pub func ofBytes(a: in [u8], b: in [u8]) -> Ordering {
+    var n = a.len();
+    if b.len() < n { n = b.len(); }
+    if n > 0usize {
+        let r = unsafe(lm_rt_memcmp(__slicePtr!(u8)(a), __slicePtr!(u8)(b), n));
+        if r < 0 { return Ordering.Less; }
+        if r > 0 { return Ordering.Greater; }
+    }
+    return ofUsize(a.len(), b.len());
+}
+
+// Lexicographically compares two UTF-8 strings by their underlying byte representation.
+pub func ofStr(a: in str, b: in str) -> Ordering {
+    return ofBytes(a.bytes(), b.bytes());
+}
+
+// Returns `true` if two `bool` values are equal.
+pub func eq(self: in bool, other: in bool) -> bool { return self == other; }
+
+// Returns `true` if two `char` values are equal.
+pub func eq(self: in char, other: in char) -> bool { return self == other; }
+
+// Returns `true` if two `i8` values are equal.
+pub func eq(self: in i8, other: in i8) -> bool { return self == other; }
+
+// Returns `true` if two `i16` values are equal.
+pub func eq(self: in i16, other: in i16) -> bool { return self == other; }
+
+// Returns `true` if two `i32` values are equal.
+pub func eq(self: in i32, other: in i32) -> bool { return self == other; }
+
+// Returns `true` if two `i64` values are equal.
+pub func eq(self: in i64, other: in i64) -> bool { return self == other; }
+
+// Returns `true` if two `isize` values are equal.
+pub func eq(self: in isize, other: in isize) -> bool { return self == other; }
+
+// Returns `true` if two `u8` values are equal.
+pub func eq(self: in u8, other: in u8) -> bool { return self == other; }
+
+// Returns `true` if two `u16` values are equal.
+pub func eq(self: in u16, other: in u16) -> bool { return self == other; }
+
+// Returns `true` if two `u32` values are equal.
+pub func eq(self: in u32, other: in u32) -> bool { return self == other; }
+
+// Returns `true` if two `u64` values are equal.
+pub func eq(self: in u64, other: in u64) -> bool { return self == other; }
+
+// Returns `true` if two `usize` values are equal.
+pub func eq(self: in usize, other: in usize) -> bool { return self == other; }
+
+// Returns `true` if two `String` values have identical UTF-8 byte sequences.
+pub func eq(self: in String, other: in String) -> bool { return ofStr(self, other).isEqual(); }
+
+// Compares two `bool` values with `false < true`.
+pub func cmp(self: in bool, other: in bool) -> Ordering {
+    if self == other { return Ordering.Equal; }
+    if !self { return Ordering.Less; }
+    return Ordering.Greater;
+}
+
+// Compares two Unicode scalar `char` values by code point.
+pub func cmp(self: in char, other: in char) -> Ordering {
+    if self < other { return Ordering.Less; }
+    if self > other { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+// Compares two `i8` values.
+pub func cmp(self: in i8, other: in i8) -> Ordering { return ofI64(cast!(i64)(self), cast!(i64)(other)); }
+
+// Compares two `i16` values.
+pub func cmp(self: in i16, other: in i16) -> Ordering { return ofI64(cast!(i64)(self), cast!(i64)(other)); }
+
+// Compares two `i32` values.
+pub func cmp(self: in i32, other: in i32) -> Ordering { return ofI32(self, other); }
+
+// Compares two `i64` values.
+pub func cmp(self: in i64, other: in i64) -> Ordering { return ofI64(self, other); }
+
+// Compares two `isize` values.
+pub func cmp(self: in isize, other: in isize) -> Ordering { return ofI64(cast!(i64)(self), cast!(i64)(other)); }
+
+// Compares two `u8` values.
+pub func cmp(self: in u8, other: in u8) -> Ordering { return ofU64(cast!(u64)(self), cast!(u64)(other)); }
+
+// Compares two `u16` values.
+pub func cmp(self: in u16, other: in u16) -> Ordering { return ofU64(cast!(u64)(self), cast!(u64)(other)); }
+
+// Compares two `u32` values.
+pub func cmp(self: in u32, other: in u32) -> Ordering { return ofU64(cast!(u64)(self), cast!(u64)(other)); }
+
+// Compares two `u64` values.
+pub func cmp(self: in u64, other: in u64) -> Ordering { return ofU64(self, other); }
+
+// Compares two `usize` values.
+pub func cmp(self: in usize, other: in usize) -> Ordering { return ofUsize(self, other); }
+
+// Compares two `String` values lexicographically by UTF-8 bytes.
+pub func cmp(self: in String, other: in String) -> Ordering { return ofStr(self, other); }
+
+impl Eq for bool;
+impl Eq for char;
+impl Eq for i8;
+impl Eq for i16;
+impl Eq for i32;
+impl Eq for i64;
+impl Eq for isize;
+impl Eq for u8;
+impl Eq for u16;
+impl Eq for u32;
+impl Eq for u64;
+impl Eq for usize;
+impl Eq for String;
+
+impl Ord for bool;
+impl Ord for char;
+impl Ord for i8;
+impl Ord for i16;
+impl Ord for i32;
+impl Ord for i64;
+impl Ord for isize;
+impl Ord for u8;
+impl Ord for u16;
+impl Ord for u32;
+impl Ord for u64;
+impl Ord for usize;
+impl Ord for String;

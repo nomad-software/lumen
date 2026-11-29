@@ -1,0 +1,161 @@
+// EXPECT_STDOUT: safety_ok
+import std.alloc.{withFixedBuffer, FixedBufferAllocator, fallbackNew, alignedNew, allocator};
+import std.fmt;
+import std.fs;
+import std.io;
+
+struct Pair {
+    a: String,
+    b: String,
+}
+
+func makePair() -> Pair {
+    return Pair { a: String.from("alpha"), b: String.from("beta") };
+}
+
+func makeStringList() -> List!(String) {
+    var xs = List.new!(String)();
+    xs.push(String.from("one"));
+    xs.push(String.from("two"));
+    return xs;
+}
+
+struct OneIter: Iterable!(i32) {
+    n: i32,
+}
+
+func each(self: in OneIter, cb: inout func(in i32) -> bool) {
+    let _ = cb(self.n);
+}
+
+func returnFromIterable(it: in OneIter) -> String {
+    let s = String.from("from_iter");
+    for _ in it {
+        return s;
+    }
+    return String.new();
+}
+
+func inspectInSpawn(opt: in Option!(String)) -> usize {
+    var got: usize = 0usize;
+    scope {
+        spawn {
+            match opt {
+                Some(s) => { got = s.len(); }
+                None => {}
+            }
+        }
+    }
+    return got;
+}
+
+func moveAndLockMutex(m: own Mutex!(i32)) -> i32 {
+    scope {
+        spawn { m.lock(func(v: inout i32) { v += 10; }); }
+        spawn { m.lock(func(v: inout i32) { v += 32; }); }
+    }
+    var out = 0;
+    m.lock(func(v: inout i32) { out = v; });
+    return out;
+}
+
+func main() -> i32 {
+    // 1. i16/u16 multiplication without C signed-int promotion UB
+    let a16: i16 = -1i16;
+    let b16: i16 = -1i16;
+    if a16 * b16 != 1i16 { return 1; }
+    let u16v: u16 = 65535u16;
+    if u16v *% u16v != 1u16 { return 2; }
+    let s16w: i16 = -30000i16;
+    let _ = s16w *% s16w;
+
+    // 2. fmt.bprintf on empty List!(u8) and [0]u8 (no NULL + 0 UB)
+    var empty_list = List.new!(u8)();
+    let r_empty = fmt.bprintf(empty_list, "%s", "");
+    if !r_empty.isOk() { return 3; }
+    var empty_arr: [0]u8 = [];
+    let r_empty2 = fmt.bprintf(empty_arr, "%s", "");
+    if !r_empty2.isOk() { return 4; }
+
+    // 3. FallbackAllocator & AlignedAllocator over 1-byte-offset FixedBufferAllocator
+    var buf: [512]u8 = [0u8; 512];
+    var alloc_err: i32 = 0;
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+        var pad = Alloc.newIn!(u8)(fba.allocator(), 7u8);
+        let fb = fallbackNew(fba.allocator(), Allocator.global());
+        var s_fb = String.fromIn(fb.allocator(), "fallback_ok");
+        if s_fb.len() != 11usize { alloc_err = 5; }
+        dispose(s_fb);
+
+        let al9 = alignedNew(fba.allocator(), 9usize);
+        var l_al = List.newIn!(u8)(al9.allocator());
+        l_al.push(123u8);
+        let al_addr = unsafe(cast!(usize)(__slicePtr!(u8)(l_al)));
+        if al_addr % 16usize != 0usize { alloc_err = 6; }
+        dispose(l_al);
+        dispose(pad);
+    });
+    if alloc_err != 0 { return alloc_err; }
+
+    // 4. Arena alignment > 8 bytes
+    var arena = Arena.new();
+    let al32 = alignedNew(arena.allocator(), 32usize);
+    var l_ar = List.newIn!(u64)(al32.allocator());
+    l_ar.push(99u64);
+    let ar_addr = unsafe(cast!(usize)(__slicePtr!(u64)(l_ar)));
+    if ar_addr % 32usize != 0usize { return 7; }
+    dispose(l_ar);
+
+    // 5. STMT_EXPR discarding field/index of owned rvalue (no double-free)
+    makePair().a;
+    makeStringList()[0usize];
+
+    // 6. for over Iterable!(T) with move + break and move + return (no double-free / UAF)
+    let it = OneIter { n: 1 };
+    let s_drop = String.from("drop_in_iter");
+    for _ in it {
+        dispose(s_drop);
+        break;
+    }
+    let s_ret = returnFromIterable(it);
+    if s_ret.len() != 9usize { return 8; }
+
+    // 7. Sender.send on closed channel (no leak)
+    let (tx, rx) = channel!(String)();
+    dispose(rx);
+    if tx.send(String.from("dropped_on_closed")) { return 10; }
+
+    // 9. Option.map / Result.map / Result.mapErr with borrowed callback (no leak)
+    let opt = Some(String.from("opt_val"));
+    let om = opt.map(func(s: in String) -> usize { return s.len(); });
+    if om.unwrapOr(0usize) != 7usize { return 11; }
+
+    let rok: Result!(String, String) = Ok(String.from("ok_val"));
+    let rm = rok.map(func(s: in String) -> usize { return s.len(); });
+    if rm.unwrapOr(0usize) != 6usize { return 12; }
+
+    let rerr: Result!(i32, String) = Err(String.from("err_val"));
+    let rme = rerr.mapErr(func(s: in String) -> usize { return s.len(); });
+    if !rme.isErr() { return 13; }
+
+    // 10. match on `in` param inside spawn (must not drop caller's value)
+    let o_sp = Some(String.from("shared_opt"));
+    if inspectInSpawn(o_sp) != 10usize { return 14; }
+    match o_sp {
+        Some(s) => { if s.len() != 10usize { return 15; } }
+        None => { return 15; }
+    }
+
+    // 11. Moving Mutex!(T) and locking concurrently across threads
+    let m = Mutex.new(0);
+    if moveAndLockMutex(m) != 42 { return 16; }
+
+    // 12. Concurrent strerror usage across threads (TSan check)
+    scope {
+        spawn { let _ = fs.readToString("/nonexistent_lumen_path_a_12345"); }
+        spawn { let _ = fs.readToString("/nonexistent_lumen_path_b_67890"); }
+    }
+
+    io.printf("safety_ok\n");
+    return 0;
+}

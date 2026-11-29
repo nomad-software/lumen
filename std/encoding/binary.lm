@@ -1,0 +1,246 @@
+// Fixed-width little-endian and big-endian binary encoding, IEEE 754 floating-point
+// bit serialization, and LEB128/ZigZag variable-length integers (freestanding).
+
+// Errors returned by binary encoding and decoding operations.
+pub enum Error {
+    BufferTooSmall, // Input or destination slice does not contain enough bytes.
+    VarintOverflow, // Encoded LEB128 varint exceeds 64 bits.
+}
+
+// Reads an unsigned 16-bit integer in little-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 2`.
+pub func readU16Le(bs: in [u8]) -> Result!(u16, Error) {
+    if bs.len() < 2usize { return Err(Error.BufferTooSmall); }
+    return Ok(cast!(u16)(bs[0usize]) | (cast!(u16)(bs[1usize]) << 8u16));
+}
+
+// Reads an unsigned 16-bit integer in big-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 2`.
+pub func readU16Be(bs: in [u8]) -> Result!(u16, Error) {
+    if bs.len() < 2usize { return Err(Error.BufferTooSmall); }
+    return Ok((cast!(u16)(bs[0usize]) << 8u16) | cast!(u16)(bs[1usize]));
+}
+
+// Reads an unsigned 32-bit integer in little-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readU32Le(bs: in [u8]) -> Result!(u32, Error) {
+    if bs.len() < 4usize { return Err(Error.BufferTooSmall); }
+    return Ok(cast!(u32)(bs[0usize]) |
+              (cast!(u32)(bs[1usize]) << 8u32) |
+              (cast!(u32)(bs[2usize]) << 16u32) |
+              (cast!(u32)(bs[3usize]) << 24u32));
+}
+
+// Reads an unsigned 32-bit integer in big-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readU32Be(bs: in [u8]) -> Result!(u32, Error) {
+    if bs.len() < 4usize { return Err(Error.BufferTooSmall); }
+    return Ok((cast!(u32)(bs[0usize]) << 24u32) |
+              (cast!(u32)(bs[1usize]) << 16u32) |
+              (cast!(u32)(bs[2usize]) << 8u32) |
+              cast!(u32)(bs[3usize]));
+}
+
+// Reads an unsigned 64-bit integer in little-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readU64Le(bs: in [u8]) -> Result!(u64, Error) {
+    if bs.len() < 8usize { return Err(Error.BufferTooSmall); }
+    return Ok(cast!(u64)(bs[0usize]) |
+              (cast!(u64)(bs[1usize]) << 8u64) |
+              (cast!(u64)(bs[2usize]) << 16u64) |
+              (cast!(u64)(bs[3usize]) << 24u64) |
+              (cast!(u64)(bs[4usize]) << 32u64) |
+              (cast!(u64)(bs[5usize]) << 40u64) |
+              (cast!(u64)(bs[6usize]) << 48u64) |
+              (cast!(u64)(bs[7usize]) << 56u64));
+}
+
+// Reads an unsigned 64-bit integer in big-endian byte order from `bs`.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readU64Be(bs: in [u8]) -> Result!(u64, Error) {
+    if bs.len() < 8usize { return Err(Error.BufferTooSmall); }
+    return Ok((cast!(u64)(bs[0usize]) << 56u64) |
+              (cast!(u64)(bs[1usize]) << 48u64) |
+              (cast!(u64)(bs[2usize]) << 40u64) |
+              (cast!(u64)(bs[3usize]) << 32u64) |
+              (cast!(u64)(bs[4usize]) << 24u64) |
+              (cast!(u64)(bs[5usize]) << 16u64) |
+              (cast!(u64)(bs[6usize]) << 8u64) |
+              cast!(u64)(bs[7usize]));
+}
+
+// Reads a two's-complement signed 16-bit integer in little-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 2`.
+pub func readI16Le(bs: in [u8]) -> Result!(i16, Error) { let v = readU16Le(bs)?; return Ok(cast!(i16)(v)); }
+
+// Reads a two's-complement signed 16-bit integer in big-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 2`.
+pub func readI16Be(bs: in [u8]) -> Result!(i16, Error) { let v = readU16Be(bs)?; return Ok(cast!(i16)(v)); }
+
+// Reads a two's-complement signed 32-bit integer in little-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readI32Le(bs: in [u8]) -> Result!(i32, Error) { let v = readU32Le(bs)?; return Ok(cast!(i32)(v)); }
+
+// Reads a two's-complement signed 32-bit integer in big-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readI32Be(bs: in [u8]) -> Result!(i32, Error) { let v = readU32Be(bs)?; return Ok(cast!(i32)(v)); }
+
+// Reads a two's-complement signed 64-bit integer in little-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readI64Le(bs: in [u8]) -> Result!(i64, Error) { let v = readU64Le(bs)?; return Ok(cast!(i64)(v)); }
+
+// Reads a two's-complement signed 64-bit integer in big-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readI64Be(bs: in [u8]) -> Result!(i64, Error) { let v = readU64Be(bs)?; return Ok(cast!(i64)(v)); }
+
+// Reads an IEEE 754 32-bit float in little-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readF32Le(bs: in [u8]) -> Result!(f32, Error) { let v = readU32Le(bs)?; return Ok(__f32FromBits(v)); }
+
+// Reads an IEEE 754 32-bit float in big-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 4`.
+pub func readF32Be(bs: in [u8]) -> Result!(f32, Error) { let v = readU32Be(bs)?; return Ok(__f32FromBits(v)); }
+
+// Reads an IEEE 754 64-bit float in little-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readF64Le(bs: in [u8]) -> Result!(f64, Error) { let v = readU64Le(bs)?; return Ok(__f64FromBits(v)); }
+
+// Reads an IEEE 754 64-bit float in big-endian byte order.
+// Returns `Error.BufferTooSmall` if `bs.len() < 8`.
+pub func readF64Be(bs: in [u8]) -> Result!(f64, Error) { let v = readU64Be(bs)?; return Ok(__f64FromBits(v)); }
+
+// Writes an unsigned 16-bit integer `v` in little-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 2`.
+pub func writeU16Le(dst: inout [u8], v: u16) -> Result!(void, Error) {
+    if dst.len() < 2usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)(v & 0xFFu16);
+    dst[1usize] = cast!(u8)((v >> 8u16) & 0xFFu16);
+    return Ok(());
+}
+
+// Writes an unsigned 16-bit integer `v` in big-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 2`.
+pub func writeU16Be(dst: inout [u8], v: u16) -> Result!(void, Error) {
+    if dst.len() < 2usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)((v >> 8u16) & 0xFFu16);
+    dst[1usize] = cast!(u8)(v & 0xFFu16);
+    return Ok(());
+}
+
+// Writes an unsigned 32-bit integer `v` in little-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 4`.
+pub func writeU32Le(dst: inout [u8], v: u32) -> Result!(void, Error) {
+    if dst.len() < 4usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)(v & 0xFFu32);
+    dst[1usize] = cast!(u8)((v >> 8u32) & 0xFFu32);
+    dst[2usize] = cast!(u8)((v >> 16u32) & 0xFFu32);
+    dst[3usize] = cast!(u8)((v >> 24u32) & 0xFFu32);
+    return Ok(());
+}
+
+// Writes an unsigned 32-bit integer `v` in big-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 4`.
+pub func writeU32Be(dst: inout [u8], v: u32) -> Result!(void, Error) {
+    if dst.len() < 4usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)((v >> 24u32) & 0xFFu32);
+    dst[1usize] = cast!(u8)((v >> 16u32) & 0xFFu32);
+    dst[2usize] = cast!(u8)((v >> 8u32) & 0xFFu32);
+    dst[3usize] = cast!(u8)(v & 0xFFu32);
+    return Ok(());
+}
+
+// Writes an unsigned 64-bit integer `v` in little-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 8`.
+pub func writeU64Le(dst: inout [u8], v: u64) -> Result!(void, Error) {
+    if dst.len() < 8usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)(v & 0xFFu64);
+    dst[1usize] = cast!(u8)((v >> 8u64) & 0xFFu64);
+    dst[2usize] = cast!(u8)((v >> 16u64) & 0xFFu64);
+    dst[3usize] = cast!(u8)((v >> 24u64) & 0xFFu64);
+    dst[4usize] = cast!(u8)((v >> 32u64) & 0xFFu64);
+    dst[5usize] = cast!(u8)((v >> 40u64) & 0xFFu64);
+    dst[6usize] = cast!(u8)((v >> 48u64) & 0xFFu64);
+    dst[7usize] = cast!(u8)((v >> 56u64) & 0xFFu64);
+    return Ok(());
+}
+
+// Writes an unsigned 64-bit integer `v` in big-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 8`.
+pub func writeU64Be(dst: inout [u8], v: u64) -> Result!(void, Error) {
+    if dst.len() < 8usize { return Err(Error.BufferTooSmall); }
+    dst[0usize] = cast!(u8)((v >> 56u64) & 0xFFu64);
+    dst[1usize] = cast!(u8)((v >> 48u64) & 0xFFu64);
+    dst[2usize] = cast!(u8)((v >> 40u64) & 0xFFu64);
+    dst[3usize] = cast!(u8)((v >> 32u64) & 0xFFu64);
+    dst[4usize] = cast!(u8)((v >> 24u64) & 0xFFu64);
+    dst[5usize] = cast!(u8)((v >> 16u64) & 0xFFu64);
+    dst[6usize] = cast!(u8)((v >> 8u64) & 0xFFu64);
+    dst[7usize] = cast!(u8)(v & 0xFFu64);
+    return Ok(());
+}
+
+// Writes an IEEE 754 32-bit float `v` in little-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 4`.
+pub func writeF32Le(dst: inout [u8], v: f32) -> Result!(void, Error) { return writeU32Le(dst, __f32ToBits(v)); }
+
+// Writes an IEEE 754 32-bit float `v` in big-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 4`.
+pub func writeF32Be(dst: inout [u8], v: f32) -> Result!(void, Error) { return writeU32Be(dst, __f32ToBits(v)); }
+
+// Writes an IEEE 754 64-bit float `v` in little-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 8`.
+pub func writeF64Le(dst: inout [u8], v: f64) -> Result!(void, Error) { return writeU64Le(dst, __f64ToBits(v)); }
+
+// Writes an IEEE 754 64-bit float `v` in big-endian byte order into `dst`.
+// Returns `Error.BufferTooSmall` if `dst.len() < 8`.
+pub func writeF64Be(dst: inout [u8], v: f64) -> Result!(void, Error) { return writeU64Be(dst, __f64ToBits(v)); }
+
+// Decodes an unsigned LEB128 varint from `bs`, returning `(value, bytes_consumed)`.
+// Returns `Error.BufferTooSmall` on truncated input or `Error.VarintOverflow` if the value exceeds 64 bits.
+pub func readVarU64(bs: in [u8]) -> Result!((u64, usize), Error) {
+    var acc: u64 = 0u64;
+    var shift: u64 = 0u64;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if i == 9usize && b > 1u8 { return Err(Error.VarintOverflow); }
+        acc = acc | (cast!(u64)(b & 0x7Fu8) << shift);
+        if (b & 0x80u8) == 0u8 {
+            return Ok((acc, i + 1usize));
+        }
+        shift += 7u64;
+        if shift >= 64u64 { return Err(Error.VarintOverflow); }
+    }
+    return Err(Error.BufferTooSmall);
+}
+
+// Encodes `v_in` as an unsigned LEB128 varint (1 to 10 bytes) into `dst`, returning bytes written.
+// Returns `Error.BufferTooSmall` if `dst` cannot hold the encoded varint.
+pub func writeVarU64(dst: inout [u8], v_in: u64) -> Result!(usize, Error) {
+    var v = v_in;
+    var i: usize = 0usize;
+    while true {
+        if i >= dst.len() { return Err(Error.BufferTooSmall); }
+        var b = cast!(u8)(v & 0x7Fu64);
+        v = v >> 7u64;
+        if v != 0u64 { b = b | 0x80u8; }
+        dst[i] = b;
+        i += 1usize;
+        if v == 0u64 { return Ok(i); }
+    }
+    return Ok(i);
+}
+
+// Decodes a ZigZag-encoded signed 64-bit LEB128 varint from `bs`, returning `(value, bytes_consumed)`.
+// Returns `Error.BufferTooSmall` on truncated input or `Error.VarintOverflow` if the encoding exceeds 64 bits.
+pub func readVarI64(bs: in [u8]) -> Result!((i64, usize), Error) {
+    let (u, n) = readVarU64(bs)?;
+    let s = cast!(i64)((u >> 1u64) ^ (0u64 -% (u & 1u64)));
+    return Ok((s, n));
+}
+
+// Encodes a signed 64-bit integer `v` using ZigZag + LEB128 into `dst`, returning bytes written.
+// Returns `Error.BufferTooSmall` if `dst` cannot hold the encoded varint.
+pub func writeVarI64(dst: inout [u8], v: i64) -> Result!(usize, Error) {
+    let u = (cast!(u64)(v) << 1u64) ^ cast!(u64)(v >> 63i64);
+    return writeVarU64(dst, u);
+}

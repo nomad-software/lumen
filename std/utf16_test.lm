@@ -1,0 +1,142 @@
+// Unit tests for std.utf16 (surrogate predicates, decodeSurrogate, encodeChar, encodeInto, decodeSlice).
+
+import std.testing.assert;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.BufferTooSmall => 1,
+        Error.LoneSurrogate => 2,
+        Error.InvalidUtf8 => 3,
+    };
+}
+
+@test
+func test_surrogate_predicates() {
+    assert.isFalse(isSurrogate(0x0000u16), "0x0000");
+    assert.isFalse(isSurrogate(0xD7FFu16), "0xD7FF before surrogates");
+    assert.isTrue(isSurrogate(0xD800u16), "0xD800 start");
+    assert.isTrue(isSurrogate(0xDBFFu16), "0xDBFF high end");
+    assert.isTrue(isSurrogate(0xDC00u16), "0xDC00 low start");
+    assert.isTrue(isSurrogate(0xDFFFu16), "0xDFFF end");
+    assert.isFalse(isSurrogate(0xE000u16), "0xE000 after surrogates");
+    assert.isFalse(isSurrogate(0xFFFFu16), "0xFFFF");
+
+    assert.isFalse(isHighSurrogate(0xD7FFu16), "0xD7FF not high");
+    assert.isTrue(isHighSurrogate(0xD800u16), "0xD800 high");
+    assert.isTrue(isHighSurrogate(0xDBFFu16), "0xDBFF high");
+    assert.isFalse(isHighSurrogate(0xDC00u16), "0xDC00 not high");
+
+    assert.isFalse(isLowSurrogate(0xDBFFu16), "0xDBFF not low");
+    assert.isTrue(isLowSurrogate(0xDC00u16), "0xDC00 low");
+    assert.isTrue(isLowSurrogate(0xDFFFu16), "0xDFFF low");
+    assert.isFalse(isLowSurrogate(0xE000u16), "0xE000 not low");
+}
+
+@test
+func test_decode_surrogate() {
+    // Min supplementary U+10000 = (0xD800, 0xDC00)
+    let c_min = assert.isSome(decodeSurrogate(0xD800u16, 0xDC00u16), "U+10000");
+    assert.eqI64(cast!(i64)(cast!(u32)(c_min)), 0x10000i64, "U+10000 codepoint");
+
+    // U+1F600 (😀) = (0xD83D, 0xDE00)
+    let c_emoji = assert.isSome(decodeSurrogate(0xD83Du16, 0xDE00u16), "U+1F600");
+    assert.eqI64(cast!(i64)(cast!(u32)(c_emoji)), 0x1F600i64, "U+1F600 codepoint");
+
+    // Max supplementary U+10FFFF = (0xDBFF, 0xDFFF)
+    let c_max = assert.isSome(decodeSurrogate(0xDBFFu16, 0xDFFFu16), "U+10FFFF");
+    assert.eqI64(cast!(i64)(cast!(u32)(c_max)), 0x10FFFFi64, "U+10FFFF codepoint");
+
+    // Invalid pairs
+    assert.isNone(decodeSurrogate(0xDC00u16, 0xD800u16), "swapped low/high");
+    assert.isNone(decodeSurrogate(0xD800u16, 0xD800u16), "two highs");
+    assert.isNone(decodeSurrogate(0xDC00u16, 0xDC00u16), "two lows");
+    assert.isNone(decodeSurrogate(0x0041u16, 0xDC00u16), "BMP + low");
+    assert.isNone(decodeSurrogate(0xD800u16, 0x0041u16), "high + BMP");
+}
+
+@test
+func test_encode_char() {
+    var empty: [0]u16 = [];
+    var one: [1]u16 = [0u16];
+    var two: [2]u16 = [0u16, 0u16];
+
+    // BMP char
+    let bmp = char.fromU32(0x20ACu32).orPanic("€");
+    assert.eqUsize(encodeChar(bmp, empty), 0usize, "BMP into empty");
+    assert.eqUsize(encodeChar(bmp, one), 1usize, "BMP into 1-slot");
+    assert.eqI64(cast!(i64)(one[0usize]), 0x20ACi64, "BMP value");
+
+    // Non-BMP char U+1F600
+    let emoji = char.fromU32(0x1F600u32).orPanic("😀");
+    assert.eqUsize(encodeChar(emoji, empty), 0usize, "non-BMP into empty");
+    assert.eqUsize(encodeChar(emoji, one), 0usize, "non-BMP into 1-slot");
+    assert.eqUsize(encodeChar(emoji, two), 2usize, "non-BMP into 2-slot");
+    assert.eqI64(cast!(i64)(two[0usize]), 0xD83Di64, "high surrogate");
+    assert.eqI64(cast!(i64)(two[1usize]), 0xDE00i64, "low surrogate");
+
+    // Max scalar U+10FFFF
+    let maxc = char.fromU32(0x10FFFFu32).orPanic("max");
+    assert.eqUsize(encodeChar(maxc, two), 2usize, "U+10FFFF into 2-slot");
+    assert.eqI64(cast!(i64)(two[0usize]), 0xDBFFi64, "U+10FFFF high");
+    assert.eqI64(cast!(i64)(two[1usize]), 0xDFFFi64, "U+10FFFF low");
+}
+
+@test
+func test_encode_into_and_decode_slice_roundtrip() {
+    var buf: [32]u16 = [0u16; 32];
+
+    // Empty string
+    let n0 = assert.isOk(encodeInto("", buf), "encode empty");
+    assert.eqUsize(n0, 0usize, "empty encodes to 0 units");
+    let s0 = assert.isOk(decodeSlice(buf[0usize..0usize]), "decode empty");
+    assert.eqStr(s0, "", "empty roundtrip");
+
+    // Mixed ASCII, Latin, BMP CJK, and non-BMP emojis
+    let src = "Hi café 日本語 😀🚀!";
+    let n = assert.isOk(encodeInto(src, buf), "encode mixed");
+    // "Hi café 日本語 " (12 BMP) + 😀 (2) + 🚀 (2) + ! (1) = 17 units
+    assert.eqUsize(n, 17usize, "mixed UTF-16 unit count");
+    let dec = assert.isOk(decodeSlice(buf[0usize..n]), "decode mixed");
+    assert.eqStr(dec, src, "mixed roundtrip exact");
+}
+
+@test
+func test_encode_into_errors() {
+    var small1: [1]u16 = [0u16];
+    let e1 = assert.isErr(encodeInto("ab", small1), "BMP overflow");
+    assert.eqI64(cast!(i64)(errTag(e1)), 1i64, "BufferTooSmall for BMP");
+
+    // 1 slot left when surrogate pair needs 2
+    var small2: [2]u16 = [0u16; 2];
+    let e2 = assert.isErr(encodeInto("a😀", small2), "surrogate pair overflow");
+    assert.eqI64(cast!(i64)(errTag(e2)), 1i64, "BufferTooSmall for surrogate pair");
+
+    // InvalidUtf8 via internal encodeBytesInto
+    let bad_utf8: [2]u8 = [0xFFu8, 0xFEu8];
+    var dst: [8]u16 = [0u16; 8];
+    let e3 = assert.isErr(encodeBytesInto(bad_utf8, dst), "invalid utf8 bytes");
+    assert.eqI64(cast!(i64)(errTag(e3)), 3i64, "InvalidUtf8 error variant");
+}
+
+@test
+func test_decode_slice_lone_surrogate_errors() {
+    // Lone high surrogate at end
+    let hi_end: [2]u16 = [0x0041u16, 0xD83Du16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeSlice(hi_end), "lone high at end"))), 2i64, "LoneSurrogate");
+
+    // High surrogate followed by BMP
+    let hi_bmp: [2]u16 = [0xD83Du16, 0x0041u16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeSlice(hi_bmp), "high then BMP"))), 2i64, "LoneSurrogate");
+
+    // High surrogate followed by another high surrogate
+    let hi_hi: [2]u16 = [0xD800u16, 0xD800u16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeSlice(hi_hi), "high then high"))), 2i64, "LoneSurrogate");
+
+    // Lone low surrogate at start
+    let lo_start: [2]u16 = [0xDE00u16, 0x0041u16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeSlice(lo_start), "lone low at start"))), 2i64, "LoneSurrogate");
+
+    // Reversed pair (low then high)
+    let rev: [2]u16 = [0xDC00u16, 0xD800u16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeSlice(rev), "low then high"))), 2i64, "LoneSurrogate");
+}

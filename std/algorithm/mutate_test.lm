@@ -1,0 +1,239 @@
+// Exhaustive unit tests for std.algorithm.mutate.
+
+import std.testing.assert;
+
+func makeList(xs: in [i64]) -> List!(i64) {
+    var out = List.withCap!(i64)(xs.len());
+    for i in 0usize..xs.len() {
+        out.push(xs[i]);
+    }
+    return out;
+}
+
+func assertListI64(got: in [i64], exp: in [i64], msg: in str) {
+    assert.eqUsize(got.len(), exp.len(), msg);
+    for i in 0usize..got.len() {
+        assert.eqI64(got[i], exp[i], msg);
+    }
+}
+
+@test
+func testReverse() {
+    var empty = List.new!(i64)();
+    reverse!(i64)(empty);
+    assert.eqUsize(empty.len(), 0usize, "reverse empty");
+
+    var single = List.new!(i64)();
+    single.push(42i64);
+    reverse!(i64)(single);
+    assert.eqI64(single[0usize], 42i64, "reverse single");
+
+    var even = makeList([1i64, 2i64, 3i64, 4i64]);
+    reverse!(i64)(even);
+    assertListI64(even, [4i64, 3i64, 2i64, 1i64], "reverse even");
+
+    var odd = makeList([1i64, 2i64, 3i64, 4i64, 5i64]);
+    reverse!(i64)(odd);
+    assertListI64(odd, [5i64, 4i64, 3i64, 2i64, 1i64], "reverse odd");
+
+    // Reverse works with non-Copy move types (String)
+    var ss = List.new!(String)();
+    ss.push(String.from("a"));
+    ss.push(String.from("b"));
+    ss.push(String.from("c"));
+    reverse!(String)(ss);
+    assert.eqStr(ss[0usize], "c", "reverse String 0");
+    assert.eqStr(ss[1usize], "b", "reverse String 1");
+    assert.eqStr(ss[2usize], "a", "reverse String 2");
+}
+
+@test
+func testRotate() {
+    var empty = List.new!(i64)();
+    rotate!(i64)(empty, 0usize);
+    rotate!(i64)(empty, 3usize);
+    assert.eqUsize(empty.len(), 0usize, "rotate empty");
+
+    var single = makeList([9i64]);
+    rotate!(i64)(single, 0usize);
+    rotate!(i64)(single, 1usize);
+    assertListI64(single, [9i64], "rotate single");
+
+    var xs = makeList([1i64, 2i64, 3i64, 4i64, 5i64]);
+    rotate!(i64)(xs, 0usize);
+    assertListI64(xs, [1i64, 2i64, 3i64, 4i64, 5i64], "rotate by 0 no-op");
+    rotate!(i64)(xs, 5usize);
+    assertListI64(xs, [1i64, 2i64, 3i64, 4i64, 5i64], "rotate by len no-op");
+    rotate!(i64)(xs, 99usize);
+    assertListI64(xs, [1i64, 2i64, 3i64, 4i64, 5i64], "rotate by >len no-op");
+
+    rotate!(i64)(xs, 2usize);
+    assertListI64(xs, [3i64, 4i64, 5i64, 1i64, 2i64], "rotate left by 2");
+
+    rotate!(i64)(xs, 3usize);
+    assertListI64(xs, [1i64, 2i64, 3i64, 4i64, 5i64], "rotate back to original");
+
+    rotate!(i64)(xs, 1usize);
+    assertListI64(xs, [2i64, 3i64, 4i64, 5i64, 1i64], "rotate by 1");
+
+    rotate!(i64)(xs, 4usize);
+    assertListI64(xs, [1i64, 2i64, 3i64, 4i64, 5i64], "rotate by n-1");
+}
+
+@test
+func testFill() {
+    var empty = List.new!(i64)();
+    fill!(i64)(empty, 7i64);
+    assert.eqUsize(empty.len(), 0usize, "fill empty");
+
+    var xs = makeList([1i64, 2i64, 3i64, 4i64]);
+    fill!(i64)(xs, 99i64);
+    assertListI64(xs, [99i64, 99i64, 99i64, 99i64], "fill i64");
+
+    var ss = List.new!(String)();
+    ss.push(String.from("old1"));
+    ss.push(String.from("old2"));
+    let v = String.from("filled");
+    fill!(String)(ss, v);
+    assert.eqStr(ss[0usize], "filled", "fill String 0");
+    assert.eqStr(ss[1usize], "filled", "fill String 1");
+}
+
+@test
+func testCopy() {
+    var empty_dst = List.new!(i64)();
+    let src3 = makeList([10i64, 20i64, 30i64]);
+    assert.eqUsize(copy!(i64)(empty_dst, src3), 0usize, "copy into empty");
+
+    var dst5 = makeList([1i64, 2i64, 3i64, 4i64, 5i64]);
+    let empty_src = List.new!(i64)();
+    assert.eqUsize(copy!(i64)(dst5, empty_src), 0usize, "copy from empty");
+    assertListI64(dst5, [1i64, 2i64, 3i64, 4i64, 5i64], "dst unchanged after empty copy");
+
+    assert.eqUsize(copy!(i64)(dst5, src3), 3usize, "copy shorter src into longer dst");
+    assertListI64(dst5, [10i64, 20i64, 30i64, 4i64, 5i64], "partial dst overwrite");
+
+    var dst2 = makeList([0i64, 0i64]);
+    assert.eqUsize(copy!(i64)(dst2, src3), 2usize, "copy longer src into shorter dst");
+    assertListI64(dst2, [10i64, 20i64], "truncated copy");
+
+    // Equal lengths with String
+    var sdst = List.new!(String)();
+    sdst.push(String.from("x"));
+    sdst.push(String.from("y"));
+    var ssrc = List.new!(String)();
+    ssrc.push(String.from("hello"));
+    ssrc.push(String.from("world"));
+    assert.eqUsize(copy!(String)(sdst, ssrc), 2usize, "copy String");
+    assert.eqStr(sdst[0usize], "hello", "copy String 0");
+    assert.eqStr(sdst[1usize], "world", "copy String 1");
+}
+
+@test
+func testSwapRanges() {
+    var a = makeList([1i64, 2i64, 3i64]);
+    var b = makeList([10i64, 20i64, 30i64, 40i64, 50i64]);
+    let n = swapRanges!(i64)(a, b);
+    assert.eqUsize(n, 3usize, "swapped min length");
+    assertListI64(a, [10i64, 20i64, 30i64], "a after swapRanges");
+    assertListI64(b, [1i64, 2i64, 3i64, 40i64, 50i64], "b after swapRanges");
+
+    var empty = List.new!(i64)();
+    assert.eqUsize(swapRanges!(i64)(empty, a), 0usize, "swap with empty");
+    assertListI64(a, [10i64, 20i64, 30i64], "a unchanged after empty swap");
+
+    // Non-Copy move types
+    var sa = List.new!(String)();
+    sa.push(String.from("left1"));
+    sa.push(String.from("left2"));
+    var sb = List.new!(String)();
+    sb.push(String.from("right1"));
+    assert.eqUsize(swapRanges!(String)(sa, sb), 1usize, "swapRanges String");
+    assert.eqStr(sa[0usize], "right1", "sa[0]");
+    assert.eqStr(sa[1usize], "left2", "sa[1]");
+    assert.eqStr(sb[0usize], "left1", "sb[0]");
+}
+
+@test
+func testRetain() {
+    var empty = List.new!(i64)();
+    retain!(i64)(empty, func(x: in i64) -> bool { return x > 0i64; });
+    assert.eqUsize(empty.len(), 0usize, "retain empty");
+
+    var xs = makeList([1i64, 2i64, 3i64, 4i64, 5i64, 6i64]);
+    retain!(i64)(xs, func(x: in i64) -> bool { return (x % 2i64) == 0i64; });
+    assertListI64(xs, [2i64, 4i64, 6i64], "retain evens preserves order");
+
+    retain!(i64)(xs, func(_x: in i64) -> bool { return true; });
+    assertListI64(xs, [2i64, 4i64, 6i64], "retain all");
+
+    retain!(i64)(xs, func(_x: in i64) -> bool { return false; });
+    assert.eqUsize(xs.len(), 0usize, "retain none");
+
+    // Non-Copy move type
+    var ss = List.new!(String)();
+    ss.push(String.from("keep1"));
+    ss.push(String.from("drop"));
+    ss.push(String.from("keep2"));
+    retain!(String)(ss, func(s: in String) -> bool { return s.len() == 5usize; });
+    assert.eqUsize(ss.len(), 2usize, "retain String len");
+    assert.eqStr(ss[0usize], "keep1", "retain String 0");
+    assert.eqStr(ss[1usize], "keep2", "retain String 1");
+}
+
+@test
+func testRemoveSwap() {
+    var xs = makeList([10i64, 20i64, 30i64, 40i64]);
+    let v1 = removeSwap!(i64)(xs, 1usize);
+    assert.eqI64(v1, 20i64, "removeSwap returns removed element");
+    assertListI64(xs, [10i64, 40i64, 30i64], "last element moved into slot");
+
+    let v2 = removeSwap!(i64)(xs, 2usize);
+    assert.eqI64(v2, 30i64, "removeSwap last element");
+    assertListI64(xs, [10i64, 40i64], "remaining after removing last");
+
+    let v3 = removeSwap!(i64)(xs, 0usize);
+    assert.eqI64(v3, 10i64, "removeSwap index 0");
+    assertListI64(xs, [40i64], "single element left");
+
+    let v4 = removeSwap!(i64)(xs, 0usize);
+    assert.eqI64(v4, 40i64, "removeSwap final element");
+    assert.eqUsize(xs.len(), 0usize, "empty after final removeSwap");
+}
+
+@test
+func testRemoveSwapOutOfBoundsPanics() {
+    assert.panics(func() {
+        var xs = makeList([1i64, 2i64]);
+        let _ = removeSwap!(i64)(xs, 2usize);
+    }, "removeSwap out of bounds must panic");
+
+    assert.panics(func() {
+        var empty = List.new!(i64)();
+        let _ = removeSwap!(i64)(empty, 0usize);
+    }, "removeSwap on empty must panic");
+}
+
+@test
+func testDedup() {
+    var empty = List.new!(i64)();
+    dedup!(i64)(empty);
+    assert.eqUsize(empty.len(), 0usize, "dedup empty");
+
+    var single = makeList([7i64]);
+    dedup!(i64)(single);
+    assertListI64(single, [7i64], "dedup single");
+
+    var all_same = makeList([5i64, 5i64, 5i64, 5i64]);
+    dedup!(i64)(all_same);
+    assertListI64(all_same, [5i64], "dedup all same");
+
+    var no_dups = makeList([1i64, 2i64, 3i64, 4i64]);
+    dedup!(i64)(no_dups);
+    assertListI64(no_dups, [1i64, 2i64, 3i64, 4i64], "dedup unique");
+
+    // Only consecutive duplicates are removed
+    var mixed = makeList([1i64, 1i64, 2i64, 3i64, 3i64, 3i64, 2i64, 2i64, 1i64]);
+    dedup!(i64)(mixed);
+    assertListI64(mixed, [1i64, 2i64, 3i64, 2i64, 1i64], "dedup consecutive runs");
+}

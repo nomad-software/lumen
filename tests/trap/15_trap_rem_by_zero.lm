@@ -1,0 +1,6 @@
+func main() {
+    let x = 10;
+    let z = 0;
+    let y = x % z;
+    let _ = y;
+}

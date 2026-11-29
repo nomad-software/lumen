@@ -1,0 +1,103 @@
+// MIME type detection and Content-Type header parsing.
+// Provides structured `MediaType` formatting, file extension lookup, and parameter parsing
+// for `charset` and `boundary`.
+
+import std.ascii;
+import std.strings;
+
+// A parsed MIME media type (`main_type/sub_type`) with optional `charset` and `boundary` parameters.
+pub struct MediaType {
+    // Primary MIME type component, e.g. `"text"` or `"application"`.
+    pub main_type: String,
+    // MIME subtype component, e.g. `"html"`, `"json"`, or `"svg+xml"`.
+    pub sub_type: String,
+    // Optional `charset` parameter value (empty if absent).
+    pub charset: String,
+    // Optional `boundary` parameter value (empty if absent).
+    pub boundary: String,
+}
+
+// Formats `self` as a Content-Type header value (`main/sub`, plus `; charset=...` and/or
+// `; boundary=...` when non-empty).
+pub func toString(self: in MediaType) -> String {
+    var out = String.from(self.main_type);
+    out.push('/');
+    out.pushStr(self.sub_type);
+    if self.charset.len() > 0usize {
+        out.pushStr("; charset=");
+        out.pushStr(self.charset);
+    }
+    if self.boundary.len() > 0usize {
+        out.pushStr("; boundary=");
+        out.pushStr(self.boundary);
+    }
+    return out;
+}
+
+func makeMt(m: in str, s: in str) -> MediaType {
+    return MediaType { main_type: String.from(m), sub_type: String.from(s), charset: String.new(), boundary: String.new() };
+}
+
+// Looks up a `MediaType` for a file extension (with or without a leading `.`, case-insensitive).
+// Returns `None` if the extension is not recognized.
+pub func fromExtension(ext_in: in str) -> Option!(MediaType) {
+    var ext = strings.toAsciiLower(ext_in);
+    if strings.startsWith(ext, ".") {
+        ext = sliceStr(ext.bytes(), 1usize, ext.len());
+    }
+    if ascii.equalIgnoreCase(ext, "html") || ascii.equalIgnoreCase(ext, "htm") { return Some(makeMt("text", "html")); }
+    if ascii.equalIgnoreCase(ext, "css") { return Some(makeMt("text", "css")); }
+    if ascii.equalIgnoreCase(ext, "js") || ascii.equalIgnoreCase(ext, "mjs") { return Some(makeMt("text", "javascript")); }
+    if ascii.equalIgnoreCase(ext, "json") { return Some(makeMt("application", "json")); }
+    if ascii.equalIgnoreCase(ext, "txt") || ascii.equalIgnoreCase(ext, "lm") { return Some(makeMt("text", "plain")); }
+    if ascii.equalIgnoreCase(ext, "xml") { return Some(makeMt("application", "xml")); }
+    if ascii.equalIgnoreCase(ext, "svg") { return Some(makeMt("image", "svg+xml")); }
+    if ascii.equalIgnoreCase(ext, "png") { return Some(makeMt("image", "png")); }
+    if ascii.equalIgnoreCase(ext, "jpg") || ascii.equalIgnoreCase(ext, "jpeg") { return Some(makeMt("image", "jpeg")); }
+    if ascii.equalIgnoreCase(ext, "gif") { return Some(makeMt("image", "gif")); }
+    if ascii.equalIgnoreCase(ext, "webp") { return Some(makeMt("image", "webp")); }
+    if ascii.equalIgnoreCase(ext, "pdf") { return Some(makeMt("application", "pdf")); }
+    if ascii.equalIgnoreCase(ext, "zip") { return Some(makeMt("application", "zip")); }
+    if ascii.equalIgnoreCase(ext, "gz") { return Some(makeMt("application", "gzip")); }
+    if ascii.equalIgnoreCase(ext, "wasm") { return Some(makeMt("application", "wasm")); }
+    if ascii.equalIgnoreCase(ext, "bin") { return Some(makeMt("application", "octet-stream")); }
+    return None;
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("mime utf8");
+}
+
+// Parses a `Content-Type` header such as `"text/html; charset=utf-8"` or
+// `"multipart/form-data; boundary=\"abc\""`.
+// Normalizes the type and subtype to ASCII lowercase and strips optional surrounding quotes
+// from `charset` and `boundary` parameters. Returns `None` if the `main/sub` type is missing or malformed.
+pub func parseContentType(header: in str) -> Option!(MediaType) {
+    let parts = strings.split(header, ";");
+    if parts.len() == 0usize { return None; }
+    let main_part = strings.trim(parts[0usize]);
+    var mtype = String.new();
+    var stype = String.new();
+    let ok = strings.splitOnce(main_part, "/", func(a: in str, b: in str) {
+        mtype = strings.toAsciiLower(strings.trim(a));
+        stype = strings.toAsciiLower(strings.trim(b));
+    });
+    if !ok || mtype.len() == 0usize || stype.len() == 0usize { return None; }
+    var mt = MediaType { main_type: mtype, sub_type: stype, charset: String.new(), boundary: String.new() };
+    for i in 1usize..parts.len() {
+        let param = strings.trim(parts[i]);
+        var k = String.new();
+        var v = String.new();
+        let has_eq = strings.splitOnce(param, "=", func(a: in str, b: in str) {
+            k = strings.toAsciiLower(strings.trim(a));
+            v = strings.trim(b);
+        });
+        if !has_eq { continue; }
+        if v.len() >= 2usize && strings.startsWith(v, "\"") && strings.endsWith(v, "\"") {
+            v = sliceStr(v.bytes(), 1usize, v.len() - 1usize);
+        }
+        if ascii.equalIgnoreCase(k, "charset") { mt.charset = v; }
+        else if ascii.equalIgnoreCase(k, "boundary") { mt.boundary = v; }
+    }
+    return Some(mt);
+}

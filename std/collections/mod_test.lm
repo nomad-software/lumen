@@ -1,0 +1,1030 @@
+// Exhaustive unit tests for std.collections.
+
+import std.alloc.{allocator};
+import std.testing.assert;
+
+// Key type that always produces the same hash to stress linear probing and tombstones.
+struct Collider {
+    id: i64,
+}
+
+func eq(self: in Collider, other: in Collider) -> bool {
+    return self.id == other.id;
+}
+
+func hash!(H: Hasher)(self: in Collider, h: inout H) {
+    let b = [42u8];
+    h.write(b);
+}
+
+impl Eq for Collider;
+impl Hash for Collider;
+
+@test
+func testMapBasicResizeTombstonesAndCallbacks() {
+    let tr = alloc.trackingGlobal();
+    var m = mapNewIn!(i64, String)(tr.allocator());
+    let _a = m.allocator();
+
+    assert.isTrue(m.isEmpty(), "new map empty");
+    assert.eqUsize(m.len(), 0usize, "new map len 0");
+    assert.isFalse(m.contains(1i64), "empty contains false");
+    assert.isNone!(String)(m.get(1i64), "empty get None");
+    assert.isNone!(String)(m.remove(1i64), "empty remove None");
+    assert.isFalse(m.withRef(1i64, func(_v: in String) {}), "empty withRef false");
+    assert.isFalse(m.with(1i64, func(_v: inout String) {}), "empty with false");
+
+    // Insert, overwrite, get, withRef, with
+    assert.isNone!(String)(m.insert(10i64, String.from("ten")), "insert 10");
+    assert.isFalse(m.isEmpty(), "non-empty");
+    assert.eqUsize(m.len(), 1usize, "len 1");
+    assert.isTrue(m.contains(10i64), "contains 10");
+    assert.eqStr(assert.isSome!(String)(m.get(10i64), "get 10"), "ten", "get 10 val");
+
+    let old = assert.isSome!(String)(m.insert(10i64, String.from("TEN")), "overwrite 10");
+    assert.eqStr(old, "ten", "old value returned");
+    assert.eqUsize(m.len(), 1usize, "len unchanged on overwrite");
+
+    var seen_len: usize = 0usize;
+    assert.isTrue(m.withRef(10i64, func(v: in String) { seen_len = v.len(); }), "withRef hit");
+    assert.eqUsize(seen_len, 3usize, "withRef saw len 3");
+
+    assert.isTrue(m.with(10i64, func(v: inout String) { v.pushStr("!"); }), "with hit");
+    assert.eqStr(assert.isSome!(String)(m.get(10i64), "get after with"), "TEN!", "mutated via with");
+
+    // Resize across multiple doublings (100 entries)
+    var m2 = mapNew!(i64, i64)();
+    for i in 0i64..100i64 {
+        assert.isNone!(i64)(m2.insert(i, i * 10i64), "insert new");
+    }
+    assert.eqUsize(m2.len(), 100usize, "len 100");
+    for i in 0i64..100i64 {
+        assert.eqI64(assert.isSome!(i64)(m2.get(i), "get i"), i * 10i64, "val i*10");
+    }
+
+    // each: full visit and early stop
+    var sum_k: i64 = 0i64;
+    var visited: usize = 0usize;
+    m2.each(func(k: in i64, v: in i64) -> bool {
+            assert.eqI64(v, k * 10i64, "each pair matches");
+            sum_k += k;
+            visited += 1usize;
+            return true;
+    });
+    assert.eqUsize(visited, 100usize, "each visited all 100");
+    assert.eqI64(sum_k, 4950i64, "sum 0..99");
+
+    var partial_vis: usize = 0usize;
+    m2.each(func(_k: in i64, _v: in i64) -> bool {
+            partial_vis += 1usize;
+            return partial_vis < 5usize;
+    });
+    assert.eqUsize(partial_vis, 5usize, "each stops early on false");
+
+    // Delete/re-insert churn to trigger tombstone-driven rehash without growing indefinitely
+    for round in 0i64..5i64 {
+        for i in 0i64..50i64 {
+            let k = round * 50i64 + i;
+            let v = k;
+            let _ = m2.insert(k, v);
+            let _ = m2.remove(k);
+        }
+    }
+    // Keys 50..100 should still be intact unless overwritten in round 1 (50..99 were removed)
+    assert.eqUsize(m2.len(), 0usize, "all 0..100 removed after churn");
+    let _ = m2.insert(777i64, 888i64);
+    assert.eqI64(assert.isSome!(i64)(m2.get(777i64), "post-churn insert"), 888i64, "post-churn val");
+
+    m2.clear();
+    assert.isTrue(m2.isEmpty(), "clear empties map");
+    assert.isFalse(m2.contains(777i64), "cleared key absent");
+}
+
+@test
+func testMapHashCollisionsAndOom() {
+    var m = mapNew!(Collider, i64)();
+    // Insert 40 colliding keys (forces linear probing and resizing under 100% collision)
+    for i in 0i64..40i64 {
+        assert.isNone!(i64)(m.insert(Collider { id: i }, i * 3i64), "insert collider");
+    }
+    assert.eqUsize(m.len(), 40usize, "40 colliding entries");
+
+    // Delete middle keys in the probe chain and verify later keys remain findable
+    for i in 0i64..20i64 {
+        let removed = assert.isSome!(i64)(m.remove(Collider { id: i * 2i64 }), "remove even collider");
+        assert.eqI64(removed, i * 6i64, "removed val");
+    }
+    assert.eqUsize(m.len(), 20usize, "20 remaining");
+    for i in 0i64..20i64 {
+        assert.isFalse(m.contains(Collider { id: i * 2i64 }), "even removed");
+        let v = assert.isSome!(i64)(m.get(Collider { id: i * 2i64 + 1i64 }), "odd still reachable past tombstones");
+        assert.eqI64(v, (i * 2i64 + 1i64) * 3i64, "odd value intact");
+    }
+    // Re-insert into tombstone slots
+    for i in 0i64..10i64 {
+        assert.isNone!(i64)(m.insert(Collider { id: i * 2i64 }, 999i64), "reinsert collider");
+    }
+    assert.eqUsize(m.len(), 30usize, "30 after reinsert");
+    assert.eqI64(assert.isSome!(i64)(m.get(Collider { id: 0i64 }), "reinserted 0"), 999i64, "val 999");
+
+    // OOM via tiny fixed buffer allocator returns Err(AllocError) with (key, val)
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_map = mapNewIn!(i64, String)(alloc.allocator(fb));
+    let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
+        oom_map.tryInsert(123i64, String.from("payload")),
+        "map tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    let(rk, rv) = value;
+    assert.eqI64(rk, 123i64, "returned key on OOM");
+    assert.eqStr(rv, "payload", "returned value on OOM");
+}
+
+@test
+func testSetOperationsAndOom() {
+    let tr = alloc.trackingGlobal();
+    var s = setNewIn!(i64)(tr.allocator());
+    let _a = s.allocator();
+
+    assert.isTrue(s.isEmpty(), "set empty");
+    assert.eqUsize(s.len(), 0usize, "set len 0");
+    assert.isTrue(s.insert(1i64), "insert 1 new");
+    assert.isFalse(s.insert(1i64), "insert 1 dup");
+    assert.isTrue(assert.isOk!(bool, alloc.AllocError!(i64))(s.tryInsert(2i64), "tryInsert 2"), "tryInsert 2 new");
+    assert.isFalse(assert.isOk!(bool, alloc.AllocError!(i64))(s.tryInsert(2i64), "tryInsert 2 dup"), "tryInsert 2 dup");
+    assert.isTrue(s.insert(3i64), "insert 3");
+    assert.eqUsize(s.len(), 3usize, "len 3");
+    assert.isTrue(s.contains(2i64), "contains 2");
+    assert.isTrue(s.remove(2i64), "remove 2");
+    assert.isFalse(s.remove(2i64), "remove 2 again");
+    assert.eqUsize(s.len(), 2usize, "len 2");
+
+    // Algebra: unionWith, intersectWith, diffWith, isSubsetOf
+    var a = setNew!(i64)();
+    let _ = a.insert(1i64); let _ = a.insert(2i64); let _ = a.insert(3i64);
+    var b = setNew!(i64)();
+    let _ = b.insert(2i64); let _ = b.insert(3i64); let _ = b.insert(4i64);
+
+    let empty_set = setNew!(i64)();
+    assert.isTrue(empty_set.isSubsetOf(a), "empty subset of a");
+    assert.isTrue(a.isSubsetOf(a), "a subset of a");
+    assert.isFalse(a.isSubsetOf(b), "a not subset of b");
+
+    var u = setNew!(i64)();
+    u.unionWith(a);
+    u.unionWith(b);
+    assert.eqUsize(u.len(), 4usize, "union len 4");
+    assert.isTrue(a.isSubsetOf(u), "a subset of union");
+    assert.isTrue(b.isSubsetOf(u), "b subset of union");
+
+    var inter = setNew!(i64)();
+    inter.unionWith(a);
+    inter.intersectWith(b);
+    assert.eqUsize(inter.len(), 2usize, "inter len 2");
+    assert.isTrue(inter.contains(2i64) && inter.contains(3i64), "inter {2,3}");
+    assert.isTrue(inter.isSubsetOf(a) && inter.isSubsetOf(b), "inter subset of both");
+
+    var diff = setNew!(i64)();
+    diff.unionWith(a);
+    diff.diffWith(b);
+    assert.eqUsize(diff.len(), 1usize, "diff len 1");
+    assert.isTrue(diff.contains(1i64), "diff {1}");
+
+    diff.clear();
+    assert.isTrue(diff.isEmpty(), "set clear");
+
+    // OOM via tiny fixed buffer
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_set = setNewIn!(String)(alloc.allocator(fb));
+    let err = assert.isErr!(bool, alloc.AllocError!(String))(
+        oom_set.tryInsert(String.from("nope")),
+        "set tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    assert.eqStr(value, "nope", "set OOM returns item");
+}
+
+@test
+func testDequeWrapGrowRotateWithAndOom() {
+    let tr = alloc.trackingGlobal();
+    var d = dequeNewIn!(i64)(tr.allocator());
+    let _a = d.allocator();
+
+    assert.isTrue(d.isEmpty(), "deque empty");
+    assert.eqUsize(d.len(), 0usize, "deque len 0");
+    assert.isNone!(i64)(d.front(), "empty front");
+    assert.isNone!(i64)(d.back(), "empty back");
+    assert.isNone!(i64)(d.popFront(), "empty popFront");
+    assert.isNone!(i64)(d.popBack(), "empty popBack");
+    d.rotateLeft(3usize);
+    d.rotateRight(3usize);
+
+    // Push front and back across multiple ring-buffer growths (> 8, > 16)
+    for i in 0i64..12i64 {
+        d.pushFront(100i64 - i);
+        d.pushBack(200i64 + i);
+    }
+    assert.eqUsize(d.len(), 24usize, "deque len 24");
+    assert.eqI64(assert.isSome!(i64)(d.front(), "front"), 89i64, "front == 89");
+    assert.eqI64(assert.isSome!(i64)(d.back(), "back"), 211i64, "back == 211");
+
+    // Pop front & back verifying exact ordering
+    assert.eqI64(assert.isSome!(i64)(d.popFront(), "popF"), 89i64, "popFront 89");
+    assert.eqI64(assert.isSome!(i64)(d.popBack(), "popB"), 211i64, "popBack 211");
+    assert.eqUsize(d.len(), 22usize, "len 22");
+
+    // Clear and test rotateLeft / rotateRight / with
+    d.clear();
+    assert.isTrue(d.isEmpty(), "cleared deque empty");
+    for i in 1i64..6i64 { d.pushBack(i); } // [1, 2, 3, 4, 5]
+
+    d.rotateLeft(2usize); // [3, 4, 5, 1, 2]
+    assert.eqI64(assert.isSome!(i64)(d.front(), "rotL front"), 3i64, "rotL front");
+    assert.eqI64(assert.isSome!(i64)(d.back(), "rotL back"), 2i64, "rotL back");
+
+    d.rotateRight(7usize); // 7 % 5 = 2 -> [1, 2, 3, 4, 5]
+    assert.eqI64(assert.isSome!(i64)(d.front(), "rotR front"), 1i64, "rotR front");
+    assert.eqI64(assert.isSome!(i64)(d.back(), "rotR back"), 5i64, "rotR back");
+
+    // Mutate element in place via with
+    d.with(2usize, func(x: inout i64) { x = 300i64; });
+    assert.eqI64(assert.isSome!(i64)(d.popFront(), "p0"), 1i64, "p0");
+    assert.eqI64(assert.isSome!(i64)(d.popFront(), "p1"), 2i64, "p1");
+    assert.eqI64(assert.isSome!(i64)(d.popFront(), "p2"), 300i64, "p2 mutated");
+
+    // Deque.with out of bounds panics
+    assert.panics(func() {
+            var dq = dequeNew!(i64)();
+            dq.pushBack(1i64);
+            dq.with(1usize, func(x: inout i64) { x = 2i64; });
+    }, "Deque.with out of bounds must panic");
+
+    // OOM on tryPushBack and tryPushFront
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_d = dequeNewIn!(String)(alloc.allocator(fb));
+    let e1 = assert.isErr!(void, alloc.AllocError!(String))(oom_d.tryPushBack(String.from("bk")), "tryPushBack OOM");
+    let AllocError { value: v1 } = e1;
+    assert.eqStr(v1, "bk", "tryPushBack returned val");
+    let e2 = assert.isErr!(void, alloc.AllocError!(String))(oom_d.tryPushFront(String.from("fr")), "tryPushFront OOM");
+    let AllocError { value: v2 } = e2;
+    assert.eqStr(v2, "fr", "tryPushFront returned val");
+}
+
+@test
+func testBinaryHeap() {
+    let tr = alloc.trackingGlobal();
+    var h = binaryHeapNewIn!(i64)(tr.allocator());
+    let _a = h.allocator();
+
+    assert.isTrue(h.isEmpty(), "heap empty");
+    assert.eqUsize(h.len(), 0usize, "heap len 0");
+    assert.isNone!(i64)(h.peek(), "empty peek");
+    assert.isNone!(i64)(h.pop(), "empty pop");
+
+    // Push 50 pseudo-random values including negatives and duplicates
+    var seed: u64 = 987654321u64;
+    for _ in 0usize..50usize {
+        seed = seed *% 6364136223846793005u64 +% 1u64;
+        let v = cast!(i64)(seed % 30u64) - 15i64;
+        assert.isOk!(void, alloc.AllocError!(i64))(h.tryPush(v), "tryPush ok");
+    }
+    h.push(100i64);
+    assert.eqUsize(h.len(), 51usize, "heap len 51");
+    assert.eqI64(assert.isSome!(i64)(h.peek(), "peek max"), 100i64, "peek 100");
+
+    // Pop all and verify non-increasing order
+    var prev: i64 = 1000i64;
+    var popped: usize = 0usize;
+    while !h.isEmpty() {
+        let cur = assert.isSome!(i64)(h.pop(), "pop");
+        assert.le(cur, prev, "max-heap yields non-increasing order");
+        prev = cur;
+        popped += 1usize;
+    }
+    assert.eqUsize(popped, 51usize, "popped all 51");
+    assert.isNone!(i64)(h.pop(), "pop after drain");
+
+    // clear
+    h.push(5i64);
+    h.push(9i64);
+    h.clear();
+    assert.isTrue(h.isEmpty(), "heap cleared");
+
+    // OOM via tiny fixed buffer
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_h = binaryHeapNewIn!(String)(alloc.allocator(fb));
+    let err = assert.isErr!(void, alloc.AllocError!(String))(oom_h.tryPush(String.from("hi")), "heap tryPush OOM");
+    let AllocError { value } = err;
+    assert.eqStr(value, "hi", "heap OOM returns value");
+}
+
+@test
+func testBitSet() {
+    let tr = alloc.trackingGlobal();
+    var bs = bitSetNewIn(tr.allocator());
+    let _a = bs.allocator();
+
+    assert.eqUsize(bs.len(), 0usize, "empty bitset len 0");
+    assert.eqUsize(bs.countOnes(), 0usize, "empty countOnes 0");
+    assert.isNone!(usize)(bs.firstSet(), "empty firstSet None");
+    assert.isFalse(bs.test(0usize), "test 0 false");
+    assert.isFalse(bs.test(500usize), "test oob false");
+    bs.clearBit(500usize); // no-op
+
+    // Multi-word boundary bits: 0, 63, 64, 127, 130
+    bs.set(64usize);
+    bs.set(130usize);
+    bs.set(63usize);
+    assert.eqUsize(bs.len(), 192usize, "3 words = 192 bits");
+    assert.eqUsize(bs.countOnes(), 3usize, "3 ones");
+    assert.eqUsize(assert.isSome!(usize)(bs.firstSet(), "firstSet"), 63usize, "firstSet == 63");
+    assert.isTrue(bs.test(63usize) && bs.test(64usize) && bs.test(130usize), "set bits true");
+    assert.isFalse(bs.test(62usize) || bs.test(65usize), "unset bits false");
+
+    bs.toggle(63usize); // clears 63
+    bs.toggle(0usize); // sets 0
+    assert.isFalse(bs.test(63usize), "toggled 63 off");
+    assert.isTrue(bs.test(0usize), "toggled 0 on");
+    assert.eqUsize(assert.isSome!(usize)(bs.firstSet(), "firstSet 0"), 0usize, "firstSet == 0");
+
+    bs.clearBit(0usize);
+    assert.eqUsize(assert.isSome!(usize)(bs.firstSet(), "firstSet 64"), 64usize, "firstSet == 64");
+
+    // unionWith (other longer than self) and intersectWith (other shorter than self)
+    var a = bitSetNew();
+    a.set(1usize);
+    a.set(5usize);
+    var b = bitSetNew();
+    b.set(5usize);
+    b.set(200usize);
+
+    a.unionWith(b);
+    assert.eqUsize(a.countOnes(), 3usize, "union countOnes 3");
+    assert.isTrue(a.test(1usize) && a.test(5usize) && a.test(200usize), "union bits");
+
+    var short_mask = bitSetNew();
+    short_mask.set(5usize);
+    a.intersectWith(short_mask);
+    assert.eqUsize(a.countOnes(), 1usize, "intersect cleared higher word");
+    assert.isTrue(a.test(5usize), "bit 5 kept");
+    assert.isFalse(a.test(1usize) || a.test(200usize), "bits 1 and 200 cleared");
+}
+
+@test
+func testBTreeMapAndBTreeSet() {
+    let tr = alloc.trackingGlobal();
+    var m = btreeMapNewIn!(i64, String)(tr.allocator());
+    let _a = m.allocator();
+
+    assert.isTrue(m.isEmpty(), "btreemap empty");
+    assert.eqUsize(m.len(), 0usize, "len 0");
+    assert.isNone!(i64)(m.minKey(), "empty minKey");
+    assert.isNone!(i64)(m.maxKey(), "empty maxKey");
+    assert.isNone!(String)(m.get(1i64), "empty get");
+    assert.isNone!(String)(m.remove(1i64), "empty remove");
+    assert.isFalse(m.with(1i64, func(_v: inout String) {}), "empty with");
+
+    // Insert out of order
+    assert.isNone!(String)(m.insert(30i64, String.from("thirty")), "ins 30");
+    assert.isNone!(String)(m.insert(10i64, String.from("ten")), "ins 10");
+    assert.isNone!(String)(m.insert(20i64, String.from("twenty")), "ins 20");
+    assert.isNone!(String)(m.insert(5i64, String.from("five")), "ins 5");
+
+    assert.eqUsize(m.len(), 4usize, "len 4");
+    assert.eqI64(assert.isSome!(i64)(m.minKey(), "minKey"), 5i64, "minKey 5");
+    assert.eqI64(assert.isSome!(i64)(m.maxKey(), "maxKey"), 30i64, "maxKey 30");
+    assert.eqUsize(m.lowerBound(0i64), 0usize, "lb 0");
+    assert.eqUsize(m.lowerBound(10i64), 1usize, "lb 10");
+    assert.eqUsize(m.lowerBound(15i64), 2usize, "lb 15");
+    assert.eqUsize(m.lowerBound(31i64), 4usize, "lb 31");
+
+    // Overwrite & with
+    let old = assert.isSome!(String)(m.insert(20i64, String.from("TWENTY")), "overwrite 20");
+    assert.eqStr(old, "twenty", "old 20");
+    assert.isTrue(m.with(20i64, func(v: inout String) { v.pushStr("!"); }), "btree with");
+    assert.eqStr(assert.isSome!(String)(m.get(20i64), "get 20"), "TWENTY!", "get mutated");
+
+    // Remove missing, middle, min, max
+    assert.isNone!(String)(m.remove(15i64), "remove missing");
+    assert.eqStr(assert.isSome!(String)(m.remove(10i64), "remove 10"), "ten", "removed 10");
+    assert.isFalse(m.contains(10i64), "10 absent");
+    let _ = m.remove(5i64);
+    assert.eqI64(assert.isSome!(i64)(m.minKey(), "new min"), 20i64, "new min 20");
+    let _ = m.remove(30i64);
+    assert.eqI64(assert.isSome!(i64)(m.maxKey(), "new max"), 20i64, "new max 20");
+
+    m.clear();
+    assert.isTrue(m.isEmpty(), "btreemap clear");
+
+    // OOM on BTreeMap.tryInsert
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_bt = btreeMapNewIn!(i64, String)(alloc.allocator(fb));
+    let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
+        oom_bt.tryInsert(7i64, String.from("seven")),
+        "btreemap tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    let(rk, rv) = value;
+    assert.eqI64(rk, 7i64, "btree OOM key");
+    assert.eqStr(rv, "seven", "btree OOM val");
+
+    // BTreeSet
+    var s = btreeSetNewIn!(i64)(tr.allocator());
+    let _sa = s.allocator();
+    assert.isTrue(s.isEmpty(), "btreeset empty");
+    assert.isNone!(i64)(s.minKey(), "btreeset empty min");
+    assert.isNone!(i64)(s.maxKey(), "btreeset empty max");
+    assert.isTrue(s.insert(40i64), "ins 40");
+    assert.isTrue(s.insert(10i64), "ins 10");
+    assert.isFalse(s.insert(10i64), "dup 10");
+    assert.isTrue(s.insert(25i64), "ins 25");
+    assert.eqUsize(s.len(), 3usize, "btreeset len 3");
+    assert.eqI64(assert.isSome!(i64)(s.minKey(), "smin"), 10i64, "smin 10");
+    assert.eqI64(assert.isSome!(i64)(s.maxKey(), "smax"), 40i64, "smax 40");
+    assert.isTrue(s.contains(25i64), "contains 25");
+    assert.isTrue(s.remove(25i64), "remove 25");
+    assert.isFalse(s.remove(25i64), "remove 25 again");
+    s.clear();
+    assert.isTrue(s.isEmpty(), "btreeset clear");
+
+    // Also test global constructors
+    var gm = btreeMapNew!(i64, i64)();
+    let _ = gm.insert(1i64, 2i64);
+    assert.eqUsize(gm.len(), 1usize, "global btreeMapNew");
+    var gs = btreeSetNew!(i64)();
+    let _ = gs.insert(1i64);
+    assert.eqUsize(gs.len(), 1usize, "global btreeSetNew");
+}
+
+@test
+func testLruCacheEvictionRecencyAndOom() {
+    // cap == 0 is clamped to 1
+    var c1 = lruCacheNew!(i64, i64)(0usize);
+    assert.isNone!(i64)(c1.insert(1i64, 10i64), "cap1 ins 1");
+    assert.eqUsize(c1.len(), 1usize, "cap1 len 1");
+    assert.isNone!(i64)(c1.insert(2i64, 20i64), "cap1 ins 2 evicts 1");
+    assert.eqUsize(c1.len(), 1usize, "cap1 still len 1");
+    assert.isFalse(c1.contains(1i64), "1 evicted");
+    assert.isTrue(c1.contains(2i64), "2 present");
+
+    // Capacity 3: verify get, with, overwrite refresh recency, while contains does NOT
+    let tr = alloc.trackingGlobal();
+    var c = lruCacheNewIn!(String, i64)(tr.allocator(), 3usize);
+    let _a = c.allocator();
+
+    assert.isNone!(i64)(c.get(String.from("x")), "empty get");
+    assert.isFalse(c.with(String.from("x"), func(_v: inout i64) {}), "empty with");
+
+    let _ = c.insert(String.from("a"), 1i64); // ts=1
+    let _ = c.insert(String.from("b"), 2i64); // ts=2
+    let _ = c.insert(String.from("c"), 3i64); // ts=3
+    assert.eqUsize(c.len(), 3usize, "len 3");
+
+    // Access "a" via get (ts=4) and "b" via with (ts=5); "c" is now LRU (ts=3)
+    assert.eqI64(assert.isSome!(i64)(c.get(String.from("a")), "get a"), 1i64, "a == 1");
+    assert.isTrue(c.with(String.from("b"), func(v: inout i64) { v += 20i64; }), "with b");
+    // contains("c") does NOT refresh "c"
+    assert.isTrue(c.contains(String.from("c")), "contains c");
+
+    // Insert "d" -> must evict "c"
+    assert.isNone!(i64)(c.insert(String.from("d"), 4i64), "insert d");
+    assert.isFalse(c.contains(String.from("c")), "c evicted");
+    assert.isTrue(c.contains(String.from("a")) && c.contains(String.from("b")) && c.contains(String.from("d")), "a,b,d kept");
+    assert.eqI64(assert.isSome!(i64)(c.get(String.from("b")), "get b"), 22i64, "b mutated");
+
+    // Overwriting existing key returns old value and refreshes it
+    let prev = assert.isSome!(i64)(c.insert(String.from("a"), 100i64), "overwrite a");
+    assert.eqI64(prev, 1i64, "prev a == 1");
+    assert.eqI64(assert.isSome!(i64)(c.get(String.from("a")), "new a"), 100i64, "new a == 100");
+
+    // OOM via tiny fixed buffer
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_c = lruCacheNewIn!(i64, String)(alloc.allocator(fb), 4usize);
+    let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
+        oom_c.tryInsert(9i64, String.from("nine")),
+        "lru tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    let(rk, rv) = value;
+    assert.eqI64(rk, 9i64, "lru OOM key");
+    assert.eqStr(rv, "nine", "lru OOM val");
+}
+
+@test
+func testPoolAndGenerationalHandles() {
+    let tr = alloc.trackingGlobal();
+    var p = poolNewIn!(String)(tr.allocator());
+    let _a = p.allocator();
+
+    assert.eqUsize(p.len(), 0usize, "pool empty");
+    let bad = Handle!(String) { index: 0u32, generation: 1u32 };
+    assert.isFalse(p.contains(bad), "oob handle false");
+    assert.isNone!(String)(p.get(bad), "oob handle get None");
+    assert.isNone!(String)(p.remove(bad), "oob handle remove None");
+    assert.isFalse(p.with(bad, func(_s: inout String) {}), "oob handle with false");
+
+    let h1 = p.insert(String.from("alpha"));
+    let h2 = p.insert(String.from("beta"));
+    assert.eqUsize(p.len(), 2usize, "pool len 2");
+    assert.isTrue(h1.index == 0u32 && h1.generation == 1u32, "h1 idx=0 gen=1");
+    assert.isTrue(h2.index == 1u32 && h2.generation == 1u32, "h2 idx=1 gen=1");
+    assert.isTrue(p.contains(h1) && p.contains(h2), "both live");
+    assert.eqStr(assert.isSome!(String)(p.get(h1), "get h1"), "alpha", "h1 alpha");
+
+    // Mutate via with
+    assert.isTrue(p.with(h2, func(s: inout String) { s.pushStr("_mod"); }), "with h2");
+    assert.eqStr(assert.isSome!(String)(p.get(h2), "get h2"), "beta_mod", "h2 modified");
+
+    // Remove h1 -> slot 0 goes to free_list with generation incremented to 2
+    let rem = assert.isSome!(String)(p.remove(h1), "remove h1");
+    assert.eqStr(rem, "alpha", "removed alpha");
+    assert.eqUsize(p.len(), 1usize, "pool len 1");
+    assert.isFalse(p.contains(h1), "h1 stale after remove");
+    assert.isNone!(String)(p.remove(h1), "double remove returns None");
+    assert.isNone!(String)(p.get(h1), "stale get None");
+    assert.isFalse(p.with(h1, func(_s: inout String) {}), "stale with false");
+
+    // Reuse slot 0: new handle has index 0, generation 2; h1 stays rejected!
+    let h3 = p.insert(String.from("gamma"));
+    assert.isTrue(h3.index == 0u32 && h3.generation == 2u32, "reused slot 0 gen 2");
+    assert.isFalse(p.contains(h1), "old gen 1 handle still rejected");
+    assert.isTrue(p.contains(h3), "new gen 2 handle live");
+    assert.eqStr(assert.isSome!(String)(p.get(h3), "get h3"), "gamma", "h3 gamma");
+    assert.eqStr(assert.isSome!(String)(p.get(h2), "get h2"), "beta_mod", "h2 untouched");
+    assert.eqUsize(p.len(), 2usize, "pool len 2 again");
+
+    // Also exercise poolNew global constructor
+    var gp = poolNew!(i64)();
+    let gh = gp.insert(42i64);
+    assert.eqI64(assert.isSome!(i64)(gp.get(gh), "gp get"), 42i64, "gp val");
+}
+
+@test
+func testMapStringsDropTrackingAndSend() {
+    let tr = alloc.trackingGlobal();
+    {
+        var m = mapNewIn!(String, String)(tr.allocator());
+        // Exercise varying string lengths (0, 1, 7, 8, 9, 16, 25+ bytes)
+        let _ = m.insert(String.from(""), String.from("empty"));
+        let _ = m.insert(String.from("a"), String.from("one"));
+        let _ = m.insert(String.from("1234567"), String.from("seven"));
+        let _ = m.insert(String.from("12345678"), String.from("eight"));
+        let _ = m.insert(String.from("123456789"), String.from("nine"));
+        let _ = m.insert(String.from("0123456789abcdef"), String.from("sixteen"));
+        let _ = m.insert(String.from("a-longer-key-spanning-multiple-u64-words"), String.from("long"));
+
+        for i in 0i64..200i64 {
+            var k = String.from("key-");
+            if(i & 1i64) == 0i64 {
+                k.pushStr("even-");
+            }
+            var v = String.from("val-");
+            let b = cast!(u8)(65i64 + (i % 26i64));
+            k.push(cast!(char)(b));
+            k.push(cast!(char)(cast!(u8)(48i64 + ((i / 26i64) % 10i64))));
+            v.push(cast!(char)(b));
+            let _ = m.insert(k, v);
+        }
+
+        assert.eqStr(assert.isSome!(String)(m.get(String.from("")), "empty key"), "empty", "empty val");
+        assert.eqStr(assert.isSome!(String)(m.get(String.from("12345678")), "8-byte key"), "eight", "8-byte val");
+        assert.eqStr(
+            assert.isSome!(String)(m.get(String.from("a-longer-key-spanning-multiple-u64-words")), "long key"),
+            "long",
+            "long val"
+        );
+
+        let _ = m.remove(String.from("12345678"));
+        assert.isNone!(String)(m.get(String.from("12345678")), "removed 8-byte key");
+        m.clear();
+        assert.isTrue(m.isEmpty(), "cleared string map");
+        let _ = m.insert(String.from("after-clear"), String.from("ok"));
+        assert.eqStr(assert.isSome!(String)(m.get(String.from("after-clear")), "post-clear"), "ok", "post-clear val");
+    }
+    // MapRaw.drop must have freed every backing buffer (and dropped all String keys/values)
+    assert.eqI64(cast!(i64)(alloc.stats(tr).live_bytes), 0i64, "zero live bytes after Map drop");
+
+    // Verify Map!(String, i64) is Send across scope/spawn
+    var sm = mapNew!(String, i64)();
+    let _ = sm.insert(String.from("alpha"), 42i64);
+    var out_val: i64 = 0i64;
+    scope {
+        spawn {
+            match sm.get(String.from("alpha")) {
+                Some(v) => { out_val = v; }
+                None => {}
+            }
+        }
+    }
+    assert.eqI64(out_val, 42i64, "Map Send across spawn");
+}
+
+@test
+func testIndexedMapOrderIndexingAndCallbacks() {
+    let tr = alloc.trackingGlobal();
+    var m = indexedMapNewIn!(String, i64)(tr.allocator());
+    let _a = m.allocator();
+
+    assert.isTrue(m.isEmpty(), "new indexed map empty");
+    assert.eqUsize(m.len(), 0usize, "new indexed map len 0");
+    assert.isFalse(m.contains(String.from("a")), "empty contains false");
+    assert.isNone!(usize)(m.indexOf(String.from("a")), "empty indexOf None");
+    assert.isNone!(i64)(m.get(String.from("a")), "empty get None");
+    assert.isNone!((String, i64))(m.getIndex(0usize), "empty getIndex None");
+    assert.isNone!(String)(m.keyAt(0usize), "empty keyAt None");
+    assert.isNone!(i64)(m.valAt(0usize), "empty valAt None");
+    assert.isNone!((String, i64))(m.first(), "empty first None");
+    assert.isNone!((String, i64))(m.last(), "empty last None");
+    assert.isNone!(i64)(m.remove(String.from("a")), "empty remove None");
+    assert.isNone!(i64)(m.swapRemove(String.from("a")), "empty swapRemove None");
+    assert.isNone!((String, i64))(m.swapRemoveIndex(0usize), "empty swapRemoveIndex None");
+    assert.isNone!((String, i64))(m.shiftRemoveIndex(0usize), "empty shiftRemoveIndex None");
+    assert.isNone!((String, i64))(m.pop(), "empty pop None");
+    assert.isFalse(m.withRef(String.from("a"), func(_v: in i64) {}), "empty withRef false");
+    assert.isFalse(m.with(String.from("a"), func(_v: inout i64) {}), "empty with false");
+    assert.isFalse(m.withIndexRef(0usize, func(_k: in String, _v: in i64) {}), "empty withIndexRef false");
+    assert.isFalse(m.withIndex(0usize, func(_k: in String, _v: inout i64) {}), "empty withIndex false");
+
+    // Insert in specific non-sorted order: "zebra", "alpha", "mango"
+    assert.isNone!(i64)(m.insert(String.from("zebra"), 10i64), "insert zebra");
+    assert.isNone!(i64)(m.insert(String.from("alpha"), 20i64), "insert alpha");
+    assert.isNone!(i64)(m.insert(String.from("mango"), 30i64), "insert mango");
+    assert.eqUsize(m.len(), 3usize, "len 3");
+    assert.isFalse(m.isEmpty(), "non-empty");
+
+    // Positional lookup matches insertion order
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(String.from("zebra")), "idx zebra"), 0usize, "zebra at 0");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(String.from("alpha")), "idx alpha"), 1usize, "alpha at 1");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(String.from("mango")), "idx mango"), 2usize, "mango at 2");
+    assert.eqStr(assert.isSome!(String)(m.keyAt(0usize), "keyAt 0"), "zebra", "keyAt 0 zebra");
+    assert.eqStr(assert.isSome!(String)(m.keyAt(1usize), "keyAt 1"), "alpha", "keyAt 1 alpha");
+    assert.eqStr(assert.isSome!(String)(m.keyAt(2usize), "keyAt 2"), "mango", "keyAt 2 mango");
+    assert.eqI64(assert.isSome!(i64)(m.valAt(1usize), "valAt 1"), 20i64, "valAt 1 == 20");
+    assert.isNone!(String)(m.keyAt(3usize), "keyAt oob None");
+    assert.isNone!(i64)(m.valAt(3usize), "valAt oob None");
+
+    let(fk, fv) = assert.isSome!((String, i64))(m.first(), "first");
+    assert.eqStr(fk, "zebra", "first key");
+    assert.eqI64(fv, 10i64, "first val");
+    let(lk, lv) = assert.isSome!((String, i64))(m.last(), "last");
+    assert.eqStr(lk, "mango", "last key");
+    assert.eqI64(lv, 30i64, "last val");
+
+    // Overwriting an existing key preserves its original index
+    let prev = assert.isSome!(i64)(m.insert(String.from("alpha"), 200i64), "overwrite alpha");
+    assert.eqI64(prev, 20i64, "previous alpha value");
+    assert.eqUsize(m.len(), 3usize, "len still 3 after overwrite");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(String.from("alpha")), "alpha still idx 1"), 1usize, "alpha index preserved");
+    assert.eqI64(assert.isSome!(i64)(m.get(String.from("alpha")), "alpha new val"), 200i64, "alpha updated to 200");
+
+    // withRef, with, withIndexRef, withIndex
+    var seen: i64 = 0i64;
+    assert.isTrue(m.withRef(String.from("zebra"), func(v: in i64) { seen = v; }), "withRef zebra");
+    assert.eqI64(seen, 10i64, "withRef saw 10");
+    assert.isTrue(m.with(String.from("zebra"), func(v: inout i64) { v += 5i64; }), "with zebra");
+    assert.eqI64(assert.isSome!(i64)(m.get(String.from("zebra")), "zebra after with"), 15i64, "zebra == 15");
+
+    var idx_key_len: usize = 0usize;
+    var idx_val: i64 = 0i64;
+    assert.isTrue(m.withIndexRef(2usize, func(k: in String, v: in i64) {
+            idx_key_len = k.len();
+            idx_val = v;
+    }), "withIndexRef 2");
+    assert.eqUsize(idx_key_len, 5usize, "mango len 5");
+    assert.eqI64(idx_val, 30i64, "mango val 30");
+
+    assert.isTrue(m.withIndex(2usize, func(k: in String, v: inout i64) {
+            if k.len() == 5usize { v += 7i64; }
+    }), "withIndex 2");
+    assert.eqI64(assert.isSome!(i64)(m.valAt(2usize), "valAt 2 after withIndex"), 37i64, "mango == 37");
+
+    // each visits in exact insertion order and stops early on false
+    var order = List.new!(String)();
+    m.each(func(k: in String, _v: in i64) -> bool {
+            order.push(k.clone());
+            return true;
+    });
+    assert.eqUsize(order.len(), 3usize, "each visited 3");
+    assert.eqStr(order[0usize], "zebra", "each[0] zebra");
+    assert.eqStr(order[1usize], "alpha", "each[1] alpha");
+    assert.eqStr(order[2usize], "mango", "each[2] mango");
+
+    var stopped: usize = 0usize;
+    m.each(func(_k: in String, _v: in i64) -> bool {
+            stopped += 1usize;
+            return stopped < 2usize;
+    });
+    assert.eqUsize(stopped, 2usize, "each early stop at 2");
+
+    // Grow across multiple table doublings and verify exact insertion order
+    var big = indexedMapNew!(i64, i64)();
+    for i in 0i64..120i64 {
+        let k = 1000i64 - i * 7i64;
+        assert.isNone!(i64)(big.insert(k, i), "insert big");
+    }
+    assert.eqUsize(big.len(), 120usize, "big len 120");
+    for i in 0i64..120i64 {
+        let k = 1000i64 - i * 7i64;
+        let idx = cast!(usize)(i);
+        assert.eqUsize(assert.isSome!(usize)(big.indexOf(k), "big indexOf"), idx, "big index matches insertion order");
+        let(gk, gv) = assert.isSome!((i64, i64))(big.getIndex(idx), "big getIndex");
+        assert.eqI64(gk, k, "big getIndex key");
+        assert.eqI64(gv, i, "big getIndex val");
+    }
+
+    big.clear();
+    assert.isTrue(big.isEmpty(), "cleared big empty");
+    assert.isNone!(i64)(big.get(1000i64), "cleared key absent");
+    assert.isNone!(i64)(big.insert(55i64, 550i64), "post-clear insert");
+    assert.eqUsize(assert.isSome!(usize)(big.indexOf(55i64), "post-clear idx 0"), 0usize, "post-clear starts at 0");
+}
+
+@test
+func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
+    // 1. shiftRemove / remove preserves exact insertion order
+    var m = indexedMapNew!(i64, i64)();
+    for i in 0i64..6i64 {
+        let _ = m.insert(i * 10i64, i);
+    }
+    // Order: [0, 10, 20, 30, 40, 50]
+    let r20 = assert.isSome!(i64)(m.remove(20i64), "remove 20");
+    assert.eqI64(r20, 2i64, "removed val 2");
+    assert.isFalse(m.contains(20i64), "20 absent");
+    assert.eqUsize(m.len(), 5usize, "len 5 after remove");
+    // Expected order: [0, 10, 30, 40, 50]
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(0usize), "k0"), 0i64, "idx 0 == 0");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(1usize), "k1"), 10i64, "idx 1 == 10");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(2usize), "k2"), 30i64, "idx 2 == 30");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(3usize), "k3"), 40i64, "idx 3 == 40");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(4usize), "k4"), 50i64, "idx 4 == 50");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(30i64), "idx 30"), 2usize, "30 shifted to 2");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(50i64), "idx 50"), 4usize, "50 shifted to 4");
+
+    // shiftRemoveIndex(0) removes head
+    let(hk, hv) = assert.isSome!((i64, i64))(m.shiftRemoveIndex(0usize), "shiftRemoveIndex 0");
+    assert.eqI64(hk, 0i64, "head key 0");
+    assert.eqI64(hv, 0i64, "head val 0");
+    // Expected order: [10, 30, 40, 50]
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(10i64), "10 at 0"), 0usize, "10 at 0");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(50i64), "50 at 3"), 3usize, "50 at 3");
+
+    // 2. swapRemove swaps last entry (50) into removed slot (1 -> 30)
+    let r30 = assert.isSome!(i64)(m.swapRemove(30i64), "swapRemove 30");
+    assert.eqI64(r30, 3i64, "removed val 3");
+    assert.isFalse(m.contains(30i64), "30 absent");
+    // Expected order: [10, 50, 40]
+    assert.eqUsize(m.len(), 3usize, "len 3 after swapRemove");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(0usize), "sw0"), 10i64, "sw0 == 10");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(1usize), "sw1"), 50i64, "sw1 == 50");
+    assert.eqI64(assert.isSome!(i64)(m.keyAt(2usize), "sw2"), 40i64, "sw2 == 40");
+    assert.eqUsize(assert.isSome!(usize)(m.indexOf(50i64), "50 moved to 1"), 1usize, "50 indexOf == 1");
+    assert.eqI64(assert.isSome!(i64)(m.get(50i64), "get 50 after swap"), 5i64, "50 val intact");
+
+    // 3. pop removes from end in O(1)
+    let(pk1, pv1) = assert.isSome!((i64, i64))(m.pop(), "pop 1");
+    assert.eqI64(pk1, 40i64, "popped 40");
+    assert.eqI64(pv1, 4i64, "popped val 4");
+    let(pk2, pv2) = assert.isSome!((i64, i64))(m.pop(), "pop 2");
+    assert.eqI64(pk2, 50i64, "popped 50");
+    assert.eqI64(pv2, 5i64, "popped val 5");
+    let(pk3, pv3) = assert.isSome!((i64, i64))(m.pop(), "pop 3");
+    assert.eqI64(pk3, 10i64, "popped 10");
+    assert.eqI64(pv3, 1i64, "popped val 1");
+    assert.isNone!((i64, i64))(m.pop(), "pop empty None");
+    assert.isTrue(m.isEmpty(), "empty after popping all");
+
+    // 4. 100% hash collision stress test with mixed swapRemove, shiftRemove, and tombstone churn
+    var cm = indexedMapNew!(Collider, i64)();
+    for i in 0i64..40i64 {
+        assert.isNone!(i64)(cm.insert(Collider { id: i }, i * 5i64), "insert collider");
+    }
+    assert.eqUsize(cm.len(), 40usize, "40 colliding entries");
+
+    // Remove 0, 2, ..., 18 via swapRemove and 20, 22, ..., 38 via shiftRemove
+    for i in 0i64..10i64 {
+        let rv = assert.isSome!(i64)(cm.swapRemove(Collider { id: i * 2i64 }), "swapRemove collider");
+        assert.eqI64(rv, i * 10i64, "swapRemove collider val");
+    }
+    for i in 10i64..20i64 {
+        let rv = assert.isSome!(i64)(cm.shiftRemove(Collider { id: i * 2i64 }), "shiftRemove collider");
+        assert.eqI64(rv, i * 10i64, "shiftRemove collider val");
+    }
+    assert.eqUsize(cm.len(), 20usize, "20 colliding entries left");
+
+    // Verify all 20 odd keys remain reachable and their indexOf matches their position
+    for i in 0i64..20i64 {
+        let k = Collider { id: i * 2i64 + 1i64 };
+        assert.isFalse(cm.contains(Collider { id: i * 2i64 }), "even collider removed");
+        let idx = assert.isSome!(usize)(cm.indexOf(k), "odd collider indexOf");
+        let v = assert.isSome!(i64)(cm.valAt(idx), "odd collider valAt");
+        assert.eqI64(v, (i * 2i64 + 1i64) * 5i64, "odd collider val matches");
+    }
+
+    // Re-insert into tombstone slots & churn
+    for round in 0i64..4i64 {
+        for i in 0i64..30i64 {
+            let k = Collider { id: 1000i64 + round * 30i64 + i };
+            let _ = cm.insert(k, i);
+            let _ = cm.swapRemove(Collider { id: 1000i64 + round * 30i64 + i });
+        }
+    }
+    assert.eqUsize(cm.len(), 20usize, "20 odd colliders survive churn");
+
+    // 5. OOM via tiny fixed buffer allocator returns Err(AllocError) with (key, val)
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_map = indexedMapNewIn!(i64, String)(alloc.allocator(fb));
+    let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
+        oom_map.tryInsert(77i64, String.from("payload")),
+        "indexedMap tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    let(rk, rv) = value;
+    assert.eqI64(rk, 77i64, "returned key on OOM");
+    assert.eqStr(rv, "payload", "returned value on OOM");
+    assert.isTrue(oom_map.isEmpty(), "map remains empty after OOM");
+
+    // Also test OOM on entries.tryPush after index table succeeds (buffer large enough for table, too small for entries)
+    // Table cap=16 uses 16 + 16*8 = 144 bytes; give 160 bytes so table allocates but List!(IndexedEntry) fails
+    let fb2 = alloc.fixedBufferOwned(160usize);
+    var oom_map2 = indexedMapNewIn!(i64, String)(alloc.allocator(fb2));
+    let err2 = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
+        oom_map2.tryInsert(88i64, String.from("second")),
+        "indexedMap entries tryPush OOM"
+    );
+    let AllocError { value: value2 } = err2;
+    let(rk2, rv2) = value2;
+    assert.eqI64(rk2, 88i64, "returned key on entries OOM");
+    assert.eqStr(rv2, "second", "returned val on entries OOM");
+    assert.isTrue(oom_map2.isEmpty(), "map remains consistent after entries OOM");
+}
+
+@test
+func testIndexedSetOperationsIterationAndOom() {
+    let tr = alloc.trackingGlobal();
+    var s = indexedSetNewIn!(i64)(tr.allocator());
+    let _a = s.allocator();
+
+    assert.isTrue(s.isEmpty(), "indexed set empty");
+    assert.eqUsize(s.len(), 0usize, "indexed set len 0");
+    assert.isNone!(usize)(s.indexOf(1i64), "empty indexOf");
+    assert.isNone!(i64)(s.getIndex(0usize), "empty getIndex");
+    assert.isNone!(i64)(s.first(), "empty first");
+    assert.isNone!(i64)(s.last(), "empty last");
+    assert.isNone!(i64)(s.pop(), "empty pop");
+
+    assert.isTrue(s.insert(30i64), "insert 30");
+    assert.isTrue(s.insert(10i64), "insert 10");
+    assert.isFalse(s.insert(30i64), "insert dup 30 returns false");
+    assert.isTrue(assert.isOk!(bool, alloc.AllocError!(i64))(s.tryInsert(20i64), "tryInsert 20"), "tryInsert 20 new");
+    assert.isFalse(assert.isOk!(bool, alloc.AllocError!(i64))(s.tryInsert(10i64), "tryInsert 10 dup"), "tryInsert 10 dup");
+
+    // Insertion order: [30, 10, 20]
+    assert.eqUsize(s.len(), 3usize, "len 3");
+    assert.eqUsize(assert.isSome!(usize)(s.indexOf(30i64), "idx 30"), 0usize, "30 at 0");
+    assert.eqUsize(assert.isSome!(usize)(s.indexOf(10i64), "idx 10"), 1usize, "10 at 1");
+    assert.eqUsize(assert.isSome!(usize)(s.indexOf(20i64), "idx 20"), 2usize, "20 at 2");
+    assert.eqI64(assert.isSome!(i64)(s.first(), "first"), 30i64, "first 30");
+    assert.eqI64(assert.isSome!(i64)(s.last(), "last"), 20i64, "last 20");
+    assert.eqI64(assert.isSome!(i64)(s.getIndex(1usize), "getIndex 1"), 10i64, "idx 1 == 10");
+
+    var seen_item: i64 = 0i64;
+    assert.isTrue(s.withIndexRef(2usize, func(v: in i64) { seen_item = v; }), "withIndexRef 2");
+    assert.eqI64(seen_item, 20i64, "withIndexRef saw 20");
+    assert.isFalse(s.withIndexRef(5usize, func(_v: in i64) {}), "withIndexRef oob");
+
+    // `for x in s` uses Iterable!(T) in insertion order
+    var for_order = List.new!(i64)();
+    for x in s {
+        for_order.push(x);
+    }
+    assert.eqUsize(for_order.len(), 3usize, "for visited 3");
+    assert.eqI64(for_order[0usize], 30i64, "for[0] 30");
+    assert.eqI64(for_order[1usize], 10i64, "for[1] 10");
+    assert.eqI64(for_order[2usize], 20i64, "for[2] 20");
+
+    // each early stop
+    var set_stopped: usize = 0usize;
+    s.each(func(_v: in i64) -> bool {
+            set_stopped += 1usize;
+            return set_stopped < 2usize;
+    });
+    assert.eqUsize(set_stopped, 2usize, "set each stops early at 2");
+
+    // shiftRemove / remove preserves order
+    assert.isTrue(s.remove(10i64), "remove 10");
+    assert.isFalse(s.remove(10i64), "remove 10 again");
+    // Now [30, 20]
+    assert.eqI64(assert.isSome!(i64)(s.getIndex(0usize), "after remove idx 0"), 30i64, "0 == 30");
+    assert.eqI64(assert.isSome!(i64)(s.getIndex(1usize), "after remove idx 1"), 20i64, "1 == 20");
+
+    // swapRemoveIndex and pop
+    let _ = s.insert(40i64);
+    let _ = s.insert(50i64);
+    // [30, 20, 40, 50] -> swapRemoveIndex(0) -> [50, 20, 40]
+    assert.eqI64(assert.isSome!(i64)(s.swapRemoveIndex(0usize), "swapRemoveIndex 0"), 30i64, "removed 30");
+    assert.eqI64(assert.isSome!(i64)(s.getIndex(0usize), "swapped 50 to 0"), 50i64, "0 == 50");
+    assert.eqI64(assert.isSome!(i64)(s.shiftRemoveIndex(1usize), "shiftRemoveIndex 1"), 20i64, "shift removed 20");
+    // [50, 40]
+    assert.eqI64(assert.isSome!(i64)(s.pop(), "pop 40"), 40i64, "popped 40");
+    assert.isTrue(s.swapRemove(50i64), "swapRemove 50");
+    assert.isTrue(s.isEmpty(), "empty after removals");
+
+    // Order-preserving set algebra: unionWith, intersectWith, diffWith, isSubsetOf
+    var a = indexedSetNew!(i64)();
+    let _ = a.insert(3i64); let _ = a.insert(1i64); let _ = a.insert(2i64);
+    var b = indexedSetNew!(i64)();
+    let _ = b.insert(2i64); let _ = b.insert(4i64); let _ = b.insert(3i64);
+
+    assert.isFalse(a.isSubsetOf(b), "a not subset of b");
+    var u = indexedSetNew!(i64)();
+    u.unionWith(a);
+    u.unionWith(b);
+    // Expected order: [3, 1, 2, 4]
+    assert.eqUsize(u.len(), 4usize, "union len 4");
+    assert.eqI64(assert.isSome!(i64)(u.getIndex(0usize), "u0"), 3i64, "u0 == 3");
+    assert.eqI64(assert.isSome!(i64)(u.getIndex(1usize), "u1"), 1i64, "u1 == 1");
+    assert.eqI64(assert.isSome!(i64)(u.getIndex(2usize), "u2"), 2i64, "u2 == 2");
+    assert.eqI64(assert.isSome!(i64)(u.getIndex(3usize), "u3"), 4i64, "u3 == 4");
+    assert.isTrue(a.isSubsetOf(u), "a subset of u");
+    assert.isTrue(b.isSubsetOf(u), "b subset of u");
+
+    var inter = indexedSetNew!(i64)();
+    inter.unionWith(a);
+    inter.intersectWith(b);
+    // Preserves a's order: [3, 2]
+    assert.eqUsize(inter.len(), 2usize, "inter len 2");
+    assert.eqI64(assert.isSome!(i64)(inter.getIndex(0usize), "i0"), 3i64, "i0 == 3");
+    assert.eqI64(assert.isSome!(i64)(inter.getIndex(1usize), "i1"), 2i64, "i1 == 2");
+
+    var diff = indexedSetNew!(i64)();
+    diff.unionWith(a);
+    diff.diffWith(b);
+    // Preserves a's order: [1]
+    assert.eqUsize(diff.len(), 1usize, "diff len 1");
+    assert.eqI64(assert.isSome!(i64)(diff.getIndex(0usize), "d0"), 1i64, "d0 == 1");
+
+    // OOM via tiny fixed buffer
+    let fb = alloc.fixedBufferOwned(4usize);
+    var oom_s = indexedSetNewIn!(String)(alloc.allocator(fb));
+    let err = assert.isErr!(bool, alloc.AllocError!(String))(
+        oom_s.tryInsert(String.from("oom-item")),
+        "indexedSet tryInsert OOM"
+    );
+    let AllocError { value } = err;
+    assert.eqStr(value, "oom-item", "returned item on OOM");
+}
+
+@test
+func testIndexedStringsDropTrackingAndSend() {
+    let tr = alloc.trackingGlobal();
+    {
+        var m = indexedMapNewIn!(String, String)(tr.allocator());
+        for i in 0i64..100i64 {
+            var k = String.from("k-");
+            k.push(cast!(char)(cast!(u8)(65i64 + (i % 26i64))));
+            k.push(cast!(char)(cast!(u8)(48i64 + (i / 26i64))));
+            var v = String.from("v-");
+            v.push(cast!(char)(cast!(u8)(97i64 + (i % 26i64))));
+            let _ = m.insert(k, v);
+        }
+        let _ = m.shiftRemove(String.from("k-A0"));
+        let _ = m.swapRemove(String.from("k-B0"));
+        let _ = m.pop();
+        m.clear();
+        let _ = m.insert(String.from("final"), String.from("ok"));
+        assert.eqStr(assert.isSome!(String)(m.get(String.from("final")), "final val"), "ok", "final ok");
+
+        var s = indexedSetNewIn!(String)(tr.allocator());
+        let _ = s.insert(String.from("one"));
+        let _ = s.insert(String.from("two"));
+        let _ = s.insert(String.from("three"));
+        let _ = s.shiftRemove(String.from("two"));
+        assert.eqUsize(s.len(), 2usize, "set len 2");
+    }
+    assert.eqI64(cast!(i64)(alloc.stats(tr).live_bytes), 0i64, "zero live bytes after IndexedMap/IndexedSet drop");
+
+    // Verify IndexedMap and IndexedSet are Send across scope/spawn
+    var sm = indexedMapNew!(String, i64)();
+    let _ = sm.insert(String.from("first"), 11i64);
+    let _ = sm.insert(String.from("second"), 22i64);
+    var ss = indexedSetNew!(String)();
+    let _ = ss.insert(String.from("hello"));
+    var out_v: i64 = 0i64;
+    var out_idx: usize = 99usize;
+    scope {
+        spawn {
+            match sm.get(String.from("second")) {
+                Some(v) => { out_v = v; }
+                None => {}
+            }
+        }
+        spawn {
+            match ss.indexOf(String.from("hello")) {
+                Some(idx) => { out_idx = idx; }
+                None => {}
+            }
+        }
+    }
+    assert.eqI64(out_v, 22i64, "IndexedMap Send across spawn");
+    assert.eqUsize(out_idx, 0usize, "IndexedSet Send across spawn");
+}

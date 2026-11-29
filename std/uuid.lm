@@ -1,0 +1,151 @@
+// RFC 9562 16-byte Copy UUIDs (v4, v5, v7, v8Sha256, parse, formatInto, format).
+
+import std.crypto.rand;
+import std.crypto.sha1;
+import std.crypto.sha256;
+
+extern "C" {
+    func lm_rt_realtime_ms() -> u64;
+}
+
+// Errors returned by UUID parsing and formatting functions.
+pub enum Error {
+    // Input string length was not 36 bytes (canonical hyphenated UUID length).
+    InvalidLength,
+    // Input had misplaced hyphens or non-hexadecimal characters.
+    InvalidFormat,
+    // Destination buffer passed to `formatInto` was smaller than 36 bytes.
+    BufferTooSmall,
+}
+
+// A 128-bit universally unique identifier (RFC 9562) stored in big-endian byte order.
+pub struct Uuid {
+    // Raw 16-byte big-endian representation of the UUID.
+    pub bytes: [16]u8,
+}
+
+// Constructs a `Uuid` directly from its 16 raw bytes without modifying version or variant bits.
+pub func fromBytes(b: [16]u8) -> Uuid {
+    return Uuid { bytes: b };
+}
+
+// Returns the 4-bit version number from the high nibble of byte 6.
+pub func version(self: Uuid) -> u8 {
+    return (self.bytes[6usize] >> 4u8) & 0x0Fu8;
+}
+
+// Generates a random UUIDv4 using the OS cryptographic RNG with RFC 9562 version and variant bits set.
+// Returns `Err` if the system random number generator fails.
+pub func v4() -> Result!(Uuid, String) {
+    var b: [16]u8 = [0u8; 16];
+    rand.fillBytes(b)?;
+    b[6usize] = (b[6usize] & 0x0Fu8) | 0x40u8; // version 4
+    b[8usize] = (b[8usize] & 0x3Fu8) | 0x80u8; // RFC 4122 / 9562 variant
+    return Ok(Uuid { bytes: b });
+}
+
+// Generates a deterministic name-based UUIDv5 by hashing `ns` and `name` with SHA-1.
+pub func v5(ns: Uuid, name: in [u8]) -> Uuid {
+    var buf = List.withCap!(u8)(16usize + name.len());
+    for i in 0usize..16usize { buf.push(ns.bytes[i]); }
+    for i in 0usize..name.len() { buf.push(name[i]); }
+    let h = sha1.digest(buf);
+    var b: [16]u8 = [0u8; 16];
+    for i in 0usize..16usize { b[i] = h[i]; }
+    b[6usize] = (b[6usize] & 0x0Fu8) | 0x50u8; // version 5
+    b[8usize] = (b[8usize] & 0x3Fu8) | 0x80u8;
+    return Uuid { bytes: b };
+}
+
+// Generates a time-ordered UUIDv7 embedding a 48-bit Unix epoch millisecond timestamp and random bits.
+// Returns `Err` if the system random number generator fails.
+pub func v7() -> Result!(Uuid, String) {
+    let ms = unsafe(lm_rt_realtime_ms());
+    var b: [16]u8 = [0u8; 16];
+    rand.fillBytes(b)?;
+    b[0usize] = cast!(u8)((ms >> 40u64) & 0xFFu64);
+    b[1usize] = cast!(u8)((ms >> 32u64) & 0xFFu64);
+    b[2usize] = cast!(u8)((ms >> 24u64) & 0xFFu64);
+    b[3usize] = cast!(u8)((ms >> 16u64) & 0xFFu64);
+    b[4usize] = cast!(u8)((ms >> 8u64) & 0xFFu64);
+    b[5usize] = cast!(u8)(ms & 0xFFu64);
+    b[6usize] = (b[6usize] & 0x0Fu8) | 0x70u8; // version 7
+    b[8usize] = (b[8usize] & 0x3Fu8) | 0x80u8;
+    return Ok(Uuid { bytes: b });
+}
+
+// Generates a deterministic custom UUIDv8 by hashing `ns` and `name` with SHA-256 and truncating to 128 bits.
+pub func v8Sha256(ns: Uuid, name: in [u8]) -> Uuid {
+    var st = sha256.sha256New();
+    sha256.write(st, ns.bytes);
+    sha256.write(st, name);
+    let h = sha256.finish(st);
+    var b: [16]u8 = [0u8; 16];
+    for i in 0usize..16usize { b[i] = h[i]; }
+    b[6usize] = (b[6usize] & 0x0Fu8) | 0x80u8; // version 8
+    b[8usize] = (b[8usize] & 0x3Fu8) | 0x80u8;
+    return Uuid { bytes: b };
+}
+
+func hexNib(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v; }
+    return 87u8 + v;
+}
+
+func decNib(b: u8) -> Option!(u8) {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8); }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8); }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8); }
+    return None;
+}
+
+// Formats this UUID as 36 lowercase hyphenated ASCII bytes (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into `dst`.
+// Returns `Ok(36)` on success or `Err(Error.BufferTooSmall)` if `dst.len() < 36`.
+pub func formatInto(self: Uuid, dst: inout [u8]) -> Result!(usize, Error) {
+    if dst.len() < 36usize { return Err(Error.BufferTooSmall); }
+    var pos: usize = 0usize;
+    for i in 0usize..16usize {
+        if i == 4usize || i == 6usize || i == 8usize || i == 10usize {
+            dst[pos] = 45u8; // '-'
+            pos += 1usize;
+        }
+        dst[pos] = hexNib(self.bytes[i] >> 4u8);
+        dst[pos + 1usize] = hexNib(self.bytes[i] & 0x0Fu8);
+        pos += 2usize;
+    }
+    return Ok(36usize);
+}
+
+// Formats this UUID as a canonical 36-character lowercase hyphenated `String`.
+pub func format(self: Uuid) -> String {
+    var buf: [36]u8 = [0u8; 36];
+    let _ = self.formatInto(buf).orPanic("uuid format");
+    return String.fromUtf8(buf).orPanic("uuid utf8");
+}
+
+func parseBytes(bs: in [u8]) -> Result!(Uuid, Error) {
+    if bs.len() != 36usize { return Err(Error.InvalidLength); }
+    if bs[8usize] != 45u8 || bs[13usize] != 45u8 || bs[18usize] != 45u8 || bs[23usize] != 45u8 {
+        return Err(Error.InvalidFormat);
+    }
+    var out: [16]u8 = [0u8; 16];
+    var bi: usize = 0usize;
+    var si: usize = 0usize;
+    while bi < 16usize {
+        if si == 8usize || si == 13usize || si == 18usize || si == 23usize { si += 1usize; }
+        var hi: u8 = 0u8;
+        var lo: u8 = 0u8;
+        match decNib(bs[si]) { Some(v) => { hi = v; } None => { return Err(Error.InvalidFormat); } }
+        match decNib(bs[si + 1usize]) { Some(v) => { lo = v; } None => { return Err(Error.InvalidFormat); } }
+        out[bi] = (hi << 4u8) | lo;
+        bi += 1usize;
+        si += 2usize;
+    }
+    return Ok(Uuid { bytes: out });
+}
+
+// Parses a canonical 36-character hyphenated UUID string (case-insensitive hex).
+// Returns `Err(Error.InvalidLength)` if `s.len() != 36` or `Err(Error.InvalidFormat)` if hyphens or hex digits are invalid.
+pub func parse(s: in str) -> Result!(Uuid, Error) {
+    return parseBytes(s.bytes());
+}

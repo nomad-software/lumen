@@ -1,0 +1,14 @@
+// 01_hello.lm — Your first Lumen program.
+//
+// Run with:
+//   ./lumen run examples/01_hello.lm
+// Build an optimized native binary:
+//   ./lumen build examples/01_hello.lm --release -o hello && ./hello
+
+import std.io;
+
+// Every executable starts at `func main()` (or `func main() -> i32`).
+// Comments in Lumen always begin with `//` (there are no block comments).
+func main() {
+    io.printf("Hello, %s!\n", "Lumen");
+}

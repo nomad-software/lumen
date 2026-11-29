@@ -1,0 +1,65 @@
+// Concurrency tests run under both OS scheduler and `--deterministic --seed <u64>`.
+
+import std.testing.assert;
+
+@test
+func mutexAndAtomicAcrossTasks() {
+    let mu = Mutex.new!(i64)(0i64);
+    let counter = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            for _ in 0..20 {
+                let _ = counter.fetchAdd(1i64);
+                mu.lock(func(v: inout i64) { v += 2i64; });
+            }
+        }
+        spawn {
+            for _ in 0..20 {
+                let _ = counter.fetchAdd(1i64);
+                mu.lock(func(v: inout i64) { v += 3i64; });
+            }
+        }
+    }
+
+    assert.eqI64(counter.load(), 40i64, "atomic counter == 40");
+    var final_v: i64 = 0i64;
+    mu.lock(func(v: inout i64) { final_v = v; });
+    assert.eqI64(final_v, 100i64, "mutex sum == 100");
+}
+
+@test
+func channelProducerConsumer() {
+    let (tx, rx) = channel!(i64)();
+    let tx2 = tx.clone();
+
+    scope {
+        spawn {
+            let s = tx;
+            for i in 1i64..11i64 {
+                let _ = s.send(i);
+            }
+        }
+        spawn {
+            let s = tx2;
+            for i in 11i64..21i64 {
+                let _ = s.send(i);
+            }
+        }
+        spawn {
+            var sum: i64 = 0i64;
+            var count: i64 = 0i64;
+            while true {
+                match rx.recv() {
+                    Some(v) => {
+                        sum += v;
+                        count += 1i64;
+                    }
+                    None => { break; }
+                }
+            }
+            assert.eqI64(count, 20i64, "received 20 items");
+            assert.eqI64(sum, 210i64, "sum 1..20 == 210");
+        }
+    }
+}

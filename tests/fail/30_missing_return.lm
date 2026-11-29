@@ -1,0 +1,7 @@
+// EXPECT_ERROR: must return
+func bad(b: bool) -> i32 {
+    if b {
+        return 1;
+    }
+}
+func main() {}

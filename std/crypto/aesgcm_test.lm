@@ -1,0 +1,143 @@
+// Unit tests for std.crypto.aesgcm (NIST SP 800-38D AES-128-GCM & AES-256-GCM vectors, tampering, errors).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidKeyLen => 1,
+        Error.InvalidNonceLen => 2,
+        Error.BufferTooSmall => 3,
+        Error.AuthFailed => 4,
+    };
+}
+
+@test
+func test_aes128_gcm_nist_vectors() {
+    let empty: [0]u8 = [];
+    let zero_key16: [16]u8 = [0u8; 16];
+    let zero_iv: [12]u8 = [0u8; 12];
+
+    // NIST SP 800-38D Test Case 1: empty PT, empty AAD
+    var tag1: [16]u8 = [0u8; 16];
+    assert.eqUsize(assert.isOk(sealInto(zero_key16, zero_iv, empty, empty, tag1), "TC1 seal"), 16usize, "TC1 len");
+    assert.eqStr(hex.encode(tag1), "58e2fccefa7e3061367f1d57a4e7455a", "NIST TC1 tag");
+    var pt0: [0]u8 = [];
+    assert.eqUsize(assert.isOk(openInto(zero_key16, zero_iv, empty, tag1, pt0), "TC1 open"), 0usize, "TC1 open len");
+
+    // NIST SP 800-38D Test Case 2: 16-byte zero PT, empty AAD
+    let zero_pt: [16]u8 = [0u8; 16];
+    var out2: [32]u8 = [0u8; 32];
+    assert.eqUsize(assert.isOk(sealInto(zero_key16, zero_iv, empty, zero_pt, out2), "TC2 seal"), 32usize, "TC2 len");
+    assert.eqStr(hex.encode(out2[0usize..16usize]), "0388dace60b6a392f328c2b971b2fe78", "NIST TC2 ciphertext");
+    assert.eqStr(hex.encode(out2[16usize..32usize]), "ab6e47d42cec13bdf53a67b21257bddf", "NIST TC2 tag");
+
+    // NIST SP 800-38D Test Case 4: 60-byte PT + 20-byte AAD
+    let k4 = assert.isOk(hex.decode("feffe9928665731c6d6a8f9467308308"), "k4");
+    let iv4 = assert.isOk(hex.decode("cafebabefacedbaddecaf888"), "iv4");
+    let pt4 = assert.isOk(hex.decode("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"), "pt4");
+    let aad4 = assert.isOk(hex.decode("feedfacedeadbeeffeedfacedeadbeefabaddad2"), "aad4");
+
+    var ct4: [76]u8 = [0u8; 76]; // 60 + 16
+    assert.eqUsize(assert.isOk(sealInto(k4, iv4, aad4, pt4, ct4), "TC4 seal"), 76usize, "TC4 len");
+    assert.eqStr(
+        hex.encode(ct4[0usize..60usize]),
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+        "NIST TC4 ciphertext"
+    );
+    assert.eqStr(hex.encode(ct4[60usize..76usize]), "5bc94fbc3221a5db94fae95ae7121a47", "NIST TC4 tag");
+
+    var dec4: [60]u8 = [0u8; 60];
+    assert.eqUsize(assert.isOk(openInto(k4, iv4, aad4, ct4, dec4), "TC4 open"), 60usize, "TC4 dec len");
+    assert.eqBytes(dec4, pt4, "NIST TC4 roundtrip plaintext");
+}
+
+@test
+func test_aes256_gcm_nist_vectors() {
+    let empty: [0]u8 = [];
+    let zero_key32: [32]u8 = [0u8; 32];
+    let zero_iv: [12]u8 = [0u8; 12];
+
+    // NIST SP 800-38D Test Case 13: AES-256-GCM empty PT, empty AAD
+    var tag13: [16]u8 = [0u8; 16];
+    assert.eqUsize(assert.isOk(sealInto(zero_key32, zero_iv, empty, empty, tag13), "TC13 seal"), 16usize, "TC13 len");
+    assert.eqStr(hex.encode(tag13), "530f8afbc74536b9a963b4f1c4cb738b", "NIST TC13 tag");
+
+    // NIST SP 800-38D Test Case 16: AES-256-GCM 60-byte PT + 20-byte AAD
+    let k16 = assert.isOk(hex.decode("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"), "k16");
+    let iv16 = assert.isOk(hex.decode("cafebabefacedbaddecaf888"), "iv16");
+    let pt16 = assert.isOk(hex.decode("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"), "pt16");
+    let aad16 = assert.isOk(hex.decode("feedfacedeadbeeffeedfacedeadbeefabaddad2"), "aad16");
+
+    var ct16: [76]u8 = [0u8; 76];
+    assert.eqUsize(assert.isOk(sealInto(k16, iv16, aad16, pt16, ct16), "TC16 seal"), 76usize, "TC16 len");
+    assert.eqStr(
+        hex.encode(ct16[0usize..60usize]),
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        "NIST TC16 ciphertext"
+    );
+    assert.eqStr(hex.encode(ct16[60usize..76usize]), "76fc6ece0f4e1768cddf8853bb2d551b", "NIST TC16 tag");
+
+    var dec16: [60]u8 = [0u8; 60];
+    assert.eqUsize(assert.isOk(openInto(k16, iv16, aad16, ct16, dec16), "TC16 open"), 60usize, "TC16 dec len");
+    assert.eqBytes(dec16, pt16, "NIST TC16 roundtrip plaintext");
+}
+
+@test
+func test_aesgcm_tampering_and_errors() {
+    let key: [16]u8 = [0x12u8; 16];
+    let nonce: [12]u8 = [0x34u8; 12];
+    let aad_s = String.from("tls-record-header");
+    let pt_s = String.from("authenticated payload bytes!"); // 28 bytes
+
+    var ct: [44]u8 = [0u8; 44];
+    let _ = assert.isOk(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), ct), "seal");
+    var out: [28]u8 = [0u8; 28];
+
+    // Ciphertext bit flip
+    var bad_ct = ct;
+    bad_ct[0usize] = bad_ct[0usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), bad_ct, out), "ct tamper"))), 4i64, "ct tamper AuthFailed");
+
+    // Tag bit flip
+    var bad_tag = ct;
+    bad_tag[43usize] = bad_tag[43usize] ^ 0x04u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), bad_tag, out), "tag tamper"))), 4i64, "tag tamper AuthFailed");
+
+    // AAD bit flip
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, "tls-record-headeR".bytes(), ct, out), "aad tamper"))), 4i64, "aad tamper AuthFailed");
+
+    // Wrong key
+    var wrong_key = key;
+    wrong_key[15usize] = wrong_key[15usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(wrong_key, nonce, aad_s.bytes(), ct, out), "wrong key"))), 4i64, "wrong key AuthFailed");
+
+    // Wrong nonce
+    var wrong_nonce = nonce;
+    wrong_nonce[0usize] = wrong_nonce[0usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, wrong_nonce, aad_s.bytes(), ct, out), "wrong nonce"))), 4i64, "wrong nonce AuthFailed");
+
+    // Too-short ciphertext (< 16 bytes)
+    let short0: [0]u8 = [];
+    let short15: [15]u8 = [0u8; 15];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), short0, out), "short 0"))), 4i64, "short 0 AuthFailed");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), short15, out), "short 15"))), 4i64, "short 15 AuthFailed");
+
+    // Invalid key lengths (0, 15, 24, 33)
+    let k24: [24]u8 = [0u8; 24];
+    let k15: [15]u8 = [0u8; 15];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(k24, nonce, aad_s.bytes(), pt_s.bytes(), ct), "seal k24"))), 1i64, "seal InvalidKeyLen 24");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(k15, nonce, aad_s.bytes(), ct, out), "open k15"))), 1i64, "open InvalidKeyLen 15");
+
+    // Invalid nonce lengths (0, 11, 16)
+    let n11: [11]u8 = [0u8; 11];
+    let n16: [16]u8 = [0u8; 16];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, n11, aad_s.bytes(), pt_s.bytes(), ct), "seal n11"))), 2i64, "seal InvalidNonceLen 11");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, n16, aad_s.bytes(), ct, out), "open n16"))), 2i64, "open InvalidNonceLen 16");
+
+    // BufferTooSmall
+    var small_ct: [43]u8 = [0u8; 43];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), small_ct), "seal small"))), 3i64, "seal BufferTooSmall");
+    var small_out: [27]u8 = [0u8; 27];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), ct, small_out), "open small"))), 3i64, "open BufferTooSmall");
+}

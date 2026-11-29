@@ -1,0 +1,16 @@
+// EXPECT_ERROR: match
+enum E { Text(String), Empty }
+func f(e: inout E) -> usize {
+    match e {
+        E.Text(s) => {
+            let n = s.len();
+            // Reading e while e is mutably borrowed by match violates exclusivity!
+            match e {
+                E.Text(s2) => { return n + s2.len(); }
+                E.Empty => { return n; }
+            }
+        }
+        E.Empty => { return 0usize; }
+    }
+}
+func main() {}

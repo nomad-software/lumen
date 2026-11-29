@@ -1,0 +1,6 @@
+// EXPECT_ERROR: interface
+interface Shape {
+    func area(self: in Self) -> f64;
+}
+func f(s: in Shape) { let _ = s; }
+func main() {}

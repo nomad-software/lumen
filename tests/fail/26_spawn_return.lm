@@ -1,0 +1,9 @@
+// EXPECT_ERROR: return
+func main() -> i32 {
+    scope {
+        spawn {
+            return 1;
+        }
+    }
+    return 0;
+}

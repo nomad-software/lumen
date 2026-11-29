@@ -1,0 +1,3 @@
+// EXPECT_ERROR: generic
+func f!()() {}
+func main() {}

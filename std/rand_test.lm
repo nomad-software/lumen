@@ -1,0 +1,208 @@
+// Exhaustive unit tests for std.rand.
+
+import std.math;
+import std.testing.assert;
+
+@test
+func testDeterminismAndSeeding() {
+    var r1 = fromSeed(12345u64);
+    var r2 = fromSeed(12345u64);
+    var r3 = fromSeed(54321u64);
+
+    for _ in 0..32 {
+        let a = r1.nextU64();
+        let b = r2.nextU64();
+        assert.isTrue(a == b, "same seed produces identical u64 sequence");
+    }
+
+    var r1b = fromSeed(12345u64);
+    var diff_found = false;
+    for _ in 0..16 {
+        if r1b.nextU64() != r3.nextU64() { diff_found = true; }
+    }
+    assert.isTrue(diff_found, "different seeds diverge");
+
+    // Seed 0 must not degenerate to all zeros
+    var rz = fromSeed(0u64);
+    var non_zero = false;
+    for _ in 0..16 {
+        if rz.nextU64() != 0u64 { non_zero = true; }
+    }
+    assert.isTrue(non_zero, "seed 0 is non-degenerate");
+}
+
+@test
+func testFromEntropy() {
+    var e1 = assert.isOk!(Rng, String)(fromEntropy(), "fromEntropy 1");
+    var e2 = assert.isOk!(Rng, String)(fromEntropy(), "fromEntropy 2");
+    let a1 = e1.nextU64();
+    let a2 = e1.nextU64();
+    let b1 = e2.nextU64();
+    assert.isTrue(a1 != a2, "entropy rng advances");
+    assert.isTrue(a1 != b1 || e1.nextU64() != e2.nextU64(), "independent entropy rngs differ");
+}
+
+@test
+func testNextU32F64AndBool() {
+    var rng = fromSeed(987654321u64);
+
+    var u32_or: u32 = 0u32;
+    for _ in 0..64 {
+        u32_or = u32_or | rng.nextU32();
+    }
+    assert.isTrue(u32_or == 0xFFFFFFFFu32, "nextU32 covers all 32 bit positions");
+
+    var f_sum: f64 = 0.0;
+    let n_f: usize = 1000usize;
+    for _ in 0usize..n_f {
+        let x = rng.nextF64();
+        assert.isTrue(x >= 0.0 && x < 1.0, "nextF64 in [0, 1)");
+        f_sum += x;
+    }
+    let f_mean = f_sum / cast!(f64)(n_f);
+    assert.isTrue(f_mean > 0.42 && f_mean < 0.58, "nextF64 mean near 0.5");
+
+    var trues: i64 = 0i64;
+    for _ in 0..1000 {
+        if rng.nextBool() { trues += 1i64; }
+    }
+    assert.inRange(trues, 400i64, 600i64, "nextBool balanced");
+}
+
+@test
+func testRangeUsizeAndRangeI64() {
+    var rng = fromSeed(42u64);
+
+    // Degenerate bounds return lo
+    assert.eqUsize(rng.rangeUsize(7usize, 7usize), 7usize, "rangeUsize lo == hi");
+    assert.eqUsize(rng.rangeUsize(10usize, 3usize), 10usize, "rangeUsize hi < lo");
+    assert.eqUsize(rng.rangeUsize(5usize, 6usize), 5usize, "rangeUsize singleton");
+
+    var seen: [5]bool = [false; 5];
+    for _ in 0..200 {
+        let v = rng.rangeUsize(10usize, 15usize);
+        assert.isTrue(v >= 10usize && v < 15usize, "rangeUsize in [10, 15)");
+        seen[v - 10usize] = true;
+    }
+    for i in 0usize..5usize {
+        assert.isTrue(seen[i], "rangeUsize hit all buckets");
+    }
+
+    // rangeI64 degenerate bounds
+    assert.eqI64(rng.rangeI64(-5i64, -5i64), -5i64, "rangeI64 lo == hi");
+    assert.eqI64(rng.rangeI64(10i64, -10i64), 10i64, "rangeI64 hi < lo");
+    assert.eqI64(rng.rangeI64(-3i64, -2i64), -3i64, "rangeI64 singleton");
+
+    // Negative and zero-straddling ranges
+    for _ in 0..200 {
+        let v1 = rng.rangeI64(-50i64, -10i64);
+        assert.inRange(v1, -50i64, -11i64, "rangeI64 negative");
+        let v2 = rng.rangeI64(-10i64, 10i64);
+        assert.inRange(v2, -10i64, 9i64, "rangeI64 straddling 0");
+    }
+
+    // Full signed i64 span [I64_MIN, I64_MAX) must not overflow!
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+    let i64_max: i64 = 9223372036854775807i64;
+    var saw_neg = false;
+    var saw_pos = false;
+    for _ in 0..200 {
+        let v = rng.rangeI64(i64_min, i64_max);
+        assert.isTrue(v >= i64_min && v < i64_max, "rangeI64 full span");
+        if v < 0i64 { saw_neg = true; }
+        if v > 0i64 { saw_pos = true; }
+    }
+    assert.isTrue(saw_neg && saw_pos, "rangeI64 full span covers both signs");
+}
+
+@test
+func testFillBytesAndNormalF64() {
+    var r1 = fromSeed(777u64);
+    var r2 = fromSeed(777u64);
+
+    var empty: [0]u8 = [];
+    r1.fillBytes(empty);
+    r2.fillBytes(empty);
+
+    var buf1: [23]u8 = [0u8; 23];
+    var buf2: [23]u8 = [0u8; 23];
+    r1.fillBytes(buf1);
+    r2.fillBytes(buf2);
+    assert.eqBytes(buf1, buf2, "fillBytes deterministic");
+
+    var any_nz = false;
+    for i in 0usize..23usize {
+        if buf1[i] != 0u8 { any_nz = true; }
+    }
+    assert.isTrue(any_nz, "fillBytes writes non-zero data");
+
+    // Standard normal distribution sanity check
+    var rn = fromSeed(2026u64);
+    let n: usize = 2000usize;
+    var sum: f64 = 0.0;
+    var sum_sq: f64 = 0.0;
+    var saw_neg = false;
+    var saw_pos = false;
+    for _ in 0usize..n {
+        let z = rn.normalF64();
+        assert.isFalse(math.isNaN(z) || math.isInf(z), "normalF64 finite");
+        if z < 0.0 { saw_neg = true; }
+        if z > 0.0 { saw_pos = true; }
+        sum += z;
+        sum_sq += z * z;
+    }
+    let mean = sum / cast!(f64)(n);
+    let variance = (sum_sq / cast!(f64)(n)) - (mean * mean);
+    assert.isTrue(saw_neg && saw_pos, "normalF64 spans both signs");
+    assert.isTrue(mean > -0.15 && mean < 0.15, "normalF64 mean near 0");
+    assert.isTrue(variance > 0.8 && variance < 1.25, "normalF64 variance near 1");
+}
+
+@test
+func testShuffle() {
+    var rng = fromSeed(314159u64);
+
+    var empty: [0]i64 = [];
+    rng.shuffle!(i64)(empty);
+
+    var single: [1]i64 = [99i64];
+    rng.shuffle!(i64)(single);
+    assert.eqI64(single[0usize], 99i64, "shuffle single unchanged");
+
+    var xs: [10]i64 = [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64];
+    rng.shuffle!(i64)(xs);
+
+    // Must remain a permutation of 0..10
+    var present: [10]bool = [false; 10];
+    var changed = false;
+    for i in 0usize..10usize {
+        let v = xs[i];
+        assert.inRange(v, 0i64, 9i64, "shuffled value in range");
+        present[cast!(usize)(v)] = true;
+        if v != cast!(i64)(i) { changed = true; }
+    }
+    for i in 0usize..10usize {
+        assert.isTrue(present[i], "shuffle preserves every element");
+    }
+    assert.isTrue(changed, "shuffle actually permutes elements");
+
+    // Determinism check
+    var r_a = fromSeed(555u64);
+    var r_b = fromSeed(555u64);
+    var a: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
+    var b: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
+    r_a.shuffle!(i64)(a);
+    r_b.shuffle!(i64)(b);
+    for i in 0usize..6usize {
+        assert.eqI64(a[i], b[i], "shuffle deterministic");
+    }
+
+    // Move-type shuffle (String)
+    var words: [4]String = [String.from("a"), String.from("b"), String.from("c"), String.from("d")];
+    rng.shuffle!(String)(words);
+    var total_len: usize = 0usize;
+    for i in 0usize..4usize {
+        total_len += words[i].len();
+    }
+    assert.eqUsize(total_len, 4usize, "shuffle preserves move-type Strings");
+}

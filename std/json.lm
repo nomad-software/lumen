@@ -1,0 +1,642 @@
+// RFC 8259 JSON arena-based DOM, recursive-descent parser, and compact serializer.
+
+import std.fmt;
+import std.parse;
+import std.utf8;
+import std.utf16;
+
+// Node kind discriminator representing JSON `null`.
+pub const KIND_NULL: u8 = 0u8;
+// Node kind discriminator representing a JSON boolean (`true` or `false`).
+pub const KIND_BOOL: u8 = 1u8;
+// Node kind discriminator representing a 64-bit signed integer JSON number.
+pub const KIND_INT: u8 = 2u8;
+// Node kind discriminator representing an IEEE 754 `f64` JSON number.
+pub const KIND_FLOAT: u8 = 3u8;
+// Node kind discriminator representing a JSON UTF-8 string.
+pub const KIND_STR: u8 = 4u8;
+// Node kind discriminator representing a JSON array of child node IDs.
+pub const KIND_ARRAY: u8 = 5u8;
+// Node kind discriminator representing a JSON object mapping string keys to child node IDs.
+pub const KIND_OBJECT: u8 = 6u8;
+
+// A single node stored inside a `JsonDoc` arena.
+pub struct JsonNode {
+    pub kind: u8,            // One of the `KIND_*` constants identifying the active payload field.
+    pub bval: bool,          // Boolean value when `kind == KIND_BOOL`.
+    pub ival: i64,           // Signed 64-bit integer value when `kind == KIND_INT`.
+    pub fval: f64,           // Floating-point value when `kind == KIND_FLOAT` (also mirrored for `KIND_INT`).
+    pub sval: String,        // Unescaped UTF-8 string value when `kind == KIND_STR`.
+    pub items: List!(usize), // Child node IDs for `KIND_ARRAY` and value node IDs for `KIND_OBJECT`.
+    pub keys: List!(String), // Member key names parallel to `items` when `kind == KIND_OBJECT`.
+}
+
+// Arena-allocated JSON document holding all `JsonNode` values and a root node index.
+pub struct JsonDoc {
+    nodes: List!(JsonNode),
+    root_idx: usize,
+}
+
+func blankNode(k: u8) -> JsonNode {
+    return JsonNode {
+        kind: k,
+        bval: false,
+        ival: 0i64,
+        fval: 0.0,
+        sval: String.new(),
+        items: List.new!(usize)(),
+        keys: List.new!(String)(),
+    };
+}
+
+// Creates an empty `JsonDoc` with `root_idx == 0`.
+pub func jsonDocNew() -> JsonDoc {
+    return JsonDoc { nodes: List.new!(JsonNode)(), root_idx: 0usize };
+}
+
+// Returns the node ID of the document root.
+pub func root(self: in JsonDoc) -> usize { return self.root_idx; }
+
+// Sets the document root to node ID `id`.
+pub func setRoot(self: inout JsonDoc, id: usize) { self.root_idx = id; }
+
+// Appends a JSON `null` node to `self` and returns its node ID.
+pub func addNull(self: inout JsonDoc) -> usize {
+    let id = self.nodes.len();
+    self.nodes.push(blankNode(KIND_NULL));
+    return id;
+}
+
+// Appends a JSON boolean node with value `v` to `self` and returns its node ID.
+pub func addBool(self: inout JsonDoc, v: bool) -> usize {
+    let id = self.nodes.len();
+    var n = blankNode(KIND_BOOL);
+    n.bval = v;
+    self.nodes.push(n);
+    return id;
+}
+
+// Appends a JSON integer node with value `v` to `self` and returns its node ID.
+pub func addInt(self: inout JsonDoc, v: i64) -> usize {
+    let id = self.nodes.len();
+    var n = blankNode(KIND_INT);
+    n.ival = v;
+    n.fval = cast!(f64)(v);
+    self.nodes.push(n);
+    return id;
+}
+
+// Appends a JSON floating-point node with value `v` to `self` and returns its node ID.
+pub func addFloat(self: inout JsonDoc, v: f64) -> usize {
+    let id = self.nodes.len();
+    var n = blankNode(KIND_FLOAT);
+    n.fval = v;
+    self.nodes.push(n);
+    return id;
+}
+
+// Appends a JSON string node copying `s` to `self` and returns its node ID.
+pub func addStr(self: inout JsonDoc, s: in str) -> usize {
+    let id = self.nodes.len();
+    var n = blankNode(KIND_STR);
+    n.sval = String.from(s);
+    self.nodes.push(n);
+    return id;
+}
+
+// Appends an empty JSON array node to `self` and returns its node ID.
+pub func addArray(self: inout JsonDoc) -> usize {
+    let id = self.nodes.len();
+    self.nodes.push(blankNode(KIND_ARRAY));
+    return id;
+}
+
+// Appends an empty JSON object node to `self` and returns its node ID.
+pub func addObject(self: inout JsonDoc) -> usize {
+    let id = self.nodes.len();
+    self.nodes.push(blankNode(KIND_OBJECT));
+    return id;
+}
+
+// Appends child node ID `elem_id` to the array node `arr_id`.
+// Traps if `arr_id` is out of bounds.
+pub func arrayPush(self: inout JsonDoc, arr_id: usize, elem_id: usize) {
+    self.nodes.with(arr_id, func(n: inout JsonNode) {
+        n.items.push(elem_id);
+    });
+}
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+// Inserts or overwrites `key` on object node `obj_id` with child node ID `val_id`.
+// Traps if `obj_id` is out of bounds.
+pub func objectSet(self: inout JsonDoc, obj_id: usize, key: in str, val_id: usize) {
+    let kstr = String.from(key);
+    self.nodes.with(obj_id, func(n: inout JsonNode) {
+        match findKeyInNode(n.keys, kstr) {
+            Some(i) => { n.items[i] = val_id; }
+            None => {
+                n.keys.push(String.from(kstr));
+                n.items.push(val_id);
+            }
+        }
+    });
+}
+
+// Returns the `KIND_*` discriminator of node `id`, or `KIND_NULL` if `id` is out of bounds.
+pub func kind(self: in JsonDoc, id: usize) -> u8 {
+    var k: u8 = KIND_NULL;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) { k = n.kind; });
+    }
+    return k;
+}
+
+// Returns `Some(b)` if node `id` is a `KIND_BOOL`, or `None` otherwise.
+pub func asBool(self: in JsonDoc, id: usize) -> Option!(bool) {
+    var out: Option!(bool) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_BOOL { out = Some(n.bval); }
+        });
+    }
+    return out;
+}
+
+// Returns `Some(i)` if node `id` is a `KIND_INT`, or `None` otherwise.
+pub func asInt(self: in JsonDoc, id: usize) -> Option!(i64) {
+    var out: Option!(i64) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_INT { out = Some(n.ival); }
+        });
+    }
+    return out;
+}
+
+// Returns `Some(f)` if node `id` is a `KIND_FLOAT` or `KIND_INT`, or `None` otherwise.
+pub func asFloat(self: in JsonDoc, id: usize) -> Option!(f64) {
+    var out: Option!(f64) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_FLOAT || n.kind == KIND_INT { out = Some(n.fval); }
+        });
+    }
+    return out;
+}
+
+// Returns a copy of the string if node `id` is a `KIND_STR`, or `None` otherwise.
+pub func asStr(self: in JsonDoc, id: usize) -> Option!(String) {
+    var out: Option!(String) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_STR { out = Some(String.from(n.sval)); }
+        });
+    }
+    return out;
+}
+
+// Returns the element count if node `id` is a `KIND_ARRAY`, or `0` otherwise.
+pub func arrayLen(self: in JsonDoc, id: usize) -> usize {
+    var l: usize = 0usize;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_ARRAY { l = n.items.len(); }
+        });
+    }
+    return l;
+}
+
+// Returns the element node ID at `idx` in array node `id`, or `None` if out of bounds or not an array.
+pub func arrayGet(self: in JsonDoc, id: usize, idx: usize) -> Option!(usize) {
+    var out: Option!(usize) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_ARRAY && idx < n.items.len() { out = Some(n.items[idx]); }
+        });
+    }
+    return out;
+}
+
+func findKeyInNode(keys: in [String], target: in str) -> Option!(usize) {
+    for i in 0usize..keys.len() {
+        if strEq(keys[i], target) { return Some(i); }
+    }
+    return None;
+}
+
+// Returns the child node ID associated with `key` on object node `id`, or `None` if absent or not an object.
+pub func objectGet(self: in JsonDoc, id: usize, key: in str) -> Option!(usize) {
+    var out: Option!(usize) = None;
+    if id < self.nodes.len() {
+        self.nodes.withRef(id, func(n: in JsonNode) {
+            if n.kind == KIND_OBJECT {
+                match findKeyInNode(n.keys, key) {
+                    Some(i) => { out = Some(n.items[i]); }
+                    None => {}
+                }
+            }
+        });
+    }
+    return out;
+}
+
+// Returns `true` if object node `id` contains member `key`.
+pub func objectHas(self: in JsonDoc, id: usize, key: in str) -> bool {
+    return self.objectGet(id, key).isSome();
+}
+
+// Convenience lookup returning the string value of member `key` on object node `id`, or `None`.
+pub func getStrField(self: in JsonDoc, id: usize, key: in str) -> Option!(String) {
+    match self.objectGet(id, key) {
+        Some(v) => { return self.asStr(v); }
+        None => { return None; }
+    }
+}
+
+// Convenience lookup returning the `i64` value of member `key` on object node `id`, or `None`.
+pub func getIntField(self: in JsonDoc, id: usize, key: in str) -> Option!(i64) {
+    match self.objectGet(id, key) {
+        Some(v) => { return self.asInt(v); }
+        None => { return None; }
+    }
+}
+
+// Convenience lookup returning the `bool` value of member `key` on object node `id`, or `None`.
+pub func getBoolField(self: in JsonDoc, id: usize, key: in str) -> Option!(bool) {
+    match self.objectGet(id, key) {
+        Some(v) => { return self.asBool(v); }
+        None => { return None; }
+    }
+}
+
+// =========================================================================
+// RFC 8259 Parser
+// =========================================================================
+
+struct Parser {
+    src: List!(u8),
+    pos: usize,
+    depth: usize,
+    doc: JsonDoc,
+}
+
+func skipWs(p: inout Parser) {
+    while p.pos < p.src.len() {
+        let b = p.src[p.pos];
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { p.pos += 1usize; }
+        else { break; }
+    }
+}
+
+func hexDigit(b: u8) -> Option!(u32) {
+    if b >= 48u8 && b <= 57u8 { return Some(cast!(u32)(b - 48u8)); }
+    if b >= 65u8 && b <= 70u8 { return Some(cast!(u32)(b - 55u8)); }
+    if b >= 97u8 && b <= 102u8 { return Some(cast!(u32)(b - 87u8)); }
+    return None;
+}
+
+func parseHex4(p: inout Parser) -> Result!(u16, String) {
+    if p.pos + 4usize > p.src.len() { return Err(String.from("truncated \\u escape")); }
+    var acc: u32 = 0u32;
+    for _ in 0usize..4usize {
+        match hexDigit(p.src[p.pos]) {
+            Some(d) => { acc = (acc << 4u32) | d; }
+            None => { return Err(String.from("invalid hex digit in \\u escape")); }
+        }
+        p.pos += 1usize;
+    }
+    return Ok(cast!(u16)(acc));
+}
+
+func parseStringRaw(p: inout Parser) -> Result!(String, String) {
+    if p.pos >= p.src.len() || p.src[p.pos] != 34u8 {
+        return Err(String.from("expected '\"'"));
+    }
+    p.pos += 1usize;
+    var buf = List.new!(u8)();
+    while p.pos < p.src.len() {
+        let b = p.src[p.pos];
+        p.pos += 1usize;
+        if b == 34u8 {
+            match String.fromUtf8(buf) {
+                Ok(s) => { return Ok(s); }
+                Err(_) => { return Err(String.from("invalid UTF-8 in JSON string")); }
+            }
+        }
+        if b < 0x20u8 { return Err(String.from("unescaped control character in JSON string")); }
+        if b == 92u8 {
+            if p.pos >= p.src.len() { return Err(String.from("truncated escape")); }
+            let esc = p.src[p.pos];
+            p.pos += 1usize;
+            if esc == 34u8 { buf.push(34u8); }
+            else if esc == 92u8 { buf.push(92u8); }
+            else if esc == 47u8 { buf.push(47u8); }
+            else if esc == 98u8 { buf.push(8u8); }
+            else if esc == 102u8 { buf.push(12u8); }
+            else if esc == 110u8 { buf.push(10u8); }
+            else if esc == 114u8 { buf.push(13u8); }
+            else if esc == 116u8 { buf.push(9u8); }
+            else if esc == 117u8 {
+                let u1 = parseHex4(p)?;
+                var cp: u32 = cast!(u32)(u1);
+                if u1 >= 0xD800u16 && u1 <= 0xDBFFu16 {
+                    if p.pos + 2usize > p.src.len() || p.src[p.pos] != 92u8 || p.src[p.pos + 1usize] != 117u8 {
+                        return Err(String.from("unpaired high surrogate"));
+                    }
+                    p.pos += 2usize;
+                    let u2 = parseHex4(p)?;
+                    match utf16.decodeSurrogate(u1, u2) {
+                        Some(ch) => { cp = cast!(u32)(ch); }
+                        None => { return Err(String.from("invalid surrogate pair")); }
+                    }
+                } else if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+                    return Err(String.from("unpaired low surrogate"));
+                }
+                match char.fromU32(cp) {
+                    Some(ch) => {
+                        var enc: [4]u8 = [0u8; 4];
+                        let n = utf8.encodeChar(ch, enc);
+                        for k in 0usize..n { buf.push(enc[k]); }
+                    }
+                    None => { return Err(String.from("invalid unicode scalar")); }
+                }
+            } else {
+                return Err(String.from("invalid JSON escape"));
+            }
+        } else {
+            buf.push(b);
+        }
+    }
+    return Err(String.from("unterminated JSON string"));
+}
+
+func matchLit(p: inout Parser, lit: in [u8]) -> bool {
+    if p.pos + lit.len() > p.src.len() { return false; }
+    for i in 0usize..lit.len() {
+        if p.src[p.pos + i] != lit[i] { return false; }
+    }
+    p.pos += lit.len();
+    return true;
+}
+
+func parseNumber(p: inout Parser) -> Result!(usize, String) {
+    let start = p.pos;
+    if p.pos < p.src.len() && p.src[p.pos] == 45u8 { p.pos += 1usize; }
+    if p.pos >= p.src.len() { return Err(String.from("invalid JSON number")); }
+    if p.src[p.pos] == 48u8 {
+        p.pos += 1usize;
+    } else if p.src[p.pos] >= 49u8 && p.src[p.pos] <= 57u8 {
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 { p.pos += 1usize; }
+    } else {
+        return Err(String.from("invalid JSON number"));
+    }
+    var is_float = false;
+    if p.pos < p.src.len() && p.src[p.pos] == 46u8 {
+        is_float = true;
+        p.pos += 1usize;
+        if p.pos >= p.src.len() || p.src[p.pos] < 48u8 || p.src[p.pos] > 57u8 {
+            return Err(String.from("invalid JSON fraction"));
+        }
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 { p.pos += 1usize; }
+    }
+    if p.pos < p.src.len() && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) {
+        is_float = true;
+        p.pos += 1usize;
+        if p.pos < p.src.len() && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) { p.pos += 1usize; }
+        if p.pos >= p.src.len() || p.src[p.pos] < 48u8 || p.src[p.pos] > 57u8 {
+            return Err(String.from("invalid JSON exponent"));
+        }
+        while p.pos < p.src.len() && p.src[p.pos] >= 48u8 && p.src[p.pos] <= 57u8 { p.pos += 1usize; }
+    }
+    let s = sliceFromList(p.src, start, p.pos);
+    if !is_float {
+        match parse.toI64(s) {
+            Ok(iv) => { return Ok(p.doc.addInt(iv)); }
+            Err(_) => {}
+        }
+    }
+    match parse.toF64(s) {
+        Ok(fv) => { return Ok(p.doc.addFloat(fv)); }
+        Err(_) => { return Err(String.from("number out of range")); }
+    }
+}
+
+func sliceFromList(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("json num utf8");
+}
+
+func parseValue(p: inout Parser) -> Result!(usize, String) {
+    skipWs(p);
+    if p.pos >= p.src.len() { return Err(String.from("unexpected EOF in JSON")); }
+    if p.depth > 256usize { return Err(String.from("JSON nesting depth exceeded")); }
+    let b = p.src[p.pos];
+    if b == 110u8 { // null
+        if !matchLit(p, "null".bytes()) { return Err(String.from("invalid literal")); }
+        return Ok(p.doc.addNull());
+    }
+    if b == 116u8 { // true
+        if !matchLit(p, "true".bytes()) { return Err(String.from("invalid literal")); }
+        return Ok(p.doc.addBool(true));
+    }
+    if b == 102u8 { // false
+        if !matchLit(p, "false".bytes()) { return Err(String.from("invalid literal")); }
+        return Ok(p.doc.addBool(false));
+    }
+    if b == 34u8 { // string
+        let s = parseStringRaw(p)?;
+        return Ok(p.doc.addStr(s));
+    }
+    if b == 91u8 { // array
+        p.pos += 1usize;
+        p.depth += 1usize;
+        let arr_id = p.doc.addArray();
+        skipWs(p);
+        if p.pos < p.src.len() && p.src[p.pos] == 93u8 {
+            p.pos += 1usize;
+            p.depth -= 1usize;
+            return Ok(arr_id);
+        }
+        while true {
+            let elem = parseValue(p)?;
+            p.doc.arrayPush(arr_id, elem);
+            skipWs(p);
+            if p.pos >= p.src.len() { return Err(String.from("unterminated JSON array")); }
+            if p.src[p.pos] == 93u8 { p.pos += 1usize; break; }
+            if p.src[p.pos] != 44u8 { return Err(String.from("expected ',' or ']' in array")); }
+            p.pos += 1usize;
+        }
+        p.depth -= 1usize;
+        return Ok(arr_id);
+    }
+    if b == 123u8 { // object
+        p.pos += 1usize;
+        p.depth += 1usize;
+        let obj_id = p.doc.addObject();
+        skipWs(p);
+        if p.pos < p.src.len() && p.src[p.pos] == 125u8 {
+            p.pos += 1usize;
+            p.depth -= 1usize;
+            return Ok(obj_id);
+        }
+        while true {
+            skipWs(p);
+            let k = parseStringRaw(p)?;
+            skipWs(p);
+            if p.pos >= p.src.len() || p.src[p.pos] != 58u8 {
+                return Err(String.from("expected ':' in JSON object"));
+            }
+            p.pos += 1usize;
+            let val = parseValue(p)?;
+            p.doc.objectSet(obj_id, k, val);
+            skipWs(p);
+            if p.pos >= p.src.len() { return Err(String.from("unterminated JSON object")); }
+            if p.src[p.pos] == 125u8 { p.pos += 1usize; break; }
+            if p.src[p.pos] != 44u8 { return Err(String.from("expected ',' or '}' in object")); }
+            p.pos += 1usize;
+        }
+        p.depth -= 1usize;
+        return Ok(obj_id);
+    }
+    return parseNumber(p);
+}
+
+func copyBytes(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Parses an RFC 8259 JSON text `src` into a `JsonDoc` (maximum nesting depth 256).
+// Returns an error description string on syntax errors, invalid escapes/surrogates, or trailing tokens.
+pub func parse(src: in str) -> Result!(JsonDoc, String) {
+    var p = Parser {
+        src: copyBytes(src.bytes()),
+        pos: 0usize,
+        depth: 0usize,
+        doc: jsonDocNew(),
+    };
+    let rid = parseValue(p)?;
+    skipWs(p);
+    if p.pos != p.src.len() {
+        return Err(String.from("trailing characters after JSON value"));
+    }
+    p.doc.setRoot(rid);
+    let Parser { src: _, pos: _, depth: _, doc } = p;
+    return Ok(doc);
+}
+
+// =========================================================================
+// Serializer
+// =========================================================================
+
+func writeJsonStr(s: in str, out: inout String) {
+    // Handle multi-byte UTF-8 properly by scanning bytes for control/escape bytes
+    let bs_len = s.len();
+    var has_special = false;
+    checkSpecial(s.bytes(), has_special);
+    if !has_special {
+        out.push('"');
+        out.pushStr(s);
+        out.push('"');
+        return;
+    }
+    let _ = bs_len;
+    writeEscapedUtf8(s.bytes(), out);
+}
+
+func checkSpecial(bs: in [u8], found: inout bool) {
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 34u8 || b == 92u8 || b < 0x20u8 { found = true; return; }
+    }
+}
+
+func hexNibChar(n: u8) -> char {
+    var cp: u32 = 48u32 + cast!(u32)(n);
+    if n >= 10u8 { cp = 87u32 + cast!(u32)(n); }
+    return char.fromU32(cp).orPanic("hex");
+}
+
+func writeEscapedUtf8(bs: in [u8], out: inout String) {
+    out.push('"');
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == 34u8 { out.pushStr("\\\""); i += 1usize; }
+        else if b == 92u8 { out.pushStr("\\\\"); i += 1usize; }
+        else if b == 8u8 { out.pushStr("\\b"); i += 1usize; }
+        else if b == 12u8 { out.pushStr("\\f"); i += 1usize; }
+        else if b == 10u8 { out.pushStr("\\n"); i += 1usize; }
+        else if b == 13u8 { out.pushStr("\\r"); i += 1usize; }
+        else if b == 9u8 { out.pushStr("\\t"); i += 1usize; }
+        else if b < 0x20u8 {
+            out.pushStr("\\u00");
+            out.push(hexNibChar(b >> 4u8));
+            out.push(hexNibChar(b & 0x0Fu8));
+            i += 1usize;
+        } else {
+            let (ch, n) = utf8.decodeChar(bs[i..bs.len()]);
+            out.push(ch);
+            i += n;
+        }
+    }
+    out.push('"');
+}
+
+func copyStrSlice(xs: in [String], out: inout List!(String)) {
+    for j in 0usize..xs.len() { out.push(String.from(xs[j])); }
+}
+
+func stringifyNode(doc: in JsonDoc, id: usize, out: inout String) {
+    if id >= doc.nodes.len() { out.pushStr("null"); return; }
+    var k: u8 = KIND_NULL;
+    var bv = false;
+    var iv: i64 = 0i64;
+    var fv: f64 = 0.0;
+    var sv = String.new();
+    var item_ids = List.new!(usize)();
+    var obj_keys = List.new!(String)();
+    doc.nodes.withRef(id, func(n: in JsonNode) {
+        k = n.kind;
+        bv = n.bval;
+        iv = n.ival;
+        fv = n.fval;
+        if k == KIND_STR { sv = String.from(n.sval); }
+        if k == KIND_ARRAY || k == KIND_OBJECT {
+            for j in 0usize..n.items.len() { item_ids.push(n.items[j]); }
+        }
+        if k == KIND_OBJECT {
+            copyStrSlice(n.keys, obj_keys);
+        }
+    });
+    if k == KIND_NULL { out.pushStr("null"); }
+    else if k == KIND_BOOL { out.pushStr(fmt.boolStr(bv)); }
+    else if k == KIND_INT { out.pushStr(fmt.i64Str(iv)); }
+    else if k == KIND_FLOAT { out.pushStr(fmt.f64Str(fv)); }
+    else if k == KIND_STR { writeJsonStr(sv, out); }
+    else if k == KIND_ARRAY {
+        out.push('[');
+        for j in 0usize..item_ids.len() {
+            if j > 0usize { out.push(','); }
+            stringifyNode(doc, item_ids[j], out);
+        }
+        out.push(']');
+    } else if k == KIND_OBJECT {
+        out.push('{');
+        for j in 0usize..item_ids.len() {
+            if j > 0usize { out.push(','); }
+            writeJsonStr(obj_keys[j], out);
+            out.push(':');
+            stringifyNode(doc, item_ids[j], out);
+        }
+        out.push('}');
+    }
+}
+
+// Serializes the root value of `doc` into compact RFC 8259 JSON text.
+pub func stringify(doc: in JsonDoc) -> String {
+    var out = String.new();
+    stringifyNode(doc, doc.root_idx, out);
+    return out;
+}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: C-ABI
+export "C" func bad(x: void) {}
+func main() {}

@@ -1,0 +1,9 @@
+// EXPECT_ERROR: mismatch
+func main() {
+    let x: i32 = 1;
+    let y = match x {
+        1u32 => 1,
+        _ => 2,
+    };
+    let _ = y;
+}

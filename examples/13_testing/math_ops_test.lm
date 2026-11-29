@@ -1,0 +1,76 @@
+// 13_testing/math_ops_test.lm — Native `@test` unit tests and `@benchmark` microbenchmarks for `math_ops.lm`.
+//
+// Sibling `*_test.lm` files are automatically discovered by `lumen test` and `lumen bench`,
+// and have access to both public and private items of their corresponding module.
+//
+// Run with:
+//   ./lumen test examples/13_testing
+//   ./lumen test --deterministic --seed 42 examples/13_testing
+//   ./lumen bench examples/13_testing
+//   ./lumen bench --format go --count 3 examples/13_testing
+
+import std.testing.assert;
+import std.testing.bench;
+
+@test
+func testGcd() {
+    assert.eqI64(gcd(48i64, 18i64), 6i64, "gcd(48, 18) == 6");
+    assert.eqI64(gcd(-48i64, 18i64), 6i64, "gcd handles negative inputs");
+    assert.eqI64(gcd(0i64, 7i64), 7i64, "gcd(0, 7) == 7");
+}
+
+@test
+func testFactorial() {
+    assert.eqI64(factorial(0i64), 1i64, "0! == 1");
+    assert.eqI64(factorial(5i64), 120i64, "5! == 120");
+    assert.eqI64(factorial(10i64), 3628800i64, "10! == 3628800");
+}
+
+@test
+func testPrivateHelperAccess() {
+    // Sibling tests can test private helpers directly.
+    assert.eqI64(absI64(-42i64), 42i64, "absI64(-42) == 42");
+    assert.eqI64(absI64(19i64), 19i64, "absI64(19) == 19");
+}
+
+// `@test(shouldPanic)` succeeds only if the test traps/panics in its isolated subprocess.
+@test(shouldPanic)
+func testFactorialNegativePanics() {
+    let _ = factorial(-1i64);
+}
+
+// `@test(skip = "...")` skips a test while keeping it visible in test output.
+@test(skip = "example demonstrating skipped tests")
+func testWorkInProgress() {
+    assert.fail("this skipped test is not executed");
+}
+
+// Concurrent tests can be replayed reproducibly with `lumen test --deterministic --seed 42`.
+@test
+func testConcurrentAccumulator() {
+    let acc = Atomic.new!(i64)(0i64);
+    scope {
+        spawn {
+            for i in 1i64..6i64 {
+                let _ = acc.fetchAdd(i);
+            }
+        }
+        spawn {
+            for i in 6i64..11i64 {
+                let _ = acc.fetchAdd(i);
+            }
+        }
+    }
+    assert.eqI64(acc.load(), 55i64, "concurrent sum 1..10 == 55");
+}
+
+// `@benchmark` functions are discovered and executed by `lumen bench` (compiled with `-O2` by default).
+@benchmark
+func benchMathOps() {
+    bench.measure("gcd", func() {
+            bench.blackBox(gcd(1071i64, 462i64));
+    });
+    bench.measure("factorial_12", func() {
+            bench.blackBox(factorial(12i64));
+    });
+}

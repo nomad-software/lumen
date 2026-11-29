@@ -1,0 +1,316 @@
+// USTAR / pax / GNU tar archive reader & writer with zip-slip & symlink traversal protection.
+
+import std.strings;
+
+// Errors returned while reading or writing TAR archives.
+pub enum Error {
+    // Archive ended unexpectedly before a header or entry payload completed.
+    Truncated,
+    // TAR header block was structurally invalid.
+    InvalidHeader,
+    // Computed header checksum did not match the stored octal checksum.
+    ChecksumMismatch,
+    // Entry path or link target attempted absolute or parent-directory traversal.
+    UnsafePath,
+    // Entry name exceeded the 100-byte USTAR name field limit.
+    NameTooLong,
+}
+
+// TAR typeflag for a regular file (`'0'`).
+pub const TYPE_FILE: u8 = 48u8;    // '0'
+// TAR typeflag for a hard link (`'1'`).
+pub const TYPE_LINK: u8 = 49u8;    // '1'
+// TAR typeflag for a symbolic link (`'2'`).
+pub const TYPE_SYMLINK: u8 = 50u8; // '2'
+// TAR typeflag for a directory (`'5'`).
+pub const TYPE_DIR: u8 = 53u8;     // '5'
+
+// A single decoded entry from a TAR archive.
+pub struct Entry {
+    // Archive-relative path of the entry.
+    pub name: String,
+    // POSIX permission mode bits.
+    pub mode: u32,
+    // Payload size in bytes.
+    pub size: u64,
+    // Modification time as Unix epoch seconds.
+    pub mtime: u64,
+    // USTAR typeflag byte (e.g., `TYPE_FILE`, `TYPE_DIR`, `TYPE_SYMLINK`).
+    pub typeflag: u8,
+    // Link target path for hard links and symlinks, or empty for regular entries.
+    pub linkname: String,
+    // Raw entry payload bytes.
+    pub data: List!(u8),
+}
+
+// Reject absolute paths, NUL bytes, Windows drive letters, backslashes, and '..' segments.
+func isSafePathBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    if bs[0usize] == 47u8 || bs[0usize] == 92u8 { return false; }
+    if bs.len() >= 2usize && bs[1usize] == 58u8 { return false; } // C:...
+    var seg_start: usize = 0usize;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 0u8 || b == 92u8 { return false; }
+        if b == 47u8 {
+            let slen = i - seg_start;
+            if slen == 2usize && bs[seg_start] == 46u8 && bs[seg_start + 1usize] == 46u8 {
+                return false;
+            }
+            seg_start = i + 1usize;
+        }
+    }
+    let tail = bs.len() - seg_start;
+    if tail == 2usize && bs[seg_start] == 46u8 && bs[seg_start + 1usize] == 46u8 {
+        return false;
+    }
+    return true;
+}
+
+// Returns `true` if `path` is a safe archive-relative path (no root, drive letter, NUL, backslash, or `..`).
+pub func isSafePath(path: in str) -> bool {
+    return isSafePathBytes(path.bytes());
+}
+
+// Verifies that resolving `target` relative to `entry_path` never escapes the archive root.
+pub func isSafeLinkTarget(entry_path: in str, target: in str) -> bool {
+    if !isSafePath(entry_path) { return false; }
+    if target.len() == 0usize { return false; }
+    if strings.startsWith(target, "/") || strings.startsWith(target, "\\") { return false; }
+    // Compute directory depth of entry_path
+    let eparts = strings.split(entry_path, "/");
+    var depth: isize = 0isize;
+    if eparts.len() > 1usize {
+        for i in 0usize..(eparts.len() - 1usize) {
+            if eparts[i].len() > 0usize && !(eparts[i].len() == 1usize && strings.startsWith(eparts[i], ".")) {
+                depth += 1isize;
+            }
+        }
+    }
+    let tparts = strings.split(target, "/");
+    for i in 0usize..tparts.len() {
+        if tparts[i].len() == 0usize || (tparts[i].len() == 1usize && strings.startsWith(tparts[i], ".")) { continue; }
+        if tparts[i].len() == 2usize && strings.startsWith(tparts[i], "..") {
+            depth -= 1isize;
+            if depth < 0isize { return false; }
+        } else {
+            depth += 1isize;
+        }
+    }
+    return depth >= 0isize;
+}
+
+func writeOctal(dst: inout [u8], val_in: u64) {
+    var val = val_in;
+    let n = dst.len();
+    if n == 0usize { return; }
+    dst[n - 1usize] = 0u8;
+    var i = n - 1usize;
+    while i > 0usize {
+        i -= 1usize;
+        dst[i] = 48u8 + cast!(u8)(val & 7u64);
+        val = val >> 3u64;
+    }
+}
+
+func readOctal(bs: in [u8]) -> u64 {
+    var acc: u64 = 0u64;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 0u8 { break; }
+        if b == 32u8 { continue; }
+        if b >= 48u8 && b <= 55u8 {
+            acc = (acc << 3u64) | cast!(u64)(b - 48u8);
+        }
+    }
+    return acc;
+}
+
+func readCString(bs: in [u8]) -> String {
+    var end: usize = 0usize;
+    while end < bs.len() && bs[end] != 0u8 { end += 1usize; }
+    return String.fromUtf8(bs[0usize..end]).orPanic("tar utf8");
+}
+
+func copyBytes(dst: inout [u8], src: in [u8]) {
+    var n = dst.len();
+    if src.len() < n { n = src.len(); }
+    for i in 0usize..n { dst[i] = src[i]; }
+}
+
+func headerChecksum(hdr: in [u8]) -> u64 {
+    var sum: u64 = 0u64;
+    for i in 0usize..512usize {
+        if i >= 148usize && i < 156usize { sum += 32u64; }
+        else { sum += cast!(u64)(hdr[i]); }
+    }
+    return sum;
+}
+
+// In-memory USTAR TAR archive builder.
+pub struct Writer {
+    buf: List!(u8),
+}
+
+// Creates an empty TAR archive writer.
+pub func writerNew() -> Writer {
+    return Writer { buf: List.new!(u8)() };
+}
+
+func appendHeader(dst: inout List!(u8), name: in str, mode: u32, size: u64, typeflag: u8) -> Result!(void, Error) {
+    if !isSafePath(name) { return Err(Error.UnsafePath); }
+    if name.len() > 100usize { return Err(Error.NameTooLong); }
+    var hdr: [512]u8 = [0u8; 512];
+    copyBytes(hdr[0usize..100usize], name.bytes());
+    writeOctal(hdr[100usize..108usize], cast!(u64)(mode));
+    writeOctal(hdr[108usize..116usize], 0u64);
+    writeOctal(hdr[116usize..124usize], 0u64);
+    writeOctal(hdr[124usize..136usize], size);
+    writeOctal(hdr[136usize..148usize], 0u64);
+    for i in 148usize..156usize { hdr[i] = 32u8; }
+    hdr[156usize] = typeflag;
+    copyBytes(hdr[257usize..263usize], "ustar\0".bytes());
+    hdr[263usize] = 48u8; hdr[264usize] = 48u8;
+    let csum = headerChecksum(hdr);
+    writeOctal(hdr[148usize..155usize], csum);
+    hdr[155usize] = 32u8;
+    for i in 0usize..512usize { dst.push(hdr[i]); }
+    return Ok(());
+}
+
+// Appends a regular file entry with `name`, `data`, and POSIX `mode`.
+// Returns `Error.UnsafePath` or `Error.NameTooLong` if `name` is rejected.
+pub func addFile(self: inout Writer, name: in str, data: in [u8], mode: u32) -> Result!(void, Error) {
+    appendHeader(self.buf, name, mode, cast!(u64)(data.len()), TYPE_FILE)?;
+    for i in 0usize..data.len() { self.buf.push(data[i]); }
+    let rem = data.len() % 512usize;
+    if rem != 0usize {
+        for _ in 0usize..(512usize - rem) { self.buf.push(0u8); }
+    }
+    return Ok(());
+}
+
+// Appends a directory entry with `name` and POSIX `mode`.
+pub func addDir(self: inout Writer, name: in str, mode: u32) -> Result!(void, Error) {
+    return appendHeader(self.buf, name, mode, 0u64, TYPE_DIR);
+}
+
+// Appends the two 512-byte zero end-of-archive blocks and returns the completed TAR bytes.
+pub func finish(self: own Writer) -> List!(u8) {
+    let Writer { buf: b } = self;
+    var out = b;
+    for _ in 0usize..1024usize { out.push(0u8); }
+    return out;
+}
+
+// Sequential reader over an in-memory TAR archive buffer.
+pub struct Reader {
+    data: List!(u8),
+    pos: usize,
+}
+
+func cloneBytes(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Creates a TAR `Reader` over a copy of `bs`.
+pub func fromBytes(bs: in [u8]) -> Reader {
+    return Reader { data: cloneBytes(bs), pos: 0usize };
+}
+
+func isZeroBlock(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] != 0u8 { return false; }
+    }
+    return true;
+}
+
+func readEntryAt(data: in [u8], pos: inout usize) -> Result!(Option!(Entry), Error) {
+    var long_name = String.new();
+    while true {
+        if pos + 512usize > data.len() {
+            if pos == data.len() { return Ok(None); }
+            return Err(Error.Truncated);
+        }
+        if isZeroBlock(data[pos..(pos + 512usize)]) {
+            pos += 512usize;
+            return Ok(None);
+        }
+        let stored_sum = readOctal(data[(pos + 148usize)..(pos + 156usize)]);
+        let calc_sum = headerChecksum(data[pos..(pos + 512usize)]);
+        if stored_sum != calc_sum { return Err(Error.ChecksumMismatch); }
+
+        var name = readCString(data[pos..(pos + 100usize)]);
+        let prefix = readCString(data[(pos + 345usize)..(pos + 500usize)]);
+        if prefix.len() > 0usize {
+            var full = String.from(prefix);
+            full.push('/');
+            full.pushStr(name);
+            name = full;
+        }
+        let mode = cast!(u32)(readOctal(data[(pos + 100usize)..(pos + 108usize)]));
+        let size = readOctal(data[(pos + 124usize)..(pos + 136usize)]);
+        let mtime = readOctal(data[(pos + 136usize)..(pos + 148usize)]);
+        let typeflag = data[pos + 156usize];
+        let linkname = readCString(data[(pos + 157usize)..(pos + 257usize)]);
+        pos += 512usize;
+
+        let sz = cast!(usize)(size);
+        let padded = ((sz + 511usize) / 512usize) * 512usize;
+        if pos + padded > data.len() { return Err(Error.Truncated); }
+
+        // Handle GNU LongName ('L')
+        if typeflag == 76u8 {
+            long_name = readCString(data[pos..(pos + sz)]);
+            pos += padded;
+            continue;
+        }
+        // Handle PAX extended header ('x')
+        if typeflag == 120u8 {
+            pos += padded;
+            continue;
+        }
+
+        if long_name.len() > 0usize {
+            name = long_name;
+            long_name = String.new();
+        }
+        if !isSafePath(name) { return Err(Error.UnsafePath); }
+        if (typeflag == TYPE_SYMLINK || typeflag == TYPE_LINK) && !isSafeLinkTarget(name, linkname) {
+            return Err(Error.UnsafePath);
+        }
+
+        var payload = List.withCap!(u8)(sz);
+        for i in 0usize..sz { payload.push(data[pos + i]); }
+        pos += padded;
+        return Ok(Some(Entry {
+            name: name,
+            mode: mode,
+            size: size,
+            mtime: mtime,
+            typeflag: typeflag,
+            linkname: linkname,
+            data: payload,
+        }));
+    }
+    return Ok(None);
+}
+
+// Reads and validates the next entry in the archive, returning `Ok(None)` at end-of-archive.
+pub func nextEntry(self: inout Reader) -> Result!(Option!(Entry), Error) {
+    return readEntryAt(self.data, self.pos);
+}
+
+// Reads and validates all remaining entries from the archive into a `List!(Entry)`.
+pub func readAll(self: inout Reader) -> Result!(List!(Entry), Error) {
+    var out = List.new!(Entry)();
+    while true {
+        match self.nextEntry()? {
+            Some(e) => { out.push(e); }
+            None => { break; }
+        }
+    }
+    return Ok(out);
+}

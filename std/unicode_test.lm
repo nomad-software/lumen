@@ -1,0 +1,235 @@
+// Exhaustive unit tests for std.unicode.
+
+import std.testing.assert;
+
+func ch(cp: u32) -> char {
+    return char.fromU32(cp).orPanic("valid unicode scalar");
+}
+
+@test
+func testCaseClassificationAndMapping() {
+    // ASCII boundaries
+    assert.isTrue(isUpper('A'), "upper A");
+    assert.isTrue(isUpper('Z'), "upper Z");
+    assert.isFalse(isUpper('@'), "not upper @");
+    assert.isFalse(isUpper('['), "not upper [");
+    assert.isFalse(isUpper('a'), "not upper a");
+
+    assert.isTrue(isLower('a'), "lower a");
+    assert.isTrue(isLower('z'), "lower z");
+    assert.isFalse(isLower('`'), "not lower `");
+    assert.isFalse(isLower('{'), "not lower {");
+    assert.isFalse(isLower('A'), "not lower A");
+
+    // Latin-1 Supplement (note 0xD7 multiplication sign and 0xF7 division sign excluded)
+    assert.isTrue(isUpper(ch(0xC0u32)), "upper À");
+    assert.isTrue(isUpper(ch(0xD6u32)), "upper Ö");
+    assert.isFalse(isUpper(ch(0xD7u32)), "not upper ×");
+    assert.isTrue(isUpper(ch(0xD8u32)), "upper Ø");
+    assert.isTrue(isUpper(ch(0xDEu32)), "upper Þ");
+
+    assert.isTrue(isLower(ch(0xDFu32)), "lower ß");
+    assert.isTrue(isLower(ch(0xE0u32)), "lower à");
+    assert.isTrue(isLower(ch(0xF6u32)), "lower ö");
+    assert.isFalse(isLower(ch(0xF7u32)), "not lower ÷");
+    assert.isTrue(isLower(ch(0xF8u32)), "lower ø");
+    assert.isTrue(isLower(ch(0xFFu32)), "lower ÿ");
+
+    // Greek (0x03A2 is unassigned; 0x03C2 is final sigma)
+    assert.isTrue(isUpper(ch(0x0391u32)), "upper Α");
+    assert.isTrue(isUpper(ch(0x03A1u32)), "upper Ρ");
+    assert.isFalse(isUpper(ch(0x03A2u32)), "not upper 0x03A2");
+    assert.isTrue(isUpper(ch(0x03A3u32)), "upper Σ");
+    assert.isTrue(isUpper(ch(0x03ABu32)), "upper Ϋ");
+
+    assert.isTrue(isLower(ch(0x03B1u32)), "lower α");
+    assert.isTrue(isLower(ch(0x03C1u32)), "lower ρ");
+    assert.isTrue(isLower(ch(0x03C3u32)), "lower σ");
+    assert.isTrue(isLower(ch(0x03CBu32)), "lower ϋ");
+
+    // Cyrillic
+    assert.isTrue(isUpper(ch(0x0410u32)), "upper А");
+    assert.isTrue(isUpper(ch(0x042Fu32)), "upper Я");
+    assert.isTrue(isLower(ch(0x0430u32)), "lower а");
+    assert.isTrue(isLower(ch(0x044Fu32)), "lower я");
+
+    // toLower and toUpper round-trips
+    assert.isTrue(toLower('A') == 'a', "toLower A");
+    assert.isTrue(toLower('Z') == 'z', "toLower Z");
+    assert.isTrue(toLower('a') == 'a', "toLower already lower");
+    assert.isTrue(toLower('5') == '5', "toLower digit unchanged");
+    assert.isTrue(toLower(ch(0xC9u32)) == ch(0xE9u32), "toLower É->é");
+    assert.isTrue(toLower(ch(0xD8u32)) == ch(0xF8u32), "toLower Ø->ø");
+    assert.isTrue(toLower(ch(0x03A9u32)) == ch(0x03C9u32), "toLower Ω->ω");
+    assert.isTrue(toLower(ch(0x0414u32)) == ch(0x0434u32), "toLower Д->д");
+
+    assert.isTrue(toUpper('a') == 'A', "toUpper a");
+    assert.isTrue(toUpper('z') == 'Z', "toUpper z");
+    assert.isTrue(toUpper('A') == 'A', "toUpper already upper");
+    assert.isTrue(toUpper('!') == '!', "toUpper punct unchanged");
+    assert.isTrue(toUpper(ch(0xE9u32)) == ch(0xC9u32), "toUpper é->É");
+    assert.isTrue(toUpper(ch(0xF8u32)) == ch(0xD8u32), "toUpper ø->Ø");
+    assert.isTrue(toUpper(ch(0x03C9u32)) == ch(0x03A9u32), "toUpper ω->Ω");
+    assert.isTrue(toUpper(ch(0x0434u32)) == ch(0x0414u32), "toUpper д->Д");
+    // ß (0xDF) and ÿ (0xFF) have no Latin-1 -32 uppercase
+    assert.isTrue(toUpper(ch(0xDFu32)) == ch(0xDFu32), "toUpper ß unchanged");
+    assert.isTrue(toUpper(ch(0xFFu32)) == ch(0xFFu32), "toUpper ÿ unchanged");
+}
+
+@test
+func testCategories() {
+    // isLetter: Latin, Greek, Cyrillic, Latin Extended, Kana, CJK, Hangul
+    assert.isTrue(isLetter('A'), "letter A");
+    assert.isTrue(isLetter('z'), "letter z");
+    assert.isTrue(isLetter(ch(0x0100u32)), "letter Ā Latin Ext");
+    assert.isTrue(isLetter(ch(0x024Fu32)), "letter ɏ Latin Ext end");
+    assert.isTrue(isLetter(ch(0x3042u32)), "letter あ Hiragana");
+    assert.isTrue(isLetter(ch(0x30A2u32)), "letter ア Katakana");
+    assert.isTrue(isLetter(ch(0x4E2Du32)), "letter 中 CJK");
+    assert.isTrue(isLetter(ch(0xD55Cu32)), "letter 한 Hangul");
+    assert.isFalse(isLetter('0'), "digit not letter");
+    assert.isFalse(isLetter(' '), "space not letter");
+    assert.isFalse(isLetter('!'), "punct not letter");
+
+    // isDigit & isAlphaNum
+    assert.isTrue(isDigit('0'), "digit 0");
+    assert.isTrue(isDigit('9'), "digit 9");
+    assert.isFalse(isDigit('/'), "not digit /");
+    assert.isFalse(isDigit(':'), "not digit :");
+    assert.isFalse(isDigit('a'), "not digit a");
+
+    assert.isTrue(isAlphaNum('7'), "alnum 7");
+    assert.isTrue(isAlphaNum('Q'), "alnum Q");
+    assert.isTrue(isAlphaNum(ch(0x4E2Du32)), "alnum CJK");
+    assert.isFalse(isAlphaNum('_'), "not alnum _");
+    assert.isFalse(isAlphaNum(' '), "not alnum space");
+
+    // isSpace
+    assert.isTrue(isSpace(' '), "space");
+    assert.isTrue(isSpace('\t'), "tab");
+    assert.isTrue(isSpace('\n'), "lf");
+    assert.isTrue(isSpace('\r'), "cr");
+    assert.isTrue(isSpace(ch(0x0Bu32)), "vt");
+    assert.isTrue(isSpace(ch(0x0Cu32)), "ff");
+    assert.isTrue(isSpace(ch(0x85u32)), "NEL");
+    assert.isTrue(isSpace(ch(0xA0u32)), "NBSP");
+    assert.isTrue(isSpace(ch(0x1680u32)), "Ogham space");
+    assert.isTrue(isSpace(ch(0x2000u32)), "En quad");
+    assert.isTrue(isSpace(ch(0x200Au32)), "Hair space");
+    assert.isTrue(isSpace(ch(0x2028u32)), "Line sep");
+    assert.isTrue(isSpace(ch(0x2029u32)), "Para sep");
+    assert.isTrue(isSpace(ch(0x202Fu32)), "Narrow NBSP");
+    assert.isTrue(isSpace(ch(0x205Fu32)), "Medium math space");
+    assert.isTrue(isSpace(ch(0x3000u32)), "Ideographic space");
+    assert.isFalse(isSpace('a'), "not space a");
+    assert.isFalse(isSpace(ch(0x200Bu32)), "ZWSP not space");
+
+    // isControl & isPrintable
+    assert.isTrue(isControl(ch(0x00u32)), "NUL control");
+    assert.isTrue(isControl(ch(0x1Fu32)), "US control");
+    assert.isTrue(isControl(ch(0x7Fu32)), "DEL control");
+    assert.isTrue(isControl(ch(0x80u32)), "C1 start control");
+    assert.isTrue(isControl(ch(0x9Fu32)), "C1 end control");
+    assert.isFalse(isControl(' '), "space not control");
+    assert.isFalse(isControl('~'), "~ not control");
+    assert.isFalse(isControl(ch(0xA0u32)), "NBSP not control");
+
+    assert.isFalse(isPrintable(ch(0x00u32)), "NUL not printable");
+    assert.isFalse(isPrintable(ch(0x7Fu32)), "DEL not printable");
+    assert.isTrue(isPrintable(' '), "space printable");
+    assert.isTrue(isPrintable('A'), "A printable");
+    assert.isTrue(isPrintable(ch(0x1F600u32)), "emoji printable");
+
+    // isPunct
+    assert.isTrue(isPunct('!'), "punct !");
+    assert.isTrue(isPunct('/'), "punct /");
+    assert.isTrue(isPunct(':'), "punct :");
+    assert.isTrue(isPunct('@'), "punct @");
+    assert.isTrue(isPunct('['), "punct [");
+    assert.isTrue(isPunct('`'), "punct `");
+    assert.isTrue(isPunct('{'), "punct {");
+    assert.isTrue(isPunct('~'), "punct ~");
+    assert.isTrue(isPunct(ch(0x2014u32)), "punct em-dash");
+    assert.isTrue(isPunct(ch(0x2022u32)), "punct bullet");
+    assert.isFalse(isPunct('A'), "not punct A");
+    assert.isFalse(isPunct('0'), "not punct 0");
+    assert.isFalse(isPunct(' '), "not punct space");
+}
+
+@test
+func testGraphemeBreaks() {
+    // Empty string
+    assert.eqUsize(graphemeBreaks("").len(), 0usize, "empty breaks");
+
+    // Simple ASCII: [0, 1, 2, 3]
+    let g1 = graphemeBreaks("abc");
+    assert.eqUsize(g1.len(), 4usize, "abc 4 boundaries");
+    assert.eqUsize(g1[0usize], 0usize, "g1[0]");
+    assert.eqUsize(g1[1usize], 1usize, "g1[1]");
+    assert.eqUsize(g1[2usize], 2usize, "g1[2]");
+    assert.eqUsize(g1[3usize], 3usize, "g1[3]");
+
+    // CRLF stays together: "a\r\nb" -> [0, 1, 3, 4]
+    let g_crlf = graphemeBreaks("a\r\nb");
+    assert.eqUsize(g_crlf.len(), 4usize, "crlf len");
+    assert.eqUsize(g_crlf[0usize], 0usize, "crlf 0");
+    assert.eqUsize(g_crlf[1usize], 1usize, "crlf 1");
+    assert.eqUsize(g_crlf[2usize], 3usize, "crlf 3");
+    assert.eqUsize(g_crlf[3usize], 4usize, "crlf 4");
+
+    // LF followed by CR breaks: "\n\r" -> [0, 1, 2]
+    let g_lfcr = graphemeBreaks("\n\r");
+    assert.eqUsize(g_lfcr.len(), 3usize, "lfcr breaks");
+
+    // Combining diacritical marks: "e" + U+0301 + U+0327 + "x" -> [0, 5, 6]
+    var comb = String.new();
+    comb.push('e');
+    comb.push(ch(0x0301u32));
+    comb.push(ch(0x0327u32));
+    comb.push('x');
+    let g_comb = graphemeBreaks(comb);
+    assert.eqUsize(g_comb.len(), 3usize, "combining marks 2 clusters");
+    assert.eqUsize(g_comb[0usize], 0usize, "comb 0");
+    assert.eqUsize(g_comb[1usize], 5usize, "comb 5");
+    assert.eqUsize(g_comb[2usize], 6usize, "comb 6");
+
+    // Variation selector (U+FE0F) attaches to base
+    var vs = String.new();
+    vs.push(ch(0x2764u32)); // heavy black heart (3 bytes)
+    vs.push(ch(0xFE0Fu32)); // VS16 (3 bytes)
+    let g_vs = graphemeBreaks(vs);
+    assert.eqUsize(g_vs.len(), 2usize, "VS16 single cluster");
+    assert.eqUsize(g_vs[1usize], 6usize, "VS16 end");
+
+    // ZWJ emoji sequence: U+1F468 + U+200D + U+1F469 -> single cluster (4+3+4 = 11 bytes)
+    var zwj = String.new();
+    zwj.push(ch(0x1F468u32));
+    zwj.push(ch(0x200Du32));
+    zwj.push(ch(0x1F469u32));
+    let g_zwj = graphemeBreaks(zwj);
+    assert.eqUsize(g_zwj.len(), 2usize, "ZWJ emoji single cluster");
+    assert.eqUsize(g_zwj[0usize], 0usize, "zwj 0");
+    assert.eqUsize(g_zwj[1usize], 11usize, "zwj 11");
+
+    // Regional Indicator pairs: US + GB (4 RIs = 2 flag clusters: [0, 8, 16])
+    var flags = String.new();
+    flags.push(ch(0x1F1FAu32)); // U
+    flags.push(ch(0x1F1F8u32)); // S
+    flags.push(ch(0x1F1ECu32)); // G
+    flags.push(ch(0x1F1E7u32)); // B
+    let g_flags = graphemeBreaks(flags);
+    assert.eqUsize(g_flags.len(), 3usize, "two flags = 3 boundaries");
+    assert.eqUsize(g_flags[0usize], 0usize, "flags 0");
+    assert.eqUsize(g_flags[1usize], 8usize, "flags 8");
+    assert.eqUsize(g_flags[2usize], 16usize, "flags 16");
+
+    // Three RIs: [0, 8, 12]
+    var flags3 = String.new();
+    flags3.push(ch(0x1F1FAu32));
+    flags3.push(ch(0x1F1F8u32));
+    flags3.push(ch(0x1F1ECu32));
+    let g_flags3 = graphemeBreaks(flags3);
+    assert.eqUsize(g_flags3.len(), 3usize, "3 RIs = 2 clusters");
+    assert.eqUsize(g_flags3[1usize], 8usize, "flags3 8");
+    assert.eqUsize(g_flags3[2usize], 12usize, "flags3 12");
+}

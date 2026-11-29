@@ -1,0 +1,367 @@
+// Exhaustive unit tests for std.algorithm.sort.
+
+import std.cmp.{cmp};
+import std.testing.assert;
+
+func cmpI64(a: i64, b: i64) -> Ordering {
+    if a < b { return Ordering.Less; }
+    if a > b { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+struct Pair {
+    key: i64,
+    seq: usize,
+}
+
+func cmp(self: in Pair, other: in Pair) -> Ordering {
+    if self.key < other.key { return Ordering.Less; }
+    if self.key > other.key { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+impl Ord for Pair;
+
+func makeList(xs: in[i64]) -> List!(i64) {
+    var out = List.withCap!(i64)(xs.len());
+    for i in 0usize..xs.len() {
+        out.push(xs[i]);
+    }
+    return out;
+}
+
+func assertListI64(got: in[i64], exp: in[i64], msg: in str) {
+    assert.eqUsize(got.len(), exp.len(), msg);
+    for i in 0usize..got.len() {
+        assert.eqI64(got[i], exp[i], msg);
+    }
+}
+
+func nextLcg(state: u64) -> u64 {
+    return state *% 6364136223846793005u64 +% 1442695040888963407u64;
+}
+
+@test
+func testAscendingDescendingEdgeCases() {
+    var empty = List.new!(i64)();
+    ascending!(i64)(empty);
+    assert.eqUsize(empty.len(), 0usize, "ascending empty");
+    descending!(i64)(empty);
+    assert.eqUsize(empty.len(), 0usize, "descending empty");
+
+    var single = makeList([42i64]);
+    ascending!(i64)(single);
+    assertListI64(single, [42i64], "ascending single");
+    descending!(i64)(single);
+    assertListI64(single, [42i64], "descending single");
+
+    var two = makeList([9i64, 1i64]);
+    ascending!(i64)(two);
+    assertListI64(two, [1i64, 9i64], "ascending two");
+    descending!(i64)(two);
+    assertListI64(two, [9i64, 1i64], "descending two");
+
+    var sorted = makeList([1i64, 2i64, 3i64, 4i64, 5i64]);
+    ascending!(i64)(sorted);
+    assertListI64(sorted, [1i64, 2i64, 3i64, 4i64, 5i64], "already sorted");
+
+    var rev = makeList([5i64, 4i64, 3i64, 2i64, 1i64]);
+    ascending!(i64)(rev);
+    assertListI64(rev, [1i64, 2i64, 3i64, 4i64, 5i64], "reverse sorted");
+
+    var dups = makeList([3i64, 1i64, 2i64, 1i64, 3i64, 2i64, 1i64]);
+    ascending!(i64)(dups);
+    assertListI64(dups, [1i64, 1i64, 1i64, 2i64, 2i64, 3i64, 3i64], "ascending duplicates");
+    descending!(i64)(dups);
+    assertListI64(dups, [3i64, 3i64, 2i64, 2i64, 1i64, 1i64, 1i64], "descending duplicates");
+}
+
+@test
+func testLargeAndAdversarialSorts() {
+    // Pseudo-random 250 elements (exercises pdqsort beyond insertion sort threshold of 20)
+    var rnd = List.withCap!(i64)(250usize);
+    var seed: u64 = 123456789u64;
+    var sum_before: i64 = 0i64;
+    for _ in 0usize..250usize {
+        seed = nextLcg(seed);
+        let v = cast!(i64)(seed % 1000u64) - 500i64;
+        rnd.push(v);
+        sum_before += v;
+    }
+    ascending!(i64)(rnd);
+    assert.isTrue(isSorted!(i64)(rnd), "large random sorted ascending");
+    var sum_after: i64 = 0i64;
+    for i in 0usize..rnd.len() { sum_after += rnd[i]; }
+    assert.eqI64(sum_after, sum_before, "sum invariant preserved");
+
+    // Reverse sorted large slice (150 elements)
+    var rev = List.withCap!(i64)(150usize);
+    for i in 0usize..150usize {
+        rev.push(150i64 - cast!(i64)(i));
+    }
+    ascending!(i64)(rev);
+    assert.isTrue(isSorted!(i64)(rev), "large reverse sorted");
+    assert.eqI64(rev[0usize], 1i64, "rev min");
+    assert.eqI64(rev[149usize], 150i64, "rev max");
+
+    // All equal large slice (100 elements)
+    var all_eq = List.withCap!(i64)(100usize);
+    for _ in 0usize..100usize { all_eq.push(7i64); }
+    ascending!(i64)(all_eq);
+    assert.isTrue(isSorted!(i64)(all_eq), "all equal sorted");
+    assert.eqI64(all_eq[0usize], 7i64, "all equal first");
+    assert.eqI64(all_eq[99usize], 7i64, "all equal last");
+
+    // Organ-pipe pattern (ascending then descending, 128 elements)
+    var pipe = List.withCap!(i64)(128usize);
+    for i in 0usize..64usize { pipe.push(cast!(i64)(i)); }
+    for i in 0usize..64usize { pipe.push(cast!(i64)(63usize - i)); }
+    descending!(i64)(pipe);
+    assert.isTrue(isSortedBy!(i64)(pipe, func(a: in i64, b: in i64) -> Ordering { return cmpI64(b, a); }), "organ pipe descending");
+    assert.eqI64(pipe[0usize], 63i64, "pipe max");
+    assert.eqI64(pipe[127usize], 0i64, "pipe min");
+}
+
+@test
+func testSortByAndByKey() {
+    // Sort by absolute value using custom comparator
+    var xs = makeList([-10i64, 3i64, -1i64, 7i64, -4i64, 0i64]);
+    by!(i64)(xs, func(a: in i64, b: in i64) -> Ordering {
+            var aa = a;
+            if aa < 0i64 { aa = -aa; }
+            var bb = b;
+            if bb < 0i64 { bb = -bb; }
+            return cmpI64(aa, bb);
+    });
+    assertListI64(xs, [0i64, -1i64, 3i64, -4i64, 7i64, -10i64], "sort by abs");
+
+    // Sort Strings by length using byKey
+    var words = List.new!(String)();
+    words.push(String.from("elephant"));
+    words.push(String.from("a"));
+    words.push(String.from("cat"));
+    words.push(String.from("be"));
+    words.push(String.from("zebra"));
+    byKey!(String, usize)(words, func(s: in String) -> usize { return s.len(); });
+    assert.eqStr(words[0usize], "a", "byKey len 1");
+    assert.eqStr(words[1usize], "be", "byKey len 2");
+    assert.eqStr(words[2usize], "cat", "byKey len 3");
+    assert.eqStr(words[3usize], "zebra", "byKey len 5");
+    assert.eqStr(words[4usize], "elephant", "byKey len 8");
+
+    // Large slice byKey (> 20 elements to exercise pdqSortByKeyRange)
+    var big = List.withCap!(i64)(60usize);
+    for i in 0usize..60usize {
+        big.push(cast!(i64)((i * 37usize + 11usize) % 60usize) - 30i64);
+    }
+    byKey!(i64, i64)(big, func(x: in i64) -> i64 { return -x; });
+    assert.isTrue(isSortedBy!(i64)(big, func(a: in i64, b: in i64) -> Ordering { return cmpI64(b, a); }), "large byKey descending");
+}
+
+@test
+func testStableSortPreservesOrder() {
+    var empty = List.new!(Pair)();
+    stable!(Pair)(empty);
+    assert.eqUsize(empty.len(), 0usize, "stable empty");
+
+    var single = List.new!(Pair)();
+    single.push(Pair { key: 5i64, seq: 0usize });
+    stable!(Pair)(single);
+    assert.eqI64(single[0usize].key, 5i64, "stable single");
+
+    // Build 90 items with keys in 0..5 so both insertionSortRange and stableMerge run
+    var items = List.withCap!(Pair)(90usize);
+    for i in 0usize..90usize {
+        let k = cast!(i64)((i * 7usize + 3usize) % 5usize);
+        items.push(Pair { key: k, seq: i });
+    }
+    stable!(Pair)(items);
+
+    // Check sorted by key AND strictly increasing seq within each equal-key group
+    for i in 1usize..items.len() {
+        assert.isTrue(items[i - 1usize].key <= items[i].key, "stable key non-decreasing");
+        if items[i - 1usize].key == items[i].key {
+            assert.isTrue(items[i - 1usize].seq < items[i].seq, "stable preserves original order for equal keys");
+        }
+    }
+}
+
+@test
+func testSelectNthAndPartial() {
+    var empty = List.new!(i64)();
+    selectNth!(i64)(empty, 0usize);
+    partial!(i64)(empty, 3usize);
+    assert.eqUsize(empty.len(), 0usize, "selectNth/partial empty");
+
+    // Test selectNth for every possible index on a slice with duplicates
+    for nth in 0usize..12usize {
+        var xs = makeList([9i64, 1i64, 5i64, 3i64, 5i64, 2i64, 8i64, 1i64, 7i64, 4i64, 6i64, 5i64]);
+        var ref_sorted = makeList([9i64, 1i64, 5i64, 3i64, 5i64, 2i64, 8i64, 1i64, 7i64, 4i64, 6i64, 5i64]);
+        ascending!(i64)(ref_sorted);
+
+        selectNth!(i64)(xs, nth);
+        assert.eqI64(xs[nth], ref_sorted[nth], "selectNth places exact nth element");
+        for i in 0usize..nth {
+            assert.le(xs[i], xs[nth], "elements left of nth <= xs[nth]");
+        }
+        for i in(nth + 1usize)..xs.len() {
+            assert.ge(xs[i], xs[nth], "elements right of nth >= xs[nth]");
+        }
+    }
+
+    // Out-of-bounds nth is a no-op
+    var oob = makeList([3i64, 1i64, 2i64]);
+    selectNth!(i64)(oob, 10usize);
+    assertListI64(oob, [3i64, 1i64, 2i64], "selectNth oob no-op");
+
+    // Partial sort: k = 0 (no-op)
+    var p0 = makeList([5i64, 2i64, 4i64, 1i64, 3i64]);
+    partial!(i64)(p0, 0usize);
+    assertListI64(p0, [5i64, 2i64, 4i64, 1i64, 3i64], "partial k=0 no-op");
+
+    // Partial sort: k < len
+    var pk = makeList([50i64, 10i64, 40i64, 20i64, 30i64, 5i64, 15i64, 25i64]);
+    partial!(i64)(pk, 4usize);
+    assertListI64(pk[0usize..4usize], [5i64, 10i64, 15i64, 20i64], "partial top-4 sorted");
+    for i in 4usize..pk.len() {
+        assert.ge(pk[i], 20i64, "remaining elements >= kth");
+    }
+
+    // Partial sort: k >= len sorts entire slice
+    var pall = makeList([4i64, 1i64, 3i64, 2i64]);
+    partial!(i64)(pall, 10usize);
+    assertListI64(pall, [1i64, 2i64, 3i64, 4i64], "partial k>=len sorts all");
+}
+
+@test
+func testIsSortedAndIsSortedBy() {
+    let empty = List.new!(i64)();
+    assert.isTrue(isSorted!(i64)(empty), "empty is sorted");
+    assert.isTrue(isSorted!(i64)([42i64]), "single is sorted");
+    assert.isTrue(isSorted!(i64)([1i64, 2i64, 2i64, 5i64]), "non-decreasing with dups");
+    assert.isFalse(isSorted!(i64)([1i64, 3i64, 2i64]), "unsorted");
+
+    assert.isTrue(isSortedBy!(i64)([5i64, 3i64, 3i64, 1i64], func(a: in i64, b: in i64) -> Ordering { return cmpI64(b, a); }), "isSortedBy descending");
+    assert.isFalse(isSortedBy!(i64)([5i64, 2i64, 3i64], func(a: in i64, b: in i64) -> Ordering { return cmpI64(b, a); }), "isSortedBy descending false");
+}
+
+@test
+func testPartitionAndPartition3() {
+    var empty = List.new!(i64)();
+    assert.eqUsize(partition!(i64)(empty, func(x: in i64) -> bool { return x > 0i64; }), 0usize, "partition empty");
+
+    var xs = makeList([1i64, 2i64, 3i64, 4i64, 5i64, 6i64]);
+    let split = partition!(i64)(xs, func(x: in i64) -> bool { return(x % 2i64) == 0i64; });
+    assert.eqUsize(split, 3usize, "partition count of evens");
+    for i in 0usize..split { assert.eqI64(xs[i] % 2i64, 0i64, "left half even"); }
+    for i in split..xs.len() { assert.eqI64(xs[i] % 2i64, 1i64, "right half odd"); }
+
+    assert.eqUsize(partition!(i64)(xs, func(_x: in i64) -> bool { return true; }), 6usize, "partition all true");
+    assert.eqUsize(partition!(i64)(xs, func(_x: in i64) -> bool { return false; }), 0usize, "partition all false");
+
+    // partition3
+    var p3e = List.new!(i64)();
+    let(e1, e2) = partition3!(i64)(p3e, 5i64);
+    assert.eqUsize(e1, 0usize, "p3 empty lt");
+    assert.eqUsize(e2, 0usize, "p3 empty gt");
+
+    var p3 = makeList([5i64, 1i64, 9i64, 5i64, 3i64, 7i64, 5i64, 2i64, 8i64]);
+    let(lt, gt) = partition3!(i64)(p3, 5i64);
+    assert.eqUsize(lt, 3usize, "p3 lt count");
+    assert.eqUsize(gt, 6usize, "p3 gt boundary");
+    for i in 0usize..lt { assert.lt(p3[i], 5i64, "p3 < pivot"); }
+    for i in lt..gt { assert.eqI64(p3[i], 5i64, "p3 == pivot"); }
+    for i in gt..p3.len() { assert.gt(p3[i], 5i64, "p3 > pivot"); }
+
+    // Pivot absent
+    var p3a = makeList([10i64, 1i64, 20i64, 2i64]);
+    let(lt2, gt2) = partition3!(i64)(p3a, 5i64);
+    assert.eqUsize(lt2, 2usize, "p3 absent lt");
+    assert.eqUsize(gt2, 2usize, "p3 absent gt");
+}
+
+@test
+func testNextAndPrevPermutation() {
+    var empty = List.new!(i64)();
+    assert.isFalse(nextPermutation!(i64)(empty), "nextPerm empty");
+    assert.isFalse(prevPermutation!(i64)(empty), "prevPerm empty");
+
+    var single = makeList([1i64]);
+    assert.isFalse(nextPermutation!(i64)(single), "nextPerm single");
+    assert.isFalse(prevPermutation!(i64)(single), "prevPerm single");
+
+    // Exhaust all 3! = 6 permutations forward
+    var p = makeList([1i64, 2i64, 3i64]);
+    var count: usize = 1usize;
+    while nextPermutation!(i64)(p) {
+        count += 1usize;
+    }
+    assert.eqUsize(count, 6usize, "3! = 6 permutations forward");
+    // Wraps around back to [1, 2, 3]
+    assertListI64(p, [1i64, 2i64, 3i64], "nextPerm wraps to smallest");
+
+    // Calling prevPermutation on smallest wraps to greatest and returns false
+    assert.isFalse(prevPermutation!(i64)(p), "prevPerm on smallest returns false");
+    assertListI64(p, [3i64, 2i64, 1i64], "prevPerm wraps to greatest");
+
+    // Exhaust all 6 permutations backward
+    var back_count: usize = 1usize;
+    while prevPermutation!(i64)(p) {
+        back_count += 1usize;
+    }
+    assert.eqUsize(back_count, 6usize, "3! = 6 permutations backward");
+    assertListI64(p, [3i64, 2i64, 1i64], "prevPerm wraps back to greatest");
+
+    // Duplicates: [1, 1, 2] has 3 unique permutations
+    var dup = makeList([1i64, 1i64, 2i64]);
+    assert.isTrue(nextPermutation!(i64)(dup), "dup perm 1");
+    assertListI64(dup, [1i64, 2i64, 1i64], "dup -> [1,2,1]");
+    assert.isTrue(nextPermutation!(i64)(dup), "dup perm 2");
+    assertListI64(dup, [2i64, 1i64, 1i64], "dup -> [2,1,1]");
+    assert.isFalse(nextPermutation!(i64)(dup), "dup wrap");
+    assertListI64(dup, [1i64, 1i64, 2i64], "dup wrapped");
+}
+
+@test
+func testSortOwnedStringsAndLowCardinality() {
+    // Exercise move-only String elements across sorting networks, ninther pivots, and Lomuto partitions
+    var strs = List.withCap!(String)(200usize);
+    var seed: u64 = 987654321u64;
+    for i in 0usize..200usize {
+        seed = nextLcg(seed);
+        var s = String.from("item-");
+        s.push(cast!(char)(cast!(u8)(65u64 + ((seed >> 16u64) % 26u64))));
+        s.push(cast!(char)(cast!(u8)(97u64 + ((seed >> 24u64) % 26u64))));
+        s.push(cast!(char)(cast!(u8)(48usize + (i % 10usize))));
+        strs.push(s);
+    }
+    ascending!(String)(strs);
+    assert.isTrue(isSorted!(String)(strs), "owned strings sorted ascending");
+    descending!(String)(strs);
+    for i in 1usize..strs.len() {
+        assert.isFalse(strs[i - 1usize].cmp(strs[i]).isLess(), "owned strings sorted descending");
+    }
+
+    // Low-cardinality (3 distinct values across 500 elements) stresses partitionLeftOrd
+    var low = List.withCap!(i64)(500usize);
+    var sum_before: i64 = 0i64;
+    for _ in 0usize..500usize {
+        seed = nextLcg(seed);
+        let v = cast!(i64)(seed % 3u64);
+        low.push(v);
+        sum_before += v;
+    }
+    ascending!(i64)(low);
+    assert.isTrue(isSorted!(i64)(low), "low-cardinality sorted");
+    var sum_after: i64 = 0i64;
+    for i in 0usize..low.len() { sum_after += low[i]; }
+    assert.eqI64(sum_after, sum_before, "low-cardinality sum preserved");
+
+    // Sawtooth pattern across 300 elements
+    var saw = List.withCap!(i64)(300usize);
+    for i in 0usize..300usize {
+        saw.push(cast!(i64)(i % 17usize));
+    }
+    ascending!(i64)(saw);
+    assert.isTrue(isSorted!(i64)(saw), "sawtooth sorted");
+}

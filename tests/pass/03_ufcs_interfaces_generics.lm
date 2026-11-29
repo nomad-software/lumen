@@ -1,0 +1,54 @@
+// EXPECT_STDOUT: 25 36 61 77
+import std.io;
+
+type Units = i32;
+
+interface Area {
+    func area(self: in Self) -> Units;
+}
+
+struct Square: Area {
+    side: Units,
+}
+
+func area(self: in Square) -> Units {
+    return self.side * self.side;
+}
+
+struct Rect {
+    w: Units,
+    h: Units,
+}
+
+func area(self: in Rect) -> Units {
+    return self.w * self.h;
+}
+
+impl Area for Rect;
+
+func compute!(T: Area)(shape: in T) -> Units {
+    return shape.area();
+}
+
+struct Pair!(A, B) {
+    a: A,
+    b: B,
+}
+
+func swapPair!(A, B)(p: own Pair!(A, B)) -> Pair!(B, A) {
+    let Pair { a, b } = p;
+    return Pair!(B, A) { a: b, b: a };
+}
+
+func main() -> i32 {
+    let s = Square { side: 5 };
+    let r = Rect { w: 4, h: 9 };
+    let a1 = compute(s);
+    let a2 = compute(r);
+
+    let p = Pair!(i32, i32) { a: 10, b: 77 };
+    let p2 = swapPair(p);
+
+    io.printf("%d %d %d %d\n", a1, a2, a1 + a2, p2.a);
+    return 0;
+}

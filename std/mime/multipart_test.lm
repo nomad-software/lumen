@@ -1,0 +1,110 @@
+// Exhaustive unit tests for std.mime.multipart.
+
+import std.testing.assert;
+
+@test
+func test_writer_and_parse_roundtrip_fields_and_binary_files() {
+    let boundary = "----LumenBoundary98765";
+    var w = writerNew(boundary);
+    w.writeField("username", "alice");
+    w.writeField("bio", "hello\r\nworld — café 🚀");
+    w.writeField("empty_field", "");
+
+    // Binary file containing null bytes, CRLF, and 0xFF
+    var bin = List.new!(u8)();
+    bin.push(0x00u8);
+    bin.push(0x89u8);
+    bin.push(0x50u8);
+    bin.push(0x4Eu8);
+    bin.push(0x0Du8);
+    bin.push(0x0Au8);
+    bin.push(0xFFu8);
+    bin.push(0x00u8);
+    w.writeFile("avatar", "pic.png", "image/png", bin);
+
+    let empty_file: [0]u8 = [];
+    w.writeFile("empty_upload", "empty.bin", "application/octet-stream", empty_file);
+
+    let body = w.finish();
+    let parts = assert.isOk(parseParts(body, boundary), "parseParts round-trip");
+    assert.eqUsize(parts.len(), 5usize, "5 parts parsed");
+
+    parts.withRef(0usize, func(p: in Part) {
+        assert.eqStr(p.name, "username", "p0 name");
+        assert.eqStr(p.filename, "", "p0 no filename");
+        assert.eqStr(p.content_type, "", "p0 no content_type");
+        assert.eqStr(String.fromUtf8(p.body).orPanic("utf8"), "alice", "p0 body");
+    });
+    parts.withRef(1usize, func(p: in Part) {
+        assert.eqStr(p.name, "bio", "p1 name");
+        assert.eqStr(String.fromUtf8(p.body).orPanic("utf8"), "hello\r\nworld — café 🚀", "p1 UTF-8 multiline body");
+    });
+    parts.withRef(2usize, func(p: in Part) {
+        assert.eqStr(p.name, "empty_field", "p2 name");
+        assert.eqUsize(p.body.len(), 0usize, "p2 empty body");
+    });
+    parts.withRef(3usize, func(p: in Part) {
+        assert.eqStr(p.name, "avatar", "p3 name");
+        assert.eqStr(p.filename, "pic.png", "p3 filename");
+        assert.eqStr(p.content_type, "image/png", "p3 content_type");
+        assert.eqBytes(p.body, bin, "p3 binary bytes intact");
+    });
+    parts.withRef(4usize, func(p: in Part) {
+        assert.eqStr(p.name, "empty_upload", "p4 name");
+        assert.eqStr(p.filename, "empty.bin", "p4 filename");
+        assert.eqStr(p.content_type, "application/octet-stream", "p4 content_type");
+        assert.eqUsize(p.body.len(), 0usize, "p4 empty file body");
+    });
+}
+
+@test
+func test_empty_writer_and_no_boundary_in_body() {
+    let w = writerNew("B_EMPTY");
+    let body = w.finish();
+    let parts = assert.isOk(parseParts(body, "B_EMPTY"), "empty multipart");
+    assert.eqUsize(parts.len(), 0usize, "0 parts");
+
+    // Body without any matching boundary returns empty list
+    let parts2 = assert.isOk(parseParts("just some text".bytes(), "OTHER"), "no boundary found");
+    assert.eqUsize(parts2.len(), 0usize, "0 parts when boundary absent");
+}
+
+@test
+func test_lf_endings_preamble_and_filename_before_name() {
+    // Also exercises case-insensitive headers and filename appearing before name
+    let raw = "preamble ignored\n--BND\ncontent-disposition: form-data; filename=\"doc.txt\"; name=\"upload\"\ncontent-type: text/plain\n\nhello lf\n--BND--\n";
+    let parts = assert.isOk(parseParts(raw.bytes(), "BND"), "parse LF multipart");
+    assert.eqUsize(parts.len(), 1usize, "1 part");
+    parts.withRef(0usize, func(p: in Part) {
+        assert.eqStr(p.name, "upload", "name extracted even after filename");
+        assert.eqStr(p.filename, "doc.txt", "filename extracted");
+        assert.eqStr(p.content_type, "text/plain", "content_type extracted");
+        assert.eqStr(String.fromUtf8(p.body).orPanic("utf8"), "hello lf", "LF body");
+    });
+}
+
+@test
+func test_parse_parts_errors() {
+    // Empty boundary
+    let e1 = assert.isErr(parseParts("--x--\r\n".bytes(), ""), "empty boundary");
+    assert.contains(e1, "empty boundary", "empty boundary msg");
+
+    // Unterminated body (no closing boundary)
+    let unterminated = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n";
+    let e2 = assert.isErr(parseParts(unterminated.bytes(), "B"), "unterminated");
+    assert.contains(e2, "unterminated", "unterminated msg");
+
+    // Malformed part headers (no blank line separating headers from body)
+    let malformed = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n--B--\r\n";
+    let e3 = assert.isErr(parseParts(malformed.bytes(), "B"), "malformed headers");
+    assert.contains(e3, "malformed", "malformed headers msg");
+
+    // Invalid UTF-8 in part headers
+    var bad_utf8 = List.new!(u8)();
+    pushStr(bad_utf8, "--B\r\n");
+    bad_utf8.push(0xFFu8);
+    bad_utf8.push(0xFEu8);
+    pushStr(bad_utf8, "\r\n\r\nbody\r\n--B--\r\n");
+    let e4 = assert.isErr(parseParts(bad_utf8, "B"), "invalid utf8 header");
+    assert.contains(e4, "utf8", "utf8 error msg");
+}

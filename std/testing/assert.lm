@@ -1,0 +1,294 @@
+// Fast-fail test assertions (panic on failure; isolated per test by `lumen test`).
+
+import std.cmp.{Eq};
+import std.fmt;
+import std.math;
+import std.time;
+import std.time.{Duration, elapsed};
+import std.testing;
+
+// Unconditionally panics with `"assertion failed: <msg>"`.
+pub func fail(msg: in str) {
+    let m = fmt.sprintf("assertion failed: %s", msg);
+    panic(m);
+}
+
+// Panics with `msg` if `cond` is `false`.
+pub func isTrue(cond: bool, msg: in str) {
+    if !cond {
+        let m = fmt.sprintf("assertion failed (expected true): %s", msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `cond` is `true`.
+pub func isFalse(cond: bool, msg: in str) {
+    if cond {
+        let m = fmt.sprintf("assertion failed (expected false): %s", msg);
+        panic(m);
+    }
+}
+
+// --- Unwrapping assertions ---
+
+// Unwraps `res` and returns its `Ok` value, or panics with `label` if it is `Err`.
+pub func isOk!(T, E)(res: own Result!(T, E), label: in str) -> T {
+    match res {
+        Ok(v) => { return v; }
+        Err(_) => {
+            let m = fmt.sprintf("assertion failed (expected Ok): %s", label);
+            panic(m);
+        }
+    }
+}
+
+// Unwraps `res` and returns its `Err` value, or panics with `label` if it is `Ok`.
+pub func isErr!(T, E)(res: own Result!(T, E), label: in str) -> E {
+    match res {
+        Ok(_) => {
+            let m = fmt.sprintf("assertion failed (expected Err): %s", label);
+            panic(m);
+        }
+        Err(e) => { return e; }
+    }
+}
+
+// Unwraps `opt` and returns its `Some` value, or panics with `label` if it is `None`.
+pub func isSome!(T)(opt: own Option!(T), label: in str) -> T {
+    match opt {
+        Some(v) => { return v; }
+        None => {
+            let m = fmt.sprintf("assertion failed (expected Some): %s", label);
+            panic(m);
+        }
+    }
+}
+
+// Asserts that `opt` is `None`, panicking with `label` if it is `Some`.
+pub func isNone!(T)(opt: own Option!(T), label: in str) {
+    if opt.isSome() {
+        let m = fmt.sprintf("assertion failed (expected None): %s", label);
+        panic(m);
+    }
+}
+
+// --- Comparisons ---
+
+// Panics with `msg` if `!a.eq(b)` for any type `T` implementing `Eq`.
+pub func eq!(T: Eq)(a: in T, b: in T, msg: in str) {
+    if !a.eq(b) {
+        let m = fmt.sprintf("assertion failed (expected equal): %s", msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `a.eq(b)` for any type `T` implementing `Eq`.
+pub func ne!(T: Eq)(a: in T, b: in T, msg: in str) {
+    if a.eq(b) {
+        let m = fmt.sprintf("assertion failed (expected not equal): %s", msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `a != b` for signed 64-bit integers.
+pub func eqI64(a: i64, b: i64, msg: in str) {
+    if a != b {
+        let m = fmt.sprintf("assertion failed (%d != %d): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `a != b` for `usize` values.
+pub func eqUsize(a: usize, b: usize, msg: in str) {
+    if a != b {
+        let m = fmt.sprintf("assertion failed (%u != %u): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if the UTF-8 string views `a` and `b` are not equal.
+pub func eqStr(a: in str, b: in str, msg: in str) {
+    if a != b {
+        let m = fmt.sprintf("assertion failed (\"%s\" != \"%s\"): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `a` or `b` is `NaN`, or if `|a - b| > eps`.
+pub func approxEq(a: f64, b: f64, eps: f64, msg: in str) {
+    if math.isNaN(a) || math.isNaN(b) || math.abs(a - b) > eps {
+        let m = fmt.sprintf("assertion failed (%f != %f within %f): %s", a, b, eps, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `!(a < b)`.
+pub func lt(a: i64, b: i64, msg: in str) {
+    if !(a < b) {
+        let m = fmt.sprintf("assertion failed (expected %d < %d): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `!(a <= b)`.
+pub func le(a: i64, b: i64, msg: in str) {
+    if !(a <= b) {
+        let m = fmt.sprintf("assertion failed (expected %d <= %d): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `!(a > b)`.
+pub func gt(a: i64, b: i64, msg: in str) {
+    if !(a > b) {
+        let m = fmt.sprintf("assertion failed (expected %d > %d): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `!(a >= b)`.
+pub func ge(a: i64, b: i64, msg: in str) {
+    if !(a >= b) {
+        let m = fmt.sprintf("assertion failed (expected %d >= %d): %s", a, b, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `v` is outside the inclusive interval `[lo, hi]`.
+pub func inRange(v: i64, lo: i64, hi: i64, msg: in str) {
+    if v < lo || v > hi {
+        let m = fmt.sprintf("assertion failed (%d not in [%d, %d]): %s", v, lo, hi, msg);
+        panic(m);
+    }
+}
+
+// --- Text & slice assertions ---
+func containsBytes(hay: in [u8], needle: in [u8]) -> bool {
+    if needle.len() == 0usize { return true; }
+    if needle.len() > hay.len() { return false; }
+    let limit = hay.len() - needle.len() + 1usize;
+    for i in 0usize..limit {
+        var ok = true;
+        for j in 0usize..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+func startsWithBytes(hay: in [u8], pre: in [u8]) -> bool {
+    if pre.len() > hay.len() { return false; }
+    for i in 0usize..pre.len() {
+        if hay[i] != pre[i] { return false; }
+    }
+    return true;
+}
+
+func endsWithBytes(hay: in [u8], suf: in [u8]) -> bool {
+    if suf.len() > hay.len() { return false; }
+    let off = hay.len() - suf.len();
+    for i in 0usize..suf.len() {
+        if hay[off + i] != suf[i] { return false; }
+    }
+    return true;
+}
+
+// Panics with `msg` if `hay` does not contain the substring `needle`.
+pub func contains(hay: in str, needle: in str, msg: in str) {
+    if !containsBytes(hay.bytes(), needle.bytes()) {
+        let m = fmt.sprintf("assertion failed (\"%s\" does not contain \"%s\"): %s", hay, needle, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `hay` contains the substring `needle`.
+pub func notContains(hay: in str, needle: in str, msg: in str) {
+    if containsBytes(hay.bytes(), needle.bytes()) {
+        let m = fmt.sprintf("assertion failed (\"%s\" unexpectedly contains \"%s\"): %s", hay, needle, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `hay` does not start with the prefix `pre`.
+pub func startsWith(hay: in str, pre: in str, msg: in str) {
+    if !startsWithBytes(hay.bytes(), pre.bytes()) {
+        let m = fmt.sprintf("assertion failed (\"%s\" does not start with \"%s\"): %s", hay, pre, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `hay` does not end with the suffix `suf`.
+pub func endsWith(hay: in str, suf: in str, msg: in str) {
+    if !endsWithBytes(hay.bytes(), suf.bytes()) {
+        let m = fmt.sprintf("assertion failed (\"%s\" does not end with \"%s\"): %s", hay, suf, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if byte slices `a` and `b` differ in length or at any byte index.
+pub func eqBytes(a: in [u8], b: in [u8], msg: in str) {
+    if a.len() != b.len() {
+        let m = fmt.sprintf("assertion failed (byte slice length %u != %u): %s", a.len(), b.len(), msg);
+        panic(m);
+    }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] {
+            let m = fmt.sprintf("assertion failed (byte mismatch at index %u): %s", i, msg);
+            panic(m);
+        }
+    }
+}
+
+// Panics with `msg` if slices `a` and `b` differ in length or at any element using `Eq`.
+pub func eqSlice!(T: Eq)(a: in [T], b: in [T], msg: in str) {
+    if a.len() != b.len() {
+        let m = fmt.sprintf("assertion failed (slice length %u != %u): %s", a.len(), b.len(), msg);
+        panic(m);
+    }
+    for i in 0usize..a.len() {
+        if !a[i].eq(b[i]) {
+            let m = fmt.sprintf("assertion failed (slice element mismatch at index %u): %s", i, msg);
+            panic(m);
+        }
+    }
+}
+
+// Panics with `msg` if `s` is not empty.
+pub func isEmpty(s: in str, msg: in str) {
+    if s.len() != 0usize {
+        let m = fmt.sprintf("assertion failed (expected empty string, got \"%s\"): %s", s, msg);
+        panic(m);
+    }
+}
+
+// Panics with `msg` if `s` is empty.
+pub func notEmpty(s: in str, msg: in str) {
+    if s.len() == 0usize {
+        let m = fmt.sprintf("assertion failed (expected non-empty string): %s", msg);
+        panic(m);
+    }
+}
+
+// --- Panic & polling assertions ---
+
+// Runs `f` in an isolated child via `std.testing.expectTrap` and panics with `msg` if `f` does not panic/trap.
+pub func panics(f: inout func(), msg: in str) {
+    if !testing.expectTrap(f) {
+        let m = fmt.sprintf("assertion failed (expected panic/trap): %s", msg);
+        panic(m);
+    }
+}
+
+// Polls `cond()` every `interval` until it returns `true`, or panics with `msg` once `timeout` elapses.
+pub func eventually(timeout: Duration, interval: Duration, cond: inout func() -> bool, msg: in str) {
+    let start = time.now();
+    while true {
+        if cond() { return; }
+        if start.elapsed().nanos >= timeout.nanos {
+            let m = fmt.sprintf("assertion failed (condition not met before timeout): %s", msg);
+            panic(m);
+        }
+        time.sleep(interval);
+    }
+}

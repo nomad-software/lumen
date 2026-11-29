@@ -1,0 +1,5 @@
+// EXPECT_ERROR: unsafe
+func f(p: *const i32) {
+    let _ = p.offset(1isize);
+}
+func main() {}

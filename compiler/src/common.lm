@@ -1,0 +1,244 @@
+// Core compiler data structures: Span, StrPool (interner), SourceMgr, DiagList.
+
+import std.io;
+import std.fmt;
+import std.fs;
+
+pub func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+pub type StrId = i32;
+
+pub struct Span {
+    pub file_id: i32,
+    pub offset: i32,
+    pub len: i32,
+    pub line: i32,
+    pub col: i32,
+}
+
+pub func spanZero() -> Span {
+    return Span { file_id: 0, offset: 0, len: 0, line: 0, col: 0 };
+}
+
+// =========================================================================
+// String pool (interned strings referenced by Copy StrId = i32)
+// =========================================================================
+
+pub struct StrPool {
+    pub items: List!(String),
+    pub hashes: List!(u64),
+}
+
+pub func strPoolNew() -> StrPool {
+    var p = StrPool {
+        items: List.new!(String)(),
+        hashes: List.new!(u64)(),
+    };
+    // StrId 0 is always the empty string ""
+    p.items.push(String.new());
+    p.hashes.push(hashStr(""));
+    return p;
+}
+
+func hashBytes(bs: in [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64;
+    for i in 0usize..bs.len() {
+        h = (h ^ cast!(u64)(bs[i])) *% 1099511628211u64;
+    }
+    if h == 0u64 {
+        return 1u64;
+    }
+    return h;
+}
+
+pub func hashStr(s: in str) -> u64 {
+    return hashBytes(s.bytes());
+}
+
+pub func intern(pool: inout StrPool, s: in str) -> StrId {
+    let h = hashStr(s);
+    let n = pool.items.len();
+    for i in 0usize..n {
+        if pool.hashes[i] == h {
+            var matched = false;
+            pool.items.withRef(i, func(existing: in String) {
+                if strEq(existing, s) {
+                    matched = true;
+                }
+            });
+            if matched {
+                return cast!(i32)(i);
+            }
+        }
+    }
+    let id = cast!(i32)(n);
+    pool.items.push(String.from(s));
+    pool.hashes.push(h);
+    return id;
+}
+
+// Store a non-interned string (for arbitrary string literals that may contain NULs)
+pub func storeRawStr(pool: inout StrPool, s: own String) -> StrId {
+    let h = hashStr(s);
+    let id = cast!(i32)(pool.items.len());
+    pool.items.push(s);
+    pool.hashes.push(h);
+    return id;
+}
+
+pub func strPushTo(pool: in StrPool, id: StrId, dst: inout String) {
+    if id < 0 {
+        return;
+    }
+    pool.items.withRef(cast!(usize)(id), func(s: in String) {
+        dst.pushStr(s);
+    });
+}
+
+pub func strClone(pool: in StrPool, id: StrId) -> String {
+    var out = String.new();
+    strPushTo(pool, id, out);
+    return out;
+}
+
+pub func strIs(pool: in StrPool, id: StrId, lit: in str) -> bool {
+    if id < 0 {
+        return false;
+    }
+    var eq = false;
+    pool.items.withRef(cast!(usize)(id), func(s: in String) {
+        if strEq(s, lit) {
+            eq = true;
+        }
+    });
+    return eq;
+}
+
+pub func strLen(pool: in StrPool, id: StrId) -> usize {
+    if id < 0 {
+        return 0usize;
+    }
+    var n: usize = 0usize;
+    pool.items.withRef(cast!(usize)(id), func(s: in String) {
+        n = s.len();
+    });
+    return n;
+}
+
+// =========================================================================
+// Source file manager
+// =========================================================================
+
+pub struct SourceMgr {
+    pub paths: List!(String),
+    pub contents: List!(String),
+}
+
+pub func srcMgrNew() -> SourceMgr {
+    return SourceMgr {
+        paths: List.new!(String)(),
+        contents: List.new!(String)(),
+    };
+}
+
+pub func srcMgrLoad(sm: inout SourceMgr, path: in str) -> i32 {
+    for i in 0usize..sm.paths.len() {
+        var same = false;
+        sm.paths.withRef(i, func(p: in String) {
+            if strEq(p, path) {
+                same = true;
+            }
+        });
+        if same {
+            return cast!(i32)(i);
+        }
+    }
+    match fs.readToString(path) {
+        Ok(content) => {
+            let id = cast!(i32)(sm.paths.len());
+            sm.paths.push(String.from(path));
+            sm.contents.push(content);
+            return id;
+        }
+        Err(_) => {
+            return -1;
+        }
+    }
+}
+
+pub func srcMgrAddMemory(sm: inout SourceMgr, path: in str, content: in str) -> i32 {
+    for i in 0usize..sm.paths.len() {
+        var same = false;
+        sm.paths.withRef(i, func(p: in String) {
+            if strEq(p, path) { same = true; }
+        });
+        if same {
+            let _ = sm.contents.replace(i, String.from(content));
+            return cast!(i32)(i);
+        }
+    }
+    let id = cast!(i32)(sm.paths.len());
+    sm.paths.push(String.from(path));
+    sm.contents.push(String.from(content));
+    return id;
+}
+
+// =========================================================================
+// Diagnostics
+// =========================================================================
+
+pub struct Diag {
+    pub span: Span,
+    pub msg_id: StrId,
+}
+
+pub struct DiagList {
+    pub items: List!(Diag),
+    pub error_count: i32,
+}
+
+pub func diagListNew() -> DiagList {
+    return DiagList {
+        items: List.new!(Diag)(),
+        error_count: 0,
+    };
+}
+
+pub func diagError(dl: inout DiagList, pool: inout StrPool, sp: Span, msg: in str) {
+    let mid = storeRawStr(pool, String.from(msg));
+    dl.items.push(Diag { span: sp, msg_id: mid });
+    dl.error_count += 1;
+}
+
+pub func diagPrintAll(dl: in DiagList, sm: in SourceMgr, pool: in StrPool) {
+    for i in 0usize..dl.items.len() {
+        let d = dl.items[i];
+        var path = String.from("<unknown>");
+        if d.span.file_id >= 0 && cast!(usize)(d.span.file_id) < sm.paths.len() {
+            sm.paths.withRef(cast!(usize)(d.span.file_id), func(p: in String) {
+                path = p.clone();
+            });
+        }
+        let msg = strClone(pool, d.msg_id);
+        if d.span.line > 0 {
+            io.eprintf("%s:%d:%d: error: %s\n", path, d.span.line, d.span.col, msg);
+        } else {
+            io.eprintf("%s: error: %s\n", path, msg);
+        }
+    }
+}
+
+// =========================================================================
+// Int pool (flat Copy child list storage for AST / Types / IR)
+// =========================================================================
+
+pub struct SliceRange {
+    pub start: i32,
+    pub count: i32,
+}
+
+pub func emptyRange() -> SliceRange {
+    return SliceRange { start: 0, count: 0 };
+}

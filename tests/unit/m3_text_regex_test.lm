@@ -1,0 +1,133 @@
+import std.testing.assert;
+import std.strings;
+import std.strings.{writeStr, writeChar, toString, clear};
+import std.bytes;
+import std.bytes.{writeBytes, writeByte, readBytes, readByte, remaining, reset, truncate, intoList};
+import std.unicode;
+import std.fmt.table;
+import std.fmt.table.{addRow2, addRow3, render};
+import std.html;
+import std.regex;
+import std.regex.{isMatch, find, captures, findAll, replace, replaceAll, split, group};
+
+@test
+func testStrings() {
+    assert.isTrue(strings.contains("hello world", "world"), "contains");
+    assert.isTrue(strings.containsByte("abc", 98u8), "containsByte");
+    assert.eqUsize(strings.count("banana", "an"), 2usize, "count");
+    assert.eqUsize(strings.find("banana", "na").orPanic("find"), 2usize, "find");
+    assert.eqUsize(strings.findLast("banana", "na").orPanic("findLast"), 4usize, "findLast");
+    assert.isTrue(strings.startsWith("lumen", "lum"), "startsWith");
+    assert.isTrue(strings.endsWith("lumen", "men"), "endsWith");
+    assert.isTrue(strings.equalIgnoreAsciiCase("LuMeN", "lumen"), "eqIgnoreCase");
+
+    var lhs = String.new();
+    var rhs = String.new();
+    let ok = strings.splitOnce("key=val=2", "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    });
+    assert.isTrue(ok, "splitOnce ok");
+    assert.eqStr(lhs, "key", "splitOnce lhs");
+    assert.eqStr(rhs, "val=2", "splitOnce rhs");
+
+    assert.eqStr(strings.trim("  hi \t\n"), "hi", "trim");
+    let parts = strings.split("a,b,c", ",");
+    assert.eqUsize(parts.len(), 3usize, "split len");
+    assert.eqStr(strings.join(parts, "-"), "a-b-c", "join");
+    assert.eqStr(strings.replace("foo foo", "foo", "bar"), "bar foo", "replace");
+    assert.eqStr(strings.replaceAll("foo foo", "foo", "bar"), "bar bar", "replaceAll");
+    assert.eqStr(strings.repeat("ab", 3usize), "ababab", "repeat");
+    assert.eqStr(strings.padStart("42", 5usize, '0'), "00042", "padStart");
+    assert.eqStr(strings.toAsciiUpper("abc"), "ABC", "toAsciiUpper");
+    assert.eqStr(strings.toAsciiLower("XYZ"), "xyz", "toAsciiLower");
+
+    var sb = strings.stringBuilderNew();
+    sb.writeStr("hello ");
+    sb.writeChar('!');
+    assert.eqStr(sb.toString(), "hello !", "StringBuilder");
+}
+
+@test
+func testBytesAndBuffer() {
+    let a: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let b: [2]u8 = [2u8, 3u8];
+    assert.isTrue(bytes.contains(a, b), "bytes contains");
+    assert.eqUsize(bytes.find(a, b).orPanic("find"), 1usize, "bytes find");
+    assert.isTrue(bytes.startsWith(a, a[0usize..2usize]), "bytes startsWith");
+    assert.isTrue(bytes.endsWith(a, a[2usize..4usize]), "bytes endsWith");
+
+    var bb = bytes.byteBufferNew();
+    bb.writeBytes(a);
+    bb.writeByte(5u8);
+    assert.eqUsize(bb.remaining(), 5usize, "bb remaining");
+    var tmp: [2]u8 = [0u8, 0u8];
+    let n = bb.readBytes(tmp);
+    assert.eqUsize(n, 2usize, "readBytes n");
+    assert.eqUsize(cast!(usize)(tmp[0usize]), 1usize, "tmp0");
+    assert.eqUsize(cast!(usize)(bb.readByte().orPanic("rb")), 3usize, "rb");
+    assert.eqUsize(bb.remaining(), 2usize, "bb remaining after reads");
+}
+
+@test
+func testUnicodeTableHtml() {
+    assert.isTrue(unicode.isUpper('A'), "upper A");
+    assert.isTrue(unicode.isLower('z'), "lower z");
+    assert.isTrue(unicode.isDigit('7'), "digit 7");
+    assert.isTrue(unicode.toLower('A') == 'a', "toLower A");
+    assert.isTrue(unicode.toUpper('a') == 'A', "toUpper a");
+    let gb = unicode.graphemeBreaks("a\r\nb");
+    // "a", "\r\n", "b" => boundaries [0, 1, 3, 4]
+    assert.eqUsize(gb.len(), 4usize, "CRLF is one grapheme");
+
+    var tw = table.tableWriterNew();
+    tw.addRow2("Name", "Val");
+    tw.addRow2("a", "1");
+    tw.addRow2("longer", "22");
+    let rendered = tw.render();
+    assert.isTrue(strings.contains(rendered, "Name    Val\n"), "table padded col 1");
+
+    let esc = html.escape("<a href=\"x\">&'</a>");
+    assert.eqStr(esc, "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;", "html escape");
+    assert.eqStr(html.unescape(esc), "<a href=\"x\">&'</a>", "html unescape roundtrip");
+    assert.eqStr(html.unescape("&#65;&#x42;"), "AB", "html numeric entities");
+}
+
+@test
+func testRegexPikeVm() {
+    let re = assert.isOk!(regex.Regex, regex.Error)(regex.compile("([a-z]+)=([0-9]+)"), "compile");
+    assert.isTrue(re.isMatch("foo=123"), "isMatch");
+    assert.isFalse(re.isMatch("123=foo"), "not match");
+    let caps = re.captures("prefix key=42 suffix").orPanic("caps");
+    let g0 = caps.group(0usize).orPanic("g0");
+    let g1 = caps.group(1usize).orPanic("g1");
+    let g2 = caps.group(2usize).orPanic("g2");
+    assert.eqUsize(g0.start, 7usize, "g0 start");
+    assert.eqUsize(g0.end, 13usize, "g0 end");
+    assert.eqUsize(g1.start, 7usize, "g1 start");
+    assert.eqUsize(g1.end, 10usize, "g1 end");
+    assert.eqUsize(g2.start, 11usize, "g2 start");
+    assert.eqUsize(g2.end, 13usize, "g2 end");
+
+    let re2 = assert.isOk!(regex.Regex, regex.Error)(regex.compile("\\d+"), "compile digits");
+    let ms = re2.findAll("a1b22c333");
+    assert.eqUsize(ms.len(), 3usize, "findAll 3");
+    assert.eqStr(re2.replace("a1b22", "X"), "aXb22", "replace one");
+    assert.eqStr(re2.replaceAll("a1b22c333", "X"), "aXbXcX", "replaceAll");
+
+    let sep = assert.isOk!(regex.Regex, regex.Error)(regex.compile(",\\s*"), "compile sep");
+    let sp = sep.split("one, two,   three");
+    assert.eqUsize(sp.len(), 3usize, "split len");
+    assert.eqStr(sp[2usize], "three", "split[2]");
+
+    // Anchors and alternation
+    let anc = assert.isOk!(regex.Regex, regex.Error)(regex.compile("^(cat|dog)$"), "compile alt");
+    assert.isTrue(anc.isMatch("cat"), "alt cat");
+    assert.isTrue(anc.isMatch("dog"), "alt dog");
+    assert.isFalse(anc.isMatch("catalog"), "anchored rejects catalog");
+
+    // ReDoS pathological pattern (a?){25}a{25} must finish instantaneously in linear time!
+    let redos = assert.isOk!(regex.Regex, regex.Error)(regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa"), "redos");
+    assert.isTrue(redos.isMatch("aaaaaaaaaaaaaaaaaaaa"), "redos linear match");
+    assert.isFalse(redos.isMatch("aaaaaaaaaaaaaaaaaaa"), "redos linear non-match");
+}

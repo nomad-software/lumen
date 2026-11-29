@@ -1,0 +1,268 @@
+// Exhaustive unit tests for std.hash.
+
+import std.testing.assert;
+
+func hashValue64!(T: Hash, H: Hasher + Hasher64)(val: in T, h: inout H) -> u64 {
+    h.reset();
+    val.hash!(H)(h);
+    return h.finish();
+}
+
+func runXxHash64StreamingChecks(mb: in [u8]) {
+    var h1 = xxHash64New(42u64);
+    h1.write(mb);
+    let expected = h1.finish();
+
+    // Feed in uneven chunks crossing the 32-byte stripe boundary multiple times
+    var h2 = xxHash64New(42u64);
+    h2.write(mb[0usize..5usize]);
+    h2.write(mb[5usize..19usize]);
+    h2.write(mb[19usize..40usize]);
+    h2.write(mb[40usize..73usize]);
+    h2.write(mb[73usize..mb.len()]);
+    assert.isTrue(h2.finish() == expected, "xxh64 chunked == oneshot");
+
+    // Byte-by-byte streaming
+    var h3 = xxHash64New(42u64);
+    for i in 0usize..mb.len() {
+        h3.write(mb[i..(i + 1usize)]);
+    }
+    assert.isTrue(h3.finish() == expected, "xxh64 byte-by-byte == oneshot");
+
+    // Reset preserves seed
+    h2.reset();
+    h2.write(mb);
+    assert.isTrue(h2.finish() == expected, "xxh64 reset preserves seed");
+
+    // Exercise exact lengths 1, 4, 7, 8, 12, 15, 31, 32, 33
+    let lens: [9]usize = [1usize, 4usize, 7usize, 8usize, 12usize, 15usize, 31usize, 32usize, 33usize];
+    for li in 0usize..9usize {
+        let n = lens[li];
+        var a = xxHash64New(7u64);
+        var b = xxHash64New(7u64);
+        a.write(mb[0usize..n]);
+        for i in 0usize..n {
+            b.write(mb[i..(i + 1usize)]);
+        }
+        assert.isTrue(a.finish() == b.finish(), "xxh64 length streaming invariance");
+    }
+}
+
+func runCrc32Checks(check: in [u8]) {
+    var ieee = crc32Ieee();
+    assert.isTrue(ieee.finish() == 0u32, "crc32Ieee empty");
+    ieee.write(check);
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee 123456789");
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee finish idempotent");
+
+    ieee.reset();
+    assert.isTrue(ieee.finish() == 0u32, "crc32Ieee reset");
+    ieee.write(check[0usize..4usize]);
+    ieee.write(check[4usize..9usize]);
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee streaming");
+
+    var crc_c = crc32Castagnoli();
+    assert.isTrue(crc_c.finish() == 0u32, "crc32Castagnoli empty");
+    crc_c.write(check);
+    assert.isTrue(crc_c.finish() == 0xE3069283u32, "crc32Castagnoli 123456789");
+
+    crc_c.reset();
+    crc_c.write(check[0usize..3usize]);
+    crc_c.write(check[3usize..9usize]);
+    assert.isTrue(crc_c.finish() == 0xE3069283u32, "crc32Castagnoli streaming + reset preserves poly");
+}
+
+func runCrc64AndAdler32Checks(check: in [u8]) {
+    var c64 = crc64New();
+    assert.isTrue(c64.finish() == 0u64, "crc64 empty");
+    c64.write(check);
+    assert.isTrue(c64.finish() == 0x995DC9BBDF1939FAu64, "crc64 123456789 (CRC-64/XZ)");
+    c64.reset();
+    c64.write(check[0usize..5usize]);
+    c64.write(check[5usize..9usize]);
+    assert.isTrue(c64.finish() == 0x995DC9BBDF1939FAu64, "crc64 streaming + reset");
+
+    var ad = adler32New();
+    assert.isTrue(ad.finish() == 1u32, "adler32 empty");
+    ad.write("Wikipedia".bytes());
+    assert.isTrue(ad.finish() == 0x11E60398u32, "adler32 Wikipedia");
+
+    ad.reset();
+    assert.isTrue(ad.finish() == 1u32, "adler32 reset");
+    ad.write(check[0usize..4usize]);
+    ad.write(check[4usize..9usize]);
+    assert.isTrue(ad.finish() == 0x091E01DEu32, "adler32 123456789 streaming");
+
+    // Large buffer triggering modulo 65521 wraparound
+    var big: [6000]u8 = [255u8; 6000];
+    ad.reset();
+    ad.write(big);
+    let a_big = ad.finish();
+    assert.isTrue(a_big != 0u32 && a_big != 1u32, "adler32 large modulo wrap");
+}
+
+func runMurmur128Checks(msg: in [u8]) {
+    let (h1a, h2a) = murmurHash3_128(msg, 0u32);
+    let (h1b, h2b) = murmurHash3_128(msg, 0u32);
+    let (h1s, h2s) = murmurHash3_128(msg, 99u32);
+    assert.isTrue(h1a == h1b && h2a == h2b, "murmur3_128 deterministic");
+    assert.isTrue(h1a != h1s || h2a != h2s, "murmur3_128 seed sensitive");
+
+    // Exercise all remainder buckets: 1, 7, 8, 9, 15, 16, 17, 31, 32
+    let tail_lens: [9]usize = [1usize, 7usize, 8usize, 9usize, 15usize, 16usize, 17usize, 31usize, 32usize];
+    var prev_lo: u64 = 0u64;
+    for ti in 0usize..9usize {
+        let (lo, hi) = murmurHash3_128(msg[0usize..tail_lens[ti]], 0x12345678u32);
+        assert.isTrue(lo != prev_lo || hi != 0u64, "murmur3_128 tail bucket non-trivial");
+        prev_lo = lo;
+    }
+}
+
+@test
+func testFnv1a64VectorsAndStreaming() {
+    var h = fnv1a64New();
+    assert.isTrue(h.finish() == 0xCBF29CE484222325u64, "fnv1a64 empty");
+
+    h.write("a".bytes());
+    assert.isTrue(h.finish() == 0xAF63DC4C8601EC8Cu64, "fnv1a64 'a'");
+    // Non-mutating finish
+    assert.isTrue(h.finish() == 0xAF63DC4C8601EC8Cu64, "fnv1a64 finish idempotent");
+
+    h.reset();
+    assert.isTrue(h.finish() == 0xCBF29CE484222325u64, "fnv1a64 reset");
+    h.write("foobar".bytes());
+    let oneshot = h.finish();
+    assert.isTrue(oneshot == 0x85944171F73967E8u64, "fnv1a64 'foobar'");
+
+    h.reset();
+    h.write("foo".bytes());
+    h.write("".bytes());
+    h.write("bar".bytes());
+    assert.isTrue(h.finish() == oneshot, "fnv1a64 streaming == oneshot");
+}
+
+@test
+func testXxHash64VectorsAndStreaming() {
+    var h = xxHash64New(0u64);
+    assert.isTrue(h.finish() == 0xEF46DB3751D8E999u64, "xxh64 empty seed 0");
+    assert.isTrue(h.finish() == 0xEF46DB3751D8E999u64, "xxh64 finish idempotent");
+
+    // Official xxHash test vector for empty input with PRIME32_1 seed (0x9E3779B1)
+    var hs = xxHash64New(0x9E3779B1u64);
+    assert.isTrue(hs.finish() == 0xAC75FDA2929B17EFu64, "xxh64 empty prime seed");
+
+    runXxHash64StreamingChecks("The quick brown fox jumps over the lazy dog and then keeps running past 64 bytes!!".bytes());
+}
+
+@test
+func testSipHash13VectorsAndStreaming() {
+    let k0: u64 = 0x0706050403020100u64;
+    let k1: u64 = 0x0F0E0D0C0B0A0908u64;
+
+    // Official SipHash-1-3 empty vector for key 00..0f
+    var h0 = sipHash13New(k0, k1);
+    assert.isTrue(h0.finish() == 0xABAC0158050FC4DCu64, "siphash13 empty vector");
+
+    // Official 15-byte sequence 0x00..0x0e SipHash-1-3 vector
+    var seq: [15]u8 = [0u8; 15];
+    for i in 0usize..15usize {
+        seq[i] = cast!(u8)(i);
+    }
+    h0.write(seq);
+    let d15 = h0.finish();
+    assert.isTrue(d15 == 0xD320D86D2A519956u64, "siphash13 15-byte vector");
+
+    // Streaming equivalence (byte-by-byte and split across 8-byte blocks)
+    var h1 = sipHash13New(k0, k1);
+    for i in 0usize..15usize {
+        h1.write(seq[i..(i + 1usize)]);
+    }
+    assert.isTrue(h1.finish() == d15, "siphash13 byte-by-byte == oneshot");
+
+    // Reset preserves key
+    h1.reset();
+    assert.isTrue(h1.finish() == 0xABAC0158050FC4DCu64, "siphash13 reset restores empty");
+    h1.write(seq);
+    assert.isTrue(h1.finish() == d15, "siphash13 after reset matches");
+
+    // Key sensitivity
+    var h_other = sipHash13New(k0 + 1u64, k1);
+    h_other.write(seq);
+    assert.isTrue(h_other.finish() != d15, "siphash13 key sensitivity");
+}
+
+@test
+func testCrc32IeeeAndCastagnoli() {
+    runCrc32Checks("123456789".bytes());
+}
+
+@test
+func testCrc64AndAdler32() {
+    runCrc64AndAdler32Checks("123456789".bytes());
+}
+
+@test
+func testMurmurHash3And128() {
+    let empty: [0]u8 = [];
+    assert.isTrue(murmurHash3(empty, 0u32) == 0u32, "murmur3 empty seed 0");
+    assert.isTrue(murmurHash3("hello".bytes(), 0u32) == 0x248BFA47u32, "murmur3 'hello' seed 0");
+    assert.isTrue(murmurHash3("Hello, world!".bytes(), 0x9747B28Cu32) == 0x24884CBAu32, "murmur3 'Hello, world!'");
+
+    // Seed sensitivity & tail lengths 1, 2, 3, 4
+    let m1 = murmurHash3("a".bytes(), 0u32);
+    let m1s = murmurHash3("a".bytes(), 1u32);
+    assert.isTrue(m1 != m1s, "murmur3 seed sensitivity");
+    assert.isTrue(murmurHash3("ab".bytes(), 0u32) != murmurHash3("abc".bytes(), 0u32), "murmur3 tail 2 vs 3");
+    assert.isTrue(murmurHash3("abc".bytes(), 0u32) != murmurHash3("abcd".bytes(), 0u32), "murmur3 tail 3 vs 4");
+
+    // 128-bit MurmurHash3
+    let (z1, z2) = murmurHash3_128(empty, 0u32);
+    assert.isTrue(z1 == 0u64 && z2 == 0u64, "murmur3_128 empty seed 0");
+
+    runMurmur128Checks("The quick brown fox jumps over the lazy dog".bytes());
+}
+
+@test
+func testHashInterfaceConformances() {
+    var fnv = fnv1a64New();
+    var xx = xxHash64New(123u64);
+    var sip = sipHash13New(1u64, 2u64);
+    var c64 = crc64New();
+
+    // Consistency and discrimination across all 13 Hash conformances
+    assert.isTrue(hashValue64!(bool, Fnv1a64)(true, fnv) != hashValue64!(bool, Fnv1a64)(false, fnv), "Hash bool");
+    assert.isTrue(hashValue64!(char, Fnv1a64)('a', fnv) != hashValue64!(char, Fnv1a64)('b', fnv), "Hash char");
+    assert.isTrue(hashValue64!(i8, Fnv1a64)(-1i8, fnv) != hashValue64!(i8, Fnv1a64)(1i8, fnv), "Hash i8");
+    assert.isTrue(hashValue64!(i16, Fnv1a64)(-100i16, fnv) != hashValue64!(i16, Fnv1a64)(100i16, fnv), "Hash i16");
+    assert.isTrue(hashValue64!(i32, Fnv1a64)(1i32, fnv) != hashValue64!(i32, Fnv1a64)(2i32, fnv), "Hash i32");
+    assert.isTrue(hashValue64!(i64, Fnv1a64)(10i64, fnv) != hashValue64!(i64, Fnv1a64)(20i64, fnv), "Hash i64");
+    assert.isTrue(hashValue64!(isize, Fnv1a64)(-5isize, fnv) != hashValue64!(isize, Fnv1a64)(5isize, fnv), "Hash isize");
+    assert.isTrue(hashValue64!(u8, Fnv1a64)(0u8, fnv) != hashValue64!(u8, Fnv1a64)(255u8, fnv), "Hash u8");
+    assert.isTrue(hashValue64!(u16, Fnv1a64)(1u16, fnv) != hashValue64!(u16, Fnv1a64)(2u16, fnv), "Hash u16");
+    assert.isTrue(hashValue64!(u32, Fnv1a64)(1u32, fnv) != hashValue64!(u32, Fnv1a64)(2u32, fnv), "Hash u32");
+    assert.isTrue(hashValue64!(u64, Fnv1a64)(1u64, fnv) != hashValue64!(u64, Fnv1a64)(2u64, fnv), "Hash u64");
+    assert.isTrue(hashValue64!(usize, Fnv1a64)(1usize, fnv) != hashValue64!(usize, Fnv1a64)(2usize, fnv), "Hash usize");
+
+    let s1 = String.from("hello");
+    let s2 = String.from("hello");
+    let s3 = String.from("world");
+    assert.isTrue(hashValue64!(String, XxHash64)(s1, xx) == hashValue64!(String, XxHash64)(s2, xx), "Hash String eq (XxHash64)");
+    assert.isTrue(hashValue64!(String, XxHash64)(s1, xx) != hashValue64!(String, XxHash64)(s3, xx), "Hash String ne (XxHash64)");
+    assert.isTrue(hashValue64!(String, SipHash13)(s1, sip) == hashValue64!(String, SipHash13)(s2, sip), "Hash String eq (SipHash13)");
+    assert.isTrue(hashValue64!(String, Crc64)(s1, c64) == hashValue64!(String, Crc64)(s2, c64), "Hash String eq (Crc64)");
+
+    // String delimiter prevents tuple concatenation collisions: ("ab", "c") vs ("a", "bc")
+    var h_left = fnv1a64New();
+    let ab = String.from("ab");
+    let c = String.from("c");
+    ab.hash!(Fnv1a64)(h_left);
+    c.hash!(Fnv1a64)(h_left);
+
+    var h_right = fnv1a64New();
+    let a = String.from("a");
+    let bc = String.from("bc");
+    a.hash!(Fnv1a64)(h_right);
+    bc.hash!(Fnv1a64)(h_right);
+
+    assert.isTrue(h_left.finish() != h_right.finish(), "String delimiter prevents prefix collision");
+}

@@ -1,0 +1,198 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-ufcs-generics-closures
+// Spec conformance: §3.5-3.6 (Fn ptrs, closures, modes), §4.3 (UFCS all 4 rules),
+// §4.4 (Generic drop + drop order), §4.5 (Closures, nested closures, coercions),
+// §5.1-5.5 (Generic interfaces, multiple bounds, concrete & conditional impls).
+
+import std.io;
+
+// 1. Drop order verification (§4.4)
+struct DropRec {
+    id: i32,
+    log: *inout List!(i32),
+}
+
+func drop(self: inout DropRec) {
+    unsafe { (*self.log).push(self.id); }
+}
+
+struct DropHolder {
+    id: i32,
+    a: DropRec,
+    b: DropRec,
+    log: *inout List!(i32),
+}
+
+func drop(self: inout DropHolder) {
+    unsafe { (*self.log).push(self.id); }
+}
+
+// Generic struct with generic drop
+struct GenOwned!(T) {
+    val: T,
+    log: *inout List!(i32),
+    tag: i32,
+}
+
+func drop!(T)(self: inout GenOwned!(T)) {
+    unsafe { (*self.log).push(self.tag); }
+}
+
+// 2. UFCS Rule 1: field wins over method
+struct HasFnField {
+    f: func(i32) -> i32,
+    v: i32,
+}
+
+func f(self: in HasFnField) -> i32 {
+    return self.v + 100;
+}
+
+func doubleIt(x: i32) -> i32 {
+    return x * 2;
+}
+
+// 3. Concrete generic impls & conditional generic impls
+interface Tag {
+    func tag(self: in Self) -> i32;
+}
+
+struct Box!(T) {
+    v: T,
+}
+
+func tagI32(self: in Box!(i32)) -> i32 { return self.v + 1; }
+func tagF64(self: in Box!(f64)) -> i32 { return cast!(i32)(self.v) + 2; }
+// Use same name via wrapper or distinct types:
+interface Tagged {
+    func kindId(self: in Self) -> i32;
+}
+
+struct Wrap!(T) {
+    inner: T,
+}
+
+func kindId(self: in i32) -> i32 { return 10; }
+impl Tagged for i32;
+
+func kindId!(T: Tagged)(self: in Wrap!(T)) -> i32 {
+    return self.inner.kindId() + 100;
+}
+impl!(T: Tagged) Tagged for Wrap!(T);
+
+interface Plus {
+    func plus(self: in Self, n: i32) -> i32;
+}
+
+func plus(self: in i32, n: i32) -> i32 { return self + n; }
+impl Plus for i32;
+
+// Multiple bounds T: Tagged + Plus
+func combined!(T: Tagged + Plus)(x: in T) -> i32 {
+    return x.kindId() + x.plus(5);
+}
+
+// 4. Closures: coercions, nested closures, slice captures, const-correctness
+func callIn(f: in func(i32) -> i32, x: i32) -> i32 { return f(x); }
+func callInout(f: inout func(i32) -> i32, x: i32) -> i32 { return f(x); }
+func callPlain(f: func(i32) -> i32, x: i32) -> i32 { return f(x); }
+
+func nestedClosureTest(base: in i32, xs: inout [i32]) -> i32 {
+    var acc = 0;
+    let r = callInout(func(a: i32) -> i32 {
+        return callInout(func(b: i32) -> i32 {
+            acc += base + a + b;
+            xs[0usize] += 1;
+            return acc;
+        }, a + 1);
+    }, 10);
+    return r;
+}
+
+func main() -> i32 {
+    // Drop order test (§4.4):
+    // - Locals drop in reverse order
+    // - Struct drop(self) runs BEFORE fields in declaration order
+    // - Array elements drop in index order 0, 1, 2
+    var log = List.new!(i32)();
+    let lp = unsafe(__addrOfMut!(List!(i32))(log));
+    {
+        let _d1 = DropRec { id: 1, log: lp };
+        let _d2 = DropRec { id: 2, log: lp };
+        let _h = DropHolder {
+            id: 10,
+            a: DropRec { id: 11, log: lp },
+            b: DropRec { id: 12, log: lp },
+            log: lp,
+        };
+        let _arr: [3]DropRec = [
+            DropRec { id: 20, log: lp },
+            DropRec { id: 21, log: lp },
+            DropRec { id: 22, log: lp },
+        ];
+        let _g = GenOwned!(i32) { val: 5, log: lp, tag: 30 };
+        let _early = DropRec { id: 99, log: lp };
+        dispose(_early); // drops immediately!
+    }
+    // Expected order: 99 (dispose), then reverse locals:
+    // 30 (_g), 20, 21, 22 (_arr in index order), 10, 11, 12 (_h then fields a, b), 2 (_d2), 1 (_d1)
+    let exp: [10]i32 = [99, 30, 20, 21, 22, 10, 11, 12, 2, 1];
+    if log.len() != 10usize { return 1; }
+    for i in 0usize..10usize {
+        if log[i] != exp[i] { return 2; }
+    }
+
+    // Overwriting var drops old value before storing new
+    var log2 = List.new!(i32)();
+    let lp2 = unsafe(__addrOfMut!(List!(i32))(log2));
+    {
+        var r = DropRec { id: 1, log: lp2 };
+        r = DropRec { id: 2, log: lp2 };
+        let _ = r.id;
+    }
+    if log2.len() != 2usize || log2[0usize] != 1 || log2[1usize] != 2 { return 3; }
+
+    // UFCS Rule 1: field wins
+    let hf = HasFnField { f: doubleIt, v: 5 };
+    let fn_ptr = hf.f;
+    if fn_ptr(7) != 14 { return 4; }
+    if (hf.f)(7) != 14 { return 5; }
+    if f(hf) != 105 { return 6; }
+
+    // Conditional impl & multiple bounds
+    let w = Wrap!(i32) { inner: 7 };
+    if w.kindId() != 110 { return 7; }
+    if combined(7) != 22 { return 8; } // 10 + (7 + 5)
+
+    // Closure coercions: plain fn -> in func / inout func; non-capturing closure -> plain / in / inout
+    let nc: func(i32) -> i32 = func(x: i32) -> i32 { return x + 1; };
+    if callPlain(nc, 5) != 6 { return 9; }
+    if callIn(nc, 5) != 6 { return 10; }
+    if callInout(nc, 5) != 6 { return 11; }
+    if callIn(doubleIt, 5) != 10 { return 12; }
+    if callInout(doubleIt, 5) != 10 { return 13; }
+
+    // Read-only closure -> in func and inout func
+    let k = 3;
+    if callIn(func(x: i32) -> i32 { return x + k; }, 4) != 7 { return 14; }
+    if callInout(func(x: i32) -> i32 { return x + k; }, 4) != 7 { return 15; }
+
+    // Nested closures + inout slice capture + in param capture
+    var arr_s: [2]i32 = [100, 200];
+    let nr = nestedClosureTest(5, arr_s);
+    if nr != 26 || arr_s[0usize] != 101 { return 16; }
+
+    // Option.map, Result.map, Result.mapErr, List.splitAt
+    let om = Some(3).map(func(x: i32) -> i32 { return x * 4; });
+    if om.unwrapOr(0) != 12 { return 17; }
+    let rm = Ok!(i32, i32)(5).map(func(x: i32) -> i32 { return x + 1; });
+    if rm.unwrapOr(0) != 6 { return 18; }
+    let re = Err!(i32, i32)(5).mapErr(func(e: i32) -> i32 { return e * 2; });
+    match re {
+        Ok(_) => { return 19; }
+        Err(e) => { if e != 10 { return 20; } }
+    }
+
+    io.printf("ok-ufcs-generics-closures\n");
+    return 0;
+}

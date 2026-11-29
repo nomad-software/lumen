@@ -1,0 +1,16 @@
+// EXPECT_ERROR: exclusivity
+func popOne(xs: inout List!(String)) -> i32 {
+    let _ = xs.pop();
+    return 0;
+}
+
+func readStr(s: in String, n: i32) {
+    let _ = s.len();
+    let _ = n;
+}
+
+func main() {
+    var xs = List.new!(String)();
+    xs.push(String.from("hello"));
+    readStr(xs[0usize], popOne(xs));
+}

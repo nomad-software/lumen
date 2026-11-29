@@ -1,0 +1,104 @@
+// Exhaustive unit tests for std.ptr.
+
+import std.testing.assert;
+
+struct Pair {
+    x: i64,
+    y: i64,
+}
+
+@test
+func testNullAndIsNull() {
+    let p_const = null!(i64)();
+    let p_mut = nullMut!(i64)();
+    assert.isTrue(p_const.isNull(), "null isNull");
+    assert.isTrue(p_mut.isNullMut(), "nullMut isNullMut");
+
+    var v: i64 = 42i64;
+    let non_null_const = unsafe(__addrOf!(i64)(v));
+    let non_null_mut = unsafe(__addrOfMut!(i64)(v));
+    assert.isFalse(non_null_const.isNull(), "non-null const");
+    assert.isFalse(non_null_mut.isNullMut(), "non-null mut");
+}
+
+@test
+func testReadWriteAndOffset() {
+    var arr: [5]i64 = [10i64, 20i64, 30i64, 40i64, 50i64];
+    let base_mut = unsafe(__addrOfMut!(i64)(arr[0usize]));
+    let base_const = unsafe(__addrOf!(i64)(arr[0usize]));
+
+    assert.eqI64(read!(i64)(base_const), 10i64, "read index 0");
+    assert.eqI64(read!(i64)(offset!(i64)(base_const, 0isize)), 10i64, "offset 0");
+    assert.eqI64(read!(i64)(offset!(i64)(base_const, 3isize)), 40i64, "offset +3");
+
+    let p4 = offset!(i64)(base_const, 4isize);
+    assert.eqI64(read!(i64)(offset!(i64)(p4, -2isize)), 30i64, "offset negative");
+
+    let pm2 = offsetMut!(i64)(base_mut, 2isize);
+    write!(i64)(pm2, 333i64);
+    assert.eqI64(arr[2usize], 333i64, "write via offsetMut");
+
+    let pm1 = offsetMut!(i64)(pm2, -1isize);
+    write!(i64)(pm1, 222i64);
+    assert.eqI64(arr[1usize], 222i64, "write via negative offsetMut");
+
+    // Struct read/write
+    var pair = Pair { x: 1i64, y: 2i64 };
+    let pp = unsafe(__addrOfMut!(Pair)(pair));
+    write!(Pair)(pp, Pair { x: 77i64, y: 88i64 });
+    let got = read!(Pair)(unsafe(__addrOf!(Pair)(pair)));
+    assert.eqI64(got.x, 77i64, "struct read x");
+    assert.eqI64(got.y, 88i64, "struct read y");
+}
+
+@test
+func testCopyOverlappingAndZeroCount() {
+    // Overlapping forward copy: [1,2,3,4,5,6] -> copy [0..4] to [2..6] => [1,2,1,2,3,4]
+    var buf1: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
+    let src1 = unsafe(__addrOf!(i64)(buf1[0usize]));
+    let dst1 = unsafe(__addrOfMut!(i64)(buf1[2usize]));
+    copy!(i64)(src1, dst1, 4usize);
+    assert.eqI64(buf1[0usize], 1i64, "fwd 0");
+    assert.eqI64(buf1[1usize], 2i64, "fwd 1");
+    assert.eqI64(buf1[2usize], 1i64, "fwd 2");
+    assert.eqI64(buf1[3usize], 2i64, "fwd 3");
+    assert.eqI64(buf1[4usize], 3i64, "fwd 4");
+    assert.eqI64(buf1[5usize], 4i64, "fwd 5");
+
+    // Overlapping backward copy: [1,2,3,4,5,6] -> copy [2..6] to [0..4] => [3,4,5,6,5,6]
+    var buf2: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
+    let src2 = unsafe(__addrOf!(i64)(buf2[2usize]));
+    let dst2 = unsafe(__addrOfMut!(i64)(buf2[0usize]));
+    copy!(i64)(src2, dst2, 4usize);
+    assert.eqI64(buf2[0usize], 3i64, "bwd 0");
+    assert.eqI64(buf2[1usize], 4i64, "bwd 1");
+    assert.eqI64(buf2[2usize], 5i64, "bwd 2");
+    assert.eqI64(buf2[3usize], 6i64, "bwd 3");
+    assert.eqI64(buf2[4usize], 5i64, "bwd 4");
+    assert.eqI64(buf2[5usize], 6i64, "bwd 5");
+
+    // Zero-count copy is a no-op
+    copy!(i64)(src2, dst2, 0usize);
+    assert.eqI64(buf2[0usize], 3i64, "zero-count copy noop");
+}
+
+@test
+func testCopyNonOverlapping() {
+    let src: [4]u64 = [100u64, 200u64, 300u64, 400u64];
+    var dst: [4]u64 = [0u64; 4];
+    let sp = unsafe(__addrOf!(u64)(src[0usize]));
+    let dp = unsafe(__addrOfMut!(u64)(dst[0usize]));
+
+    copyNonOverlapping!(u64)(sp, dp, 0usize);
+    assert.isTrue(dst[0usize] == 0u64, "zero-count copyNonOverlapping");
+
+    copyNonOverlapping!(u64)(sp, dp, 4usize);
+    for i in 0usize..4usize {
+        assert.isTrue(dst[i] == src[i], "copyNonOverlapping element");
+    }
+
+    let sb: [5]u8 = [10u8, 20u8, 30u8, 40u8, 50u8];
+    var db: [5]u8 = [0u8; 5];
+    copyNonOverlapping!(u8)(unsafe(__addrOf!(u8)(sb[0usize])), unsafe(__addrOfMut!(u8)(db[0usize])), 5usize);
+    assert.eqBytes(db, sb, "copyNonOverlapping bytes");
+}

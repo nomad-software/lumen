@@ -1,0 +1,116 @@
+// 05_ownership_and_borrowing.lm — Value semantics, parameter modes, drops, Alloc, Rc, and Arena.
+//
+// Lumen achieves memory safety without a GC and without lifetime annotations:
+//   1. Every value has one owner; move types transfer ownership on assignment/passing.
+//   2. References (`in T`, `inout T`) are second-class: they appear only as parameters
+//      and can never be stored in structs or returned.
+//   3. Call-site exclusivity prevents aliasing an `inout` or `own` argument.
+//
+// Run with:
+//   ./lumen run examples/05_ownership_and_borrowing.lm
+
+import std.io;
+
+// A struct with a `drop` destructor is automatically a move type (never implicitly copied).
+struct Resource {
+    id: i32,
+}
+
+func drop(self: inout Resource) {
+    io.printf("  [drop] Resource #%d released\n", self.id);
+}
+
+// `in T` borrows read-only; caller keeps ownership.
+func inspect(r: in Resource) -> i32 {
+    return r.id;
+}
+
+// `inout T` borrows mutably; caller must pass a `var`.
+func bumpId(r: inout Resource, delta: i32) {
+    r.id += delta;
+}
+
+// `own T` takes ownership; `r` is dropped when `consume` returns.
+func consume(r: own Resource) -> i32 {
+    return r.id * 10;
+}
+
+struct Pair {
+    left: i32,
+    right: i32,
+}
+
+func swapInts(a: inout i32, b: inout i32) {
+    let tmp = a;
+    a = b;
+    b = tmp;
+}
+
+func main() -> i32 {
+    // 1. Deterministic reverse (LIFO) drop order on scope exit.
+    io.printf("1. Scope drop order (LIFO):\n");
+    {
+        let a = Resource { id: 1 };
+        let b = Resource { id: 2 };
+        io.printf("  inside scope: a=#%d, b=#%d\n", inspect(a), inspect(b));
+    } // `b` (#2) drops first, then `a` (#1).
+
+    // 2. Parameter modes (`in`, `inout`, `own`) and early `dispose`.
+    io.printf("2. Parameter modes and early dispose:\n");
+    {
+        let first = Resource { id: 10 };
+        var second = Resource { id: 20 };
+        bumpId(second, 5); // second.id becomes 25
+        io.printf("  inspect(first)=%d, inspect(second)=%d\n", inspect(first), inspect(second));
+
+        // Transfer ownership into `consume` (`second` drops when `consume` returns).
+        let consumed = consume(second);
+        if consumed != 250 {
+            return 1;
+        }
+        // `dispose(x)` drops a value early without calling `drop` directly.
+        dispose(first);
+    }
+
+    // 3. Compile-time exclusivity allows disjoint struct fields in `inout` parameters.
+    var pair = Pair { left: 10, right: 20 };
+    swapInts(pair.left, pair.right);
+    if pair.left != 20 || pair.right != 10 {
+        return 2;
+    }
+    io.printf("3. Swapped pair: (%d, %d)\n", pair.left, pair.right);
+
+    // 4. Unique heap allocation (`Alloc!(T)`) and shared read-only ownership (`Rc!(T)`).
+    var boxed = Alloc.new!(i32)(40);
+    boxed.with(func(v: inout i32) {
+            v += 2;
+    });
+    let unboxed = boxed.intoInner();
+
+    let shared1 = Rc.new!(String)(String.from("shared config"));
+    let shared2 = shared1.clone();
+    var shared_len: usize = 0usize;
+    shared2.with(func(s: in String) {
+            shared_len = s.len();
+    });
+
+    // 5. Custom allocators (`Arena`): containers hold an `Allocator` handle so the arena
+    //    safely stays alive as long as any container allocated from it exists.
+    var persistent = List.new!(i32)();
+    {
+        let arena = Arena.new();
+        var scratch = List.newIn!(i32)(arena.allocator());
+        scratch.push(100);
+        scratch.push(200);
+        scratch.push(300);
+        persistent = scratch;
+    } // `arena` local leaves scope, but `persistent` keeps the backing allocator alive!
+
+    let arena_sum = persistent[0usize] + persistent[1usize] + persistent[2usize];
+    if unboxed != 42 || shared_len != 13usize || arena_sum != 600 {
+        return 3;
+    }
+
+    io.printf("4. Alloc=%d, Rc len=%u, Arena list sum=%d\n", unboxed, shared_len, arena_sum);
+    return 0;
+}

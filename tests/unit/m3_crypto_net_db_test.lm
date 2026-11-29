@@ -1,0 +1,291 @@
+import std.testing.assert;
+import std.encoding.hex;
+import std.crypto.consttime;
+import std.crypto.sha256;
+import std.crypto.sha512;
+import std.crypto.sha1;
+import std.crypto.blake3;
+import std.crypto.hmac;
+import std.crypto.hkdf;
+import std.crypto.pbkdf2;
+import std.crypto.chacha20poly1305;
+import std.crypto.aesgcm;
+import std.crypto.ed25519;
+import std.crypto.rand;
+import std.crypto.x509;
+import std.crypto.x509.{matchesHost};
+import std.crypto.tls;
+import std.crypto.tls.{sealRecord, openRecord};
+import std.uuid;
+import std.uuid.{version, format};
+import std.mime;
+import std.mime.multipart;
+import std.mime.multipart.{writeField, writeFile, finish};
+import std.net.ip;
+import std.net.ip.{isLoopback, isPrivate, contains};
+import std.net.url;
+import std.net;
+import std.net.{localPort, accept, read, writeAll, sendTo, recvFrom, close};
+import std.net.http;
+import std.net.http.{get, setStatus, setHeader, writeStr, param};
+import std.net.http.test;
+import std.net.http.test.{status, body, header};
+import std.net.ws;
+import std.db;
+import std.db.{acquire, release, idleCount};
+
+// Mock DB Conn for std.db testing
+struct MockConn {
+    id: i64,
+    closed: bool,
+}
+
+func exec(self: inout MockConn, sql: in str, params: in [db.Value]) -> Result!(db.ExecResult, db.Error) {
+    let _ = sql.len();
+    let _ = params.len();
+    if self.closed { return Err(db.Error.Closed); }
+    return Ok(db.ExecResult { rows_affected: 1u64, last_insert_id: self.id });
+}
+
+func ping(self: inout MockConn) -> Result!(void, db.Error) {
+    if self.closed { return Err(db.Error.Closed); }
+    return Ok(());
+}
+
+func close(self: inout MockConn) {
+    self.closed = true;
+}
+
+impl db.Conn for MockConn;
+
+func openMock(dsn: in str) -> Result!(MockConn, db.Error) {
+    let _ = dsn;
+    return Ok(MockConn { id: 7i64, closed: false });
+}
+
+func helloHandler(req: in http.Request, w: inout http.ResponseWriter) {
+    let who = req.param("name").unwrapOr(String.from("world"));
+    w.setStatus(200u16);
+    w.setHeader("Content-Type", "text/plain");
+    w.writeStr("hello ");
+    w.writeStr(who);
+}
+
+@test
+func testHashesMacsKdfs() {
+    // FIPS 180-4 SHA-256("abc")
+    assert.eqStr(sha256.hashHex("abc".bytes()),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+    // FIPS 180-4 SHA-512("abc")
+    assert.eqStr(sha512.hashHex("abc".bytes()),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "sha512 abc");
+    // FIPS 180-4 SHA-384("abc")
+    assert.eqStr(sha512.hash384Hex("abc".bytes()),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7", "sha384 abc");
+    // SHA-1("abc")
+    let s1 = sha1.digest("abc".bytes());
+    assert.eqStr(hex.encode(s1), "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc");
+    // BLAKE3("") official vector
+    let empty_b = List.new!(u8)();
+    assert.eqStr(blake3.hashHex(empty_b),
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "blake3 empty");
+
+    // RFC 4231 Test Case 2 HMAC-SHA256("Jefe", "what do ya want for nothing?")
+    assert.eqStr(hmac.sha256Hex("Jefe".bytes(), "what do ya want for nothing?".bytes()),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "hmac-sha256 rfc4231");
+    let tag = hmac.sha256Tag("Jefe".bytes(), "what do ya want for nothing?".bytes());
+    assert.isTrue(hmac.verifySha256("Jefe".bytes(), "what do ya want for nothing?".bytes(), tag), "hmac verify");
+
+    // RFC 5869 Test Case 1 HKDF-SHA256
+    let ikm = hex.decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b").orPanic("ikm");
+    let salt = hex.decode("000102030405060708090a0b0c").orPanic("salt");
+    let info = hex.decode("f0f1f2f3f4f5f6f7f8f9").orPanic("info");
+    var okm: [42]u8 = [0u8; 42];
+    assert.isTrue(hkdf.deriveKey(salt, ikm, info, okm), "hkdf derive");
+    assert.eqStr(hex.encode(okm),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865", "hkdf rfc5869 tc1");
+
+    // RFC 6070 PBKDF2-HMAC-SHA256 ("password", "salt", 1, 32)
+    var dk: [32]u8 = [0u8; 32];
+    pbkdf2.deriveSha256("password".bytes(), "salt".bytes(), 1u32, dk);
+    assert.eqStr(hex.encode(dk),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b", "pbkdf2 rfc6070");
+
+    // consttime zeroize + selectByte
+    assert.eqUsize(cast!(usize)(consttime.selectByte(1u8, 42u8, 99u8)), 42usize, "ct select 1");
+    assert.eqUsize(cast!(usize)(consttime.selectByte(0u8, 42u8, 99u8)), 99usize, "ct select 0");
+    var sec: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    consttime.zeroize(sec);
+    assert.eqUsize(cast!(usize)(sec[0usize] | sec[1usize] | sec[2usize] | sec[3usize]), 0usize, "zeroize");
+}
+
+@test
+func testAeadEd25519X509TlsUuid() {
+    // RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD test vector
+    let cc_key = hex.decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").orPanic("k");
+    let cc_nonce = hex.decode("070000004041424344454647").orPanic("n");
+    let cc_aad = hex.decode("50515253c0c1c2c3c4c5c6c7").orPanic("aad");
+    let cc_pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    var cc_ct = List.withCap!(u8)(cc_pt.len() + 16usize);
+    for _ in 0usize..(cc_pt.len() + 16usize) { cc_ct.push(0u8); }
+    let sealed_n = chacha20poly1305.sealInto(cc_key, cc_nonce, cc_aad, cc_pt.bytes(), cc_ct).orPanic("cc seal");
+    assert.eqUsize(sealed_n, cc_pt.len() + 16usize, "cc len");
+    // Expected tag from RFC 8439 §2.8.2
+    assert.eqStr(hex.encode(cc_ct[cc_pt.len()..sealed_n]), "1ae10b594f09e26a7e902ecbd0600691", "chacha20poly1305 rfc8439 tag");
+    var cc_dec = List.withCap!(u8)(cc_pt.len());
+    for _ in 0usize..cc_pt.len() { cc_dec.push(0u8); }
+    let dec_n = chacha20poly1305.openInto(cc_key, cc_nonce, cc_aad, cc_ct, cc_dec).orPanic("cc open");
+    assert.eqStr(String.fromUtf8(cc_dec[0usize..dec_n]).orPanic("u8"), cc_pt, "cc roundtrip");
+    // Tampering fails authentication
+    cc_ct[0usize] = cc_ct[0usize] ^ 1u8;
+    assert.isTrue(chacha20poly1305.openInto(cc_key, cc_nonce, cc_aad, cc_ct, cc_dec).isErr(), "cc tamper rejected");
+
+    // NIST SP 800-38D AES-128-GCM Test Case 1 (all-zero key, nonce, empty aad/pt)
+    let aes_key: [16]u8 = [0u8; 16];
+    let aes_nonce: [12]u8 = [0u8; 12];
+    let empty = List.new!(u8)();
+    var gcm_out: [16]u8 = [0u8; 16];
+    let _ = aesgcm.sealInto(aes_key, aes_nonce, empty, empty, gcm_out).orPanic("gcm seal");
+    assert.eqStr(hex.encode(gcm_out), "58e2fccefa7e3061367f1d57a4e7455a", "aes-128-gcm nist tc1");
+
+    // RFC 8032 §7.1 Ed25519 TEST 1 (empty message)
+    let ed_seed = hex.decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").orPanic("seed");
+    let ed_pk = ed25519.publicKeyFromSeed(ed_seed);
+    assert.eqStr(hex.encode(ed_pk), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "ed25519 rfc8032 pk");
+    let ed_sig = ed25519.sign(ed_seed, empty);
+    assert.eqStr(hex.encode(ed_sig),
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", "ed25519 rfc8032 sig");
+    assert.isTrue(ed25519.verify(ed_pk, empty, ed_sig), "ed25519 verify");
+    assert.isFalse(ed25519.verify(ed_pk, "x".bytes(), ed_sig), "ed25519 rejects wrong msg");
+
+    // X.509 self-signed Ed25519 cert + DNS wildcard matching
+    var sans = List.new!(String)();
+    sans.push(String.from("*.lumen.dev"));
+    let cert = x509.createSelfSignedEd25519(ed_seed, "lumen.dev", sans).orPanic("x509 create");
+    assert.isTrue(x509.verifyEd25519(cert, cert.public_key), "x509 self-verify");
+    assert.isTrue(cert.matchesHost("api.lumen.dev"), "x509 wildcard match");
+    assert.isFalse(cert.matchesHost("a.b.lumen.dev"), "x509 rejects multi-label wildcard");
+
+    // TLS 1.3 RecordProtector roundtrip
+    let secret = sha256.hash("tls-traffic-secret".bytes());
+    var tx = tls.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+    var rx = tls.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+    let rec = tx.sealRecord(tls.CONTENT_APP_DATA, "secret tls payload".bytes()).orPanic("tls seal");
+    let wire = tls.encodeRecord(rec).orPanic("tls enc");
+    let (rec2, used) = tls.decodeRecord(wire).orPanic("tls dec");
+    assert.eqUsize(used, wire.len(), "tls wire len");
+    let (ctype, plain) = rx.openRecord(rec2).orPanic("tls open");
+    assert.eqUsize(cast!(usize)(ctype), cast!(usize)(tls.CONTENT_APP_DATA), "tls inner type");
+    assert.eqStr(String.fromUtf8(plain).orPanic("u8"), "secret tls payload", "tls payload");
+
+    // UUID v4, v5, v7, v8 + parse/format
+    let u4 = uuid.v4().orPanic("u4");
+    assert.eqUsize(cast!(usize)(u4.version()), 4usize, "uuid v4");
+    let u4_rt = uuid.parse(u4.format()).orPanic("u4 parse");
+    assert.eqStr(u4_rt.format(), u4.format(), "uuid roundtrip");
+    let u7 = uuid.v7().orPanic("u7");
+    assert.eqUsize(cast!(usize)(u7.version()), 7usize, "uuid v7");
+    let u5 = uuid.v5(u4, "lumen".bytes());
+    assert.eqUsize(cast!(usize)(u5.version()), 5usize, "uuid v5");
+    let u8_id = uuid.v8Sha256(u4, "lumen".bytes());
+    assert.eqUsize(cast!(usize)(u8_id.version()), 8usize, "uuid v8");
+
+    // OS crypto rand
+    let r = rand.nextU64().orPanic("crand");
+    let _ = r;
+}
+
+@test
+func testMimeIpUrlHttpWsNetDb() {
+    // MIME + multipart
+    let mt = mime.fromExtension(".json").orPanic("mt");
+    assert.eqStr(mt.main_type, "application", "mime main");
+    assert.eqStr(mt.sub_type, "json", "mime sub");
+    let ct = mime.parseContentType("multipart/form-data; boundary=\"abc123\"").orPanic("ct");
+    assert.eqStr(ct.boundary, "abc123", "mime boundary");
+
+    var mw = multipart.writerNew("BOUND");
+    mw.writeField("user", "alice");
+    mw.writeFile("doc", "a.txt", "text/plain", "hello".bytes());
+    let mp_raw = mw.finish();
+    let parts = multipart.parseParts(mp_raw, "BOUND").orPanic("mp parse");
+    assert.eqUsize(parts.len(), 2usize, "mp 2 parts");
+    assert.eqStr(parts[0usize].name, "user", "mp part0");
+    assert.eqStr(parts[1usize].filename, "a.txt", "mp part1 file");
+
+    // IP + CIDR
+    let lo = ip.parse("127.0.0.1").orPanic("v4");
+    assert.isTrue(lo.isLoopback(), "v4 loopback");
+    let v6lo = ip.parse("::1").orPanic("v6");
+    assert.isTrue(v6lo.isLoopback(), "v6 loopback");
+    let priv_ip = ip.parse("192.168.1.42").orPanic("priv");
+    assert.isTrue(priv_ip.isPrivate(), "v4 private");
+    let net24 = ip.parseNet("192.168.1.0/24").orPanic("cidr");
+    assert.isTrue(net24.contains(priv_ip), "cidr contains");
+    assert.isFalse(net24.contains(lo), "cidr excludes");
+
+    // URL
+    let u = url.parse("https://example.com:8443/a/b?k=hello+world#top").orPanic("url");
+    assert.eqStr(u.scheme, "https", "url scheme");
+    assert.eqStr(u.host, "example.com", "url host");
+    assert.eqStr(u.port, "8443", "url port");
+    let qp = url.parseQuery(u.query).orPanic("query");
+    assert.eqStr(qp[0usize].value, "hello world", "url decodeQuery");
+    let res_u = url.resolve(u, "../c").orPanic("resolve");
+    assert.eqStr(res_u.path, "/a/../c", "url resolve");
+
+    // HTTP router + ResponseRecorder + chunked decoding
+    var router = http.routerNew();
+    router.get("/hello/:name", helloHandler);
+    var req = test.request("GET", "/hello/Lumen");
+    let rec = test.dispatch(router, req);
+    assert.eqUsize(cast!(usize)(rec.status()), 200usize, "http 200");
+    assert.eqStr(rec.body(), "hello Lumen", "http param body");
+    assert.eqStr(rec.header("content-type").orPanic("ct"), "text/plain", "http header case-insensitive");
+
+    let chunked = http.decodeChunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".bytes()).orPanic("chunked");
+    assert.eqStr(String.fromUtf8(chunked).orPanic("u8"), "hello world", "http chunked");
+
+    // WebSocket RFC 6455 §1.3 acceptKey vector + masked frame roundtrip
+    assert.eqStr(ws.acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "ws rfc6455 acceptKey");
+    var tf = ws.textFrame("hello ws");
+    tf.masked = true;
+    tf.mask_key = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8];
+    let wbytes = ws.encodeFrame(tf);
+    let (df, df_n) = ws.decodeFrame(wbytes).orPanic("ws dec");
+    assert.eqUsize(df_n, wbytes.len(), "ws frame len");
+    assert.eqStr(String.fromUtf8(df.payload).orPanic("u8"), "hello ws", "ws payload");
+
+    // Loopback UDP & TCP single-threaded socket test (safe in both OS and --deterministic modes!)
+    var u_srv = net.udpBind("127.0.0.1", 0u16).orPanic("udp srv");
+    let u_port = u_srv.localPort();
+    var u_cli = net.udpBind("127.0.0.1", 0u16).orPanic("udp cli");
+    let _ = u_cli.sendTo("ping-udp".bytes(), "127.0.0.1", u_port).orPanic("udp send");
+    var ubuf: [64]u8 = [0u8; 64];
+    let (un, _, _) = u_srv.recvFrom(ubuf).orPanic("udp recv");
+    assert.eqStr(String.fromUtf8(ubuf[0usize..un]).orPanic("u8"), "ping-udp", "udp loopback");
+
+    var t_srv = net.tcpBind("127.0.0.1", 0u16).orPanic("tcp srv");
+    let t_port = t_srv.localPort();
+    var t_cli = net.tcpConnect("127.0.0.1", t_port).orPanic("tcp cli");
+    var t_acc = t_srv.accept().orPanic("tcp accept");
+    t_cli.writeAll("hello-tcp".bytes()).orPanic("tcp write");
+    var tbuf: [64]u8 = [0u8; 64];
+    let tn = t_acc.read(tbuf).orPanic("tcp read");
+    assert.eqStr(String.fromUtf8(tbuf[0usize..tn]).orPanic("u8"), "hello-tcp", "tcp loopback");
+    t_cli.close();
+    t_acc.close();
+    t_srv.close();
+
+    // std.db ConnPool
+    let pool = db.connPoolNew!(MockConn)("mock://test", 2usize, openMock);
+    let c1 = pool.acquire().orPanic("acq1");
+    let c2 = pool.acquire().orPanic("acq2");
+    assert.isTrue(pool.acquire().isErr(), "pool bounded at 2");
+    pool.release(c1);
+    assert.eqUsize(pool.idleCount(), 1usize, "pool idle 1");
+    let c3 = pool.acquire().orPanic("acq3");
+    pool.release(c2);
+    pool.release(c3);
+    assert.eqUsize(pool.idleCount(), 2usize, "pool idle 2");
+}

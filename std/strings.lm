@@ -1,0 +1,478 @@
+// String inspection, zero-alloc projections, allocating transforms, and StringBuilder.
+// Byte-indexed searches operate on UTF-8 byte offsets; character padding and Unicode
+// case conversion decode UTF-8 scalar values.
+
+import std.ascii;
+import std.bytes;
+import std.utf8;
+import std.unicode;
+
+extern "C" {
+    func lm_rt_memrchr(h: *const u8, len: usize, b: u8) -> usize;
+}
+
+func bytesFind(h: in [u8], n: in [u8]) -> Option!(usize) {
+    return bytes.find(h, n);
+}
+
+func bytesFindFrom(h: in [u8], n: in [u8], start: usize) -> Option!(usize) {
+    if start > h.len() { return None; }
+    if n.len() == 0usize { return Some(start); }
+    if n.len() > h.len() - start { return None; }
+    match bytes.find(h[start..h.len()], n) {
+        Some(off) => { return Some(start + off); }
+        None => { return None; }
+    }
+}
+
+func bytesFindLast(h: in [u8], n: in [u8]) -> Option!(usize) {
+    return bytes.findLast(h, n);
+}
+
+func bytesFindByte(h: in [u8], b: u8) -> Option!(usize) {
+    return bytes.findByte(h, b);
+}
+
+func bytesFindLastByte(h: in [u8], b: u8) -> Option!(usize) {
+    if h.len() == 0usize { return None; }
+    let idx = unsafe(lm_rt_memrchr(__slicePtr!(u8)(h), h.len(), b));
+    if idx < h.len() { return Some(idx); }
+    return None;
+}
+
+func bytesStartsWith(h: in [u8], p: in [u8]) -> bool {
+    return bytes.startsWith(h, p);
+}
+
+func bytesEndsWith(h: in [u8], suf: in [u8]) -> bool {
+    return bytes.endsWith(h, suf);
+}
+
+func sliceToString(bs: in [u8]) -> String {
+    return String.fromUtf8(bs).orPanic("valid utf8");
+}
+
+func appendSlice(dst: inout String, bs: in [u8]) {
+    if bs.len() == 0usize { return; }
+    unsafe {
+        let p = __addrOf!(u8)(bs[0usize]);
+        dst.pushStr(__strFromRaw(p, bs.len()));
+    }
+}
+
+// Reports whether `pat` occurs anywhere within `s`.
+// An empty pattern is always contained in any string.
+pub func contains(s: in str, pat: in str) -> bool {
+    return bytesFind(s.bytes(), pat.bytes()).isSome();
+}
+
+// Reports whether byte `b` occurs anywhere within `s`.
+pub func containsByte(s: in str, b: u8) -> bool {
+    return bytesFindByte(s.bytes(), b).isSome();
+}
+
+func countBytes(h: in [u8], n: in [u8]) -> usize {
+    if n.len() == 0usize { return h.len() + 1usize; }
+    var c: usize = 0usize;
+    var pos: usize = 0usize;
+    while pos + n.len() <= h.len() {
+        match bytesFindFrom(h, n, pos) {
+            Some(idx) => {
+                c += 1usize;
+                pos = idx + n.len();
+            }
+            None => { break; }
+        }
+    }
+    return c;
+}
+
+// Counts the number of non-overlapping occurrences of `pat` in `s`.
+// When `pat` is empty, returns `s.len() + 1` (one before each byte plus one at the end).
+pub func count(s: in str, pat: in str) -> usize {
+    return countBytes(s.bytes(), pat.bytes());
+}
+
+// Returns the byte index of the first occurrence of `pat` in `s`, or `None` if absent.
+// Returns `Some(0)` when `pat` is empty.
+pub func find(s: in str, pat: in str) -> Option!(usize) {
+    return bytesFind(s.bytes(), pat.bytes());
+}
+
+// Returns the byte index of the last occurrence of `pat` in `s`, or `None` if absent.
+// Returns `Some(s.len())` when `pat` is empty.
+pub func findLast(s: in str, pat: in str) -> Option!(usize) {
+    return bytesFindLast(s.bytes(), pat.bytes());
+}
+
+// Returns the byte index of the first occurrence of `b` in `s`, or `None` if absent.
+pub func findByte(s: in str, b: u8) -> Option!(usize) {
+    return bytesFindByte(s.bytes(), b);
+}
+
+// Returns the byte index of the last occurrence of `b` in `s`, or `None` if absent.
+pub func findLastByte(s: in str, b: u8) -> Option!(usize) {
+    return bytesFindLastByte(s.bytes(), b);
+}
+
+// Reports whether `s` begins with the byte sequence `prefix`.
+pub func startsWith(s: in str, prefix: in str) -> bool {
+    return bytesStartsWith(s.bytes(), prefix.bytes());
+}
+
+// Reports whether `s` ends with the byte sequence `suffix`.
+pub func endsWith(s: in str, suffix: in str) -> bool {
+    return bytesEndsWith(s.bytes(), suffix.bytes());
+}
+
+// Reports whether `a` and `b` are equal under ASCII case-insensitive comparison.
+pub func equalIgnoreAsciiCase(a: in str, b: in str) -> bool {
+    return ascii.equalIgnoreCase(a, b);
+}
+
+// Zero-alloc projections
+func splitOnceBytes(bs: in [u8], sep: in [u8], f: inout func(in str, in str)) -> bool {
+    match bytesFind(bs, sep) {
+        None => { return false; }
+        Some(idx) => {
+            unsafe {
+                let p = __addrOf!(u8)(bs[0usize]);
+                let r_start = idx + sep.len();
+                if r_start < bs.len() {
+                    f(__strFromRaw(p, idx), __strFromRaw(__addrOf!(u8)(bs[r_start]), bs.len() - r_start));
+                } else {
+                    f(__strFromRaw(p, idx), "");
+                }
+            }
+            return true;
+        }
+    }
+}
+
+// Splits `s` on the first occurrence of `sep` without allocating, invoking `f(left, right)`
+// and returning `true`. Returns `false` without invoking `f` if `sep` is not found.
+pub func splitOnce(s: in str, sep: in str, f: inout func(in str, in str)) -> bool {
+    if s.len() == 0usize {
+        if sep.len() == 0usize { f("", ""); return true; }
+        return false;
+    }
+    return splitOnceBytes(s.bytes(), sep.bytes(), f);
+}
+
+func splitLastOnceBytes(bs: in [u8], sep: in [u8], f: inout func(in str, in str)) -> bool {
+    match bytesFindLast(bs, sep) {
+        None => { return false; }
+        Some(idx) => {
+            unsafe {
+                let p = __addrOf!(u8)(bs[0usize]);
+                let r_start = idx + sep.len();
+                if r_start < bs.len() {
+                    f(__strFromRaw(p, idx), __strFromRaw(__addrOf!(u8)(bs[r_start]), bs.len() - r_start));
+                } else {
+                    f(__strFromRaw(p, idx), "");
+                }
+            }
+            return true;
+        }
+    }
+}
+
+// Splits `s` on the last occurrence of `sep` without allocating, invoking `f(left, right)`
+// and returning `true`. Returns `false` without invoking `f` if `sep` is not found.
+pub func splitLastOnce(s: in str, sep: in str, f: inout func(in str, in str)) -> bool {
+    if s.len() == 0usize {
+        if sep.len() == 0usize { f("", ""); return true; }
+        return false;
+    }
+    return splitLastOnceBytes(s.bytes(), sep.bytes(), f);
+}
+
+func trimStartBytes(bs: in [u8]) -> usize {
+    var i: usize = 0usize;
+    while i < bs.len() && ascii.isSpace(bs[i]) { i += 1usize; }
+    return i;
+}
+
+func trimEndBytes(bs: in [u8]) -> usize {
+    var end = bs.len();
+    while end > 0usize && ascii.isSpace(bs[end - 1usize]) { end -= 1usize; }
+    return end;
+}
+
+// Returns byte bounds `(start, end)` for `s` with leading ASCII whitespace removed.
+pub func trimStartBounds(s: in str) -> (usize, usize) {
+    let st = trimStartBytes(s.bytes());
+    return (st, s.len());
+}
+
+// Returns byte bounds `(start, end)` for `s` with trailing ASCII whitespace removed.
+pub func trimEndBounds(s: in str) -> (usize, usize) {
+    let en = trimEndBytes(s.bytes());
+    return (0usize, en);
+}
+
+// Returns byte bounds `(start, end)` for `s` with both leading and trailing ASCII whitespace removed.
+pub func trimBounds(s: in str) -> (usize, usize) {
+    let st = trimStartBytes(s.bytes());
+    var en = trimEndBytes(s.bytes());
+    if en < st { en = st; }
+    return (st, en);
+}
+
+// Returns byte bounds `(start, end)` for `s` with `prefix` removed, or `None` if `s` does not start with `prefix`.
+pub func stripPrefixBounds(s: in str, prefix: in str) -> Option!((usize, usize)) {
+    if !startsWith(s, prefix) { return None; }
+    return Some((prefix.len(), s.len()));
+}
+
+// Returns byte bounds `(start, end)` for `s` with `suffix` removed, or `None` if `s` does not end with `suffix`.
+pub func stripSuffixBounds(s: in str, suffix: in str) -> Option!((usize, usize)) {
+    if !endsWith(s, suffix) { return None; }
+    return Some((0usize, s.len() - suffix.len()));
+}
+
+// Allocating transforms
+func sliceRangeToString(bs: in [u8], lo: usize, hi: usize) -> String {
+    return sliceToString(bs[lo..hi]);
+}
+
+// Returns a newly allocated `String` with leading and trailing ASCII whitespace removed.
+pub func trim(s: in str) -> String {
+    let (lo, hi) = trimBounds(s);
+    return sliceRangeToString(s.bytes(), lo, hi);
+}
+
+func splitBytesN(bs: in [u8], sep: in [u8], max_parts: usize) -> List!(String) {
+    var out = List.new!(String)();
+    if max_parts == 0usize { return out; }
+    if sep.len() == 0usize {
+        var i: usize = 0usize;
+        while i < bs.len() {
+            if max_parts > 0usize && out.len() + 1usize >= max_parts {
+                out.push(sliceToString(bs[i..bs.len()]));
+                return out;
+            }
+            let (_, n) = utf8.decodeChar(bs[i..bs.len()]);
+            out.push(sliceToString(bs[i..(i + n)]));
+            i += n;
+        }
+        return out;
+    }
+    var pos: usize = 0usize;
+    while true {
+        if out.len() + 1usize >= max_parts {
+            out.push(sliceToString(bs[pos..bs.len()]));
+            break;
+        }
+        match bytesFindFrom(bs, sep, pos) {
+            Some(idx) => {
+                out.push(sliceToString(bs[pos..idx]));
+                pos = idx + sep.len();
+            }
+            None => {
+                out.push(sliceToString(bs[pos..bs.len()]));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Splits `s` by `sep` into at most `n` parts.
+// Returns an empty list if `n == 0`. When `sep` is empty, splits into individual UTF-8 scalar values
+// with any remainder combined into the final part if `n` is reached.
+pub func splitN(s: in str, sep: in str, n: usize) -> List!(String) {
+    return splitBytesN(s.bytes(), sep.bytes(), n);
+}
+
+// Splits `s` on every occurrence of `sep`, returning all substrings.
+// When `sep` is empty, splits `s` into its individual UTF-8 scalar values.
+pub func split(s: in str, sep: in str) -> List!(String) {
+    return splitBytesN(s.bytes(), sep.bytes(), 18446744073709551615usize);
+}
+
+func splitLinesBytes(bs: in [u8]) -> List!(String) {
+    var out = List.new!(String)();
+    if bs.len() == 0usize { return out; }
+    var start: usize = 0usize;
+    var i: usize = 0usize;
+    while i < bs.len() {
+        if bs[i] == 10u8 {
+            var end = i;
+            if end > start && bs[end - 1usize] == 13u8 { end -= 1usize; }
+            out.push(sliceToString(bs[start..end]));
+            start = i + 1usize;
+        }
+        i += 1usize;
+    }
+    if start < bs.len() {
+        var end = bs.len();
+        if end > start && bs[end - 1usize] == 13u8 { end -= 1usize; }
+        out.push(sliceToString(bs[start..end]));
+    }
+    return out;
+}
+
+// Splits `s` into lines delimited by `\n` or `\r\n`, stripping line terminators.
+// Returns an empty list for an empty string and does not produce a trailing empty element after a final `\n`.
+pub func splitLines(s: in str) -> List!(String) {
+    return splitLinesBytes(s.bytes());
+}
+
+func splitWhitespaceBytes(bs: in [u8]) -> List!(String) {
+    var out = List.new!(String)();
+    var i: usize = 0usize;
+    while i < bs.len() {
+        while i < bs.len() && ascii.isSpace(bs[i]) { i += 1usize; }
+        if i >= bs.len() { break; }
+        let start = i;
+        while i < bs.len() && !ascii.isSpace(bs[i]) { i += 1usize; }
+        out.push(sliceToString(bs[start..i]));
+    }
+    return out;
+}
+
+// Splits `s` into runs of non-ASCII-whitespace substrings, discarding leading, trailing, and consecutive whitespace.
+pub func splitWhitespace(s: in str) -> List!(String) {
+    return splitWhitespaceBytes(s.bytes());
+}
+
+// Concatenates `parts` into a single `String`, inserting `sep` between adjacent elements.
+pub func join(parts: in [String], sep: in str) -> String {
+    var out = String.new();
+    for i in 0usize..parts.len() {
+        if i > 0usize { appendSlice(out, sep.bytes()); }
+        appendSlice(out, parts[i].bytes());
+    }
+    return out;
+}
+
+func replaceBytes(bs: in [u8], from: in [u8], to: in [u8], max_rep: usize) -> String {
+    if from.len() == 0usize || max_rep == 0usize { return sliceToString(bs); }
+    var out = String.withCap(bs.len());
+    var pos: usize = 0usize;
+    var reps: usize = 0usize;
+    while pos < bs.len() && reps < max_rep {
+        match bytesFindFrom(bs, from, pos) {
+            Some(idx) => {
+                appendSlice(out, bs[pos..idx]);
+                appendSlice(out, to);
+                pos = idx + from.len();
+                reps += 1usize;
+            }
+            None => { break; }
+        }
+    }
+    if pos < bs.len() { appendSlice(out, bs[pos..bs.len()]); }
+    return out;
+}
+
+// Replaces the first occurrence of `from` in `s` with `to`.
+// Returns a copy of `s` unchanged if `from` is empty or does not occur.
+pub func replace(s: in str, from: in str, to: in str) -> String {
+    return replaceBytes(s.bytes(), from.bytes(), to.bytes(), 1usize);
+}
+
+// Replaces all non-overlapping occurrences of `from` in `s` with `to`.
+// Returns a copy of `s` unchanged if `from` is empty or does not occur.
+pub func replaceAll(s: in str, from: in str, to: in str) -> String {
+    return replaceBytes(s.bytes(), from.bytes(), to.bytes(), 18446744073709551615usize);
+}
+
+// Returns a `String` containing `s` repeated `n` times.
+pub func repeat(s: in str, n: usize) -> String {
+    var out = String.withCap(s.len() * n);
+    for _ in 0usize..n {
+        appendSlice(out, s.bytes());
+    }
+    return out;
+}
+
+// Left-pads `s` with `fill` characters until its UTF-8 scalar count is at least `width`.
+// Returns a copy of `s` unchanged if its scalar count is already `>= width`.
+pub func padStart(s: in str, width: usize, fill: char) -> String {
+    let clen = utf8.charCount(s);
+    if clen >= width { return String.from(s); }
+    var out = String.new();
+    for _ in 0usize..(width - clen) { out.push(fill); }
+    appendSlice(out, s.bytes());
+    return out;
+}
+
+// Right-pads `s` with `fill` characters until its UTF-8 scalar count is at least `width`.
+// Returns a copy of `s` unchanged if its scalar count is already `>= width`.
+pub func padEnd(s: in str, width: usize, fill: char) -> String {
+    let clen = utf8.charCount(s);
+    if clen >= width { return String.from(s); }
+    var out = String.from(s);
+    for _ in 0usize..(width - clen) { out.push(fill); }
+    return out;
+}
+
+func asciiTransform(bs: in [u8], upper: bool) -> String {
+    var buf = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() {
+        if upper { buf.push(ascii.toUpper(bs[i])); }
+        else { buf.push(ascii.toLower(bs[i])); }
+    }
+    return String.fromUtf8(buf).orPanic("valid utf8");
+}
+
+// Returns a copy of `s` with ASCII uppercase letters `'A'..'Z'` converted to lowercase.
+pub func toAsciiLower(s: in str) -> String { return asciiTransform(s.bytes(), false); }
+
+// Returns a copy of `s` with ASCII lowercase letters `'a'..'z'` converted to uppercase.
+pub func toAsciiUpper(s: in str) -> String { return asciiTransform(s.bytes(), true); }
+
+func unicodeCase(bs: in [u8], upper: bool) -> String {
+    var out = String.withCap(bs.len());
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let (ch, n) = utf8.decodeChar(bs[i..bs.len()]);
+        if upper { out.push(unicode.toUpper(ch)); }
+        else { out.push(unicode.toLower(ch)); }
+        i += n;
+    }
+    return out;
+}
+
+// Returns a copy of `s` with characters mapped to lowercase via `std.unicode.toLower`.
+pub func toLower(s: in str) -> String { return unicodeCase(s.bytes(), false); }
+
+// Returns a copy of `s` with characters mapped to uppercase via `std.unicode.toUpper`.
+pub func toUpper(s: in str) -> String { return unicodeCase(s.bytes(), true); }
+
+// Growable UTF-8 string accumulator for incremental string construction.
+pub struct StringBuilder {
+    buf: String,
+}
+
+// Creates a new empty `StringBuilder`.
+pub func stringBuilderNew() -> StringBuilder {
+    return StringBuilder { buf: String.new() };
+}
+
+// Appends the string slice `s` to the builder.
+pub func writeStr(self: inout StringBuilder, s: in str) {
+    appendSlice(self.buf, s.bytes());
+}
+
+// Appends a single Unicode scalar `c` to the builder.
+pub func writeChar(self: inout StringBuilder, c: char) {
+    self.buf.push(c);
+}
+
+// Returns the current UTF-8 byte length of the accumulated string.
+pub func len(self: in StringBuilder) -> usize {
+    return self.buf.len();
+}
+
+// Clears the builder's contents, resetting its length to zero.
+pub func clear(self: inout StringBuilder) {
+    self.buf.clear();
+}
+
+// Returns a newly allocated `String` copy of the builder's accumulated contents.
+pub func toString(self: in StringBuilder) -> String {
+    return String.from(self.buf);
+}

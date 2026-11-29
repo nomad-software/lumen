@@ -1,0 +1,124 @@
+// Exhaustive unit tests for std.process.
+
+import std.testing.assert;
+
+@test
+func testExitStatusSuccess() {
+    let ok = ExitStatus { code: 0, signal: 0 };
+    let bad_code = ExitStatus { code: 1, signal: 0 };
+    let bad_sig = ExitStatus { code: 0, signal: 9 };
+    assert.isTrue(ok.success(), "0/0 is success");
+    assert.isFalse(bad_code.success(), "code 1 is failure");
+    assert.isFalse(bad_sig.success(), "signal 9 is failure");
+}
+
+@test
+func testRunTrueFalseAndExitCode() {
+    let cmd_ok = commandNew("true");
+    let st_ok = assert.isOk(cmd_ok.run(), "run true");
+    assert.isTrue(st_ok.success(), "true succeeds");
+    assert.eqI64(cast!(i64)(st_ok.code), 0i64, "true code 0");
+    assert.eqI64(cast!(i64)(st_ok.signal), 0i64, "true signal 0");
+
+    let cmd_fail = commandNew("false");
+    let st_fail = assert.isOk(cmd_fail.run(), "run false");
+    assert.isFalse(st_fail.success(), "false fails");
+    assert.eqI64(cast!(i64)(st_fail.code), 1i64, "false code 1");
+
+    var cmd_42 = commandNew("sh");
+    cmd_42.arg("-c");
+    cmd_42.arg("exit 42");
+    let st_42 = assert.isOk(cmd_42.run(), "run exit 42");
+    assert.isFalse(st_42.success(), "exit 42 fails");
+    assert.eqI64(cast!(i64)(st_42.code), 42i64, "exit code 42");
+}
+
+@test
+func testOutputStdoutStderrAndArgs() {
+    var cmd = commandNew("sh");
+    var xs = List.new!(String)();
+    xs.push(String.from("-c"));
+    xs.push(String.from("printf 'hello %s' \"$1\"; printf 'err:%s' \"$2\" >&2"));
+    xs.push(String.from("sh"));
+    xs.push(String.from("lumen"));
+    xs.push(String.from("warn"));
+    cmd.args(xs[0usize..xs.len()]);
+
+    let out = assert.isOk(cmd.output(), "output ok");
+    assert.isTrue(out.status.success(), "output status success");
+    let s_out = assert.isOk(String.fromUtf8(out.stdout[0usize..out.stdout.len()]), "stdout utf8");
+    let s_err = assert.isOk(String.fromUtf8(out.stderr[0usize..out.stderr.len()]), "stderr utf8");
+    assert.eqStr(s_out, "hello lumen", "captured stdout");
+    assert.eqStr(s_err, "err:warn", "captured stderr");
+}
+
+@test
+func testEnvEnvClearAndCwd() {
+    // Custom env variable
+    var cmd1 = commandNew("/bin/sh");
+    cmd1.arg("-c");
+    cmd1.arg("printf '%s' \"$LUMEN_PROC_TEST_KEY\"");
+    cmd1.env("LUMEN_PROC_TEST_KEY", "abc123");
+    let out1 = assert.isOk(cmd1.output(), "env output");
+    let s1 = assert.isOk(String.fromUtf8(out1.stdout[0usize..out1.stdout.len()]), "env stdout");
+    assert.eqStr(s1, "abc123", "child received custom env var");
+
+    // envClear removes inherited env and previously queued vars
+    var cmd2 = commandNew("/bin/sh");
+    cmd2.arg("-c");
+    cmd2.arg("printf '%s|%s' \"$LUMEN_DROPPED\" \"$LUMEN_KEPT\"");
+    cmd2.env("LUMEN_DROPPED", "gone");
+    cmd2.envClear();
+    cmd2.env("LUMEN_KEPT", "here");
+    let out2 = assert.isOk(cmd2.output(), "envClear output");
+    let s2 = assert.isOk(String.fromUtf8(out2.stdout[0usize..out2.stdout.len()]), "envClear stdout");
+    assert.eqStr(s2, "|here", "envClear dropped earlier var and kept new var");
+
+    // cwd sets child working directory
+    var cmd3 = commandNew("/bin/sh");
+    cmd3.arg("-c");
+    cmd3.arg("pwd");
+    cmd3.cwd("/tmp");
+    let out3 = assert.isOk(cmd3.output(), "cwd output");
+    let s3 = assert.isOk(String.fromUtf8(out3.stdout[0usize..out3.stdout.len()]), "cwd stdout");
+    assert.eqStr(s3, "/tmp\n", "child ran in /tmp");
+}
+
+@test
+func testStartPipesTryWaitKillAndWait() {
+    // Verify stdinPipe/stdoutPipe/stderrPipe allocate descriptors and capture data
+    var piped = commandNew("/bin/sh");
+    piped.arg("-c");
+    piped.arg("printf out1; printf err1 >&2");
+    piped.stdinPipe();
+    piped.stdoutPipe();
+    piped.stderrPipe();
+    var ch1 = assert.isOk(piped.start(), "start piped");
+    assert.gt(ch1.pid(), 0i64, "child pid > 0");
+    assert.ge(cast!(i64)(ch1.stdin_fd), 0i64, "stdin_fd >= 0");
+    assert.ge(cast!(i64)(ch1.stdout_fd), 0i64, "stdout_fd >= 0");
+    assert.ge(cast!(i64)(ch1.stderr_fd), 0i64, "stderr_fd >= 0");
+    let o1 = readAllFd(ch1.stdout_fd);
+    let e1 = readAllFd(ch1.stderr_fd);
+    let st1 = assert.isOk(ch1.wait(), "wait piped");
+    assert.isTrue(st1.success(), "piped child succeeded");
+    assert.eqBytes(o1[0usize..o1.len()], "out1".bytes(), "piped stdout");
+    assert.eqBytes(e1[0usize..e1.len()], "err1".bytes(), "piped stderr");
+
+    // Spawn a sleeping child, check tryWait == None, then kill and wait
+    var sleeper = commandNew("sleep");
+    sleeper.arg("10");
+    var ch2 = assert.isOk(sleeper.start(), "start sleep");
+    assert.gt(ch2.pid(), 0i64, "sleep pid > 0");
+    assert.eqI64(cast!(i64)(ch2.stdin_fd), -1i64, "unpiped stdin_fd == -1");
+    assert.eqI64(cast!(i64)(ch2.stdout_fd), -1i64, "unpiped stdout_fd == -1");
+    assert.eqI64(cast!(i64)(ch2.stderr_fd), -1i64, "unpiped stderr_fd == -1");
+
+    let poll = assert.isOk(ch2.tryWait(), "tryWait while running");
+    assert.isNone(poll, "still running -> None");
+
+    let _ = assert.isOk(ch2.kill(), "kill sleeper");
+    let st2 = assert.isOk(ch2.wait(), "wait killed sleeper");
+    assert.isFalse(st2.success(), "killed child did not succeed");
+    assert.eqI64(cast!(i64)(st2.signal), 9i64, "killed by SIGKILL (9)");
+}

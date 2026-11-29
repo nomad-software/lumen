@@ -1,0 +1,54 @@
+// Benchmark: mandelbrot_parallel
+// 4-thread parallel Mandelbrot set (2400x2400, max_iter=200) using structured `scope`/`spawn`.
+
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func mandelRows(y_start: i32, y_end: i32, w: i32, h: i32, max_iter: i32) -> u64 {
+    let inv_w = 3.0 / cast!(f64)(w);
+    let inv_h = 2.4 / cast!(f64)(h);
+    var total: u64 = 0u64;
+    for py in y_start..y_end {
+        let ci = cast!(f64)(py) * inv_h - 1.2;
+        for px in 0..w {
+            let cr = cast!(f64)(px) * inv_w - 2.0;
+            var zr = 0.0;
+            var zi = 0.0;
+            var it: i32 = 0;
+            while it < max_iter {
+                let zr2 = zr * zr;
+                let zi2 = zi * zi;
+                if zr2 + zi2 > 4.0 {
+                    break;
+                }
+                zi = 2.0 * zr * zi + ci;
+                zr = zr2 - zi2 + cr;
+                it += 1;
+            }
+            total += cast!(u64)(it);
+        }
+    }
+    return total;
+}
+
+func main() {
+    let w: i32 = 2400;
+    let h: i32 = 2400;
+    let max_iter: i32 = 200;
+    var c0: u64 = 0u64;
+    var c1: u64 = 0u64;
+    var c2: u64 = 0u64;
+    var c3: u64 = 0u64;
+
+    let t0 = time.now();
+    scope {
+        spawn { c0 = mandelRows(0, 600, w, h, max_iter); }
+        spawn { c1 = mandelRows(600, 1200, w, h, max_iter); }
+        spawn { c2 = mandelRows(1200, 1800, w, h, max_iter); }
+        spawn { c3 = mandelRows(1800, 2400, w, h, max_iter); }
+    }
+    let total = c0 + c1 + c2 + c3;
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH mandelbrot_parallel %f %u\n", elapsed_ms, total);
+}

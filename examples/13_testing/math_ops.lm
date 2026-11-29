@@ -1,0 +1,38 @@
+// 13_testing/math_ops.lm — A small module tested by its sibling `math_ops_test.lm`.
+//
+// Run tests with:
+//   ./lumen test examples/13_testing
+// Run concurrently under the deterministic scheduler:
+//   ./lumen test --deterministic --seed 42 examples/13_testing
+
+pub func gcd(a_in: i64, b_in: i64) -> i64 {
+    var a = absI64(a_in);
+    var b = absI64(b_in);
+    while b != 0i64 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+pub func factorial(n: i64) -> i64 {
+    if n < 0i64 {
+        panic("factorial requires a non-negative integer");
+    }
+    var acc = 1i64;
+    var i = 2i64;
+    while i <= n {
+        acc *= i;
+        i += 1i64;
+    }
+    return acc;
+}
+
+// Private helper — still directly accessible to the sibling `math_ops_test.lm` file!
+func absI64(x: i64) -> i64 {
+    if x < 0i64 {
+        return -x;
+    }
+    return x;
+}

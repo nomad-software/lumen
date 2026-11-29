@@ -1,0 +1,108 @@
+// Unit tests for std.crypto.hkdf (RFC 5869 Test Cases 1, 2, 3 and length boundary checks).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+@test
+func test_hkdf_rfc5869_tc1() {
+    let ikm = assert.isOk(hex.decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), "ikm");
+    let salt = assert.isOk(hex.decode("000102030405060708090a0b0c"), "salt");
+    let info = assert.isOk(hex.decode("f0f1f2f3f4f5f6f7f8f9"), "info");
+
+    let prk = extract(salt, ikm);
+    assert.eqStr(
+        hex.encode(prk),
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+        "RFC 5869 TC1 PRK"
+    );
+
+    var okm: [42]u8 = [0u8; 42];
+    assert.isTrue(expand(prk, info, okm), "TC1 expand succeeds");
+    assert.eqStr(
+        hex.encode(okm),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        "RFC 5869 TC1 OKM"
+    );
+
+    var okm2: [42]u8 = [0u8; 42];
+    assert.isTrue(deriveKey(salt, ikm, info, okm2), "TC1 deriveKey succeeds");
+    assert.eqBytes(okm, okm2, "deriveKey matches extract + expand");
+}
+
+@test
+func test_hkdf_rfc5869_tc2_long_inputs() {
+    var ikm: [80]u8 = [0u8; 80];
+    var salt: [80]u8 = [0u8; 80];
+    var info: [80]u8 = [0u8; 80];
+    for i in 0usize..80usize {
+        ikm[i] = cast!(u8)(i);
+        salt[i] = cast!(u8)(0x60usize + i);
+        info[i] = cast!(u8)(0xB0usize + i);
+    }
+
+    let prk = extract(salt, ikm);
+    assert.eqStr(
+        hex.encode(prk),
+        "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+        "RFC 5869 TC2 PRK"
+    );
+
+    var okm: [82]u8 = [0u8; 82];
+    assert.isTrue(deriveKey(salt, ikm, info, okm), "TC2 deriveKey succeeds");
+    assert.eqStr(
+        hex.encode(okm),
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+        "RFC 5869 TC2 OKM"
+    );
+}
+
+@test
+func test_hkdf_rfc5869_tc3_empty_salt_and_info() {
+    let ikm: [22]u8 = [0x0Bu8; 22];
+    let empty: [0]u8 = [];
+
+    let prk = extract(empty, ikm);
+    assert.eqStr(
+        hex.encode(prk),
+        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+        "RFC 5869 TC3 PRK (zero-length salt)"
+    );
+
+    var okm: [42]u8 = [0u8; 42];
+    assert.isTrue(expand(prk, empty, okm), "TC3 expand succeeds");
+    assert.eqStr(
+        hex.encode(okm),
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        "RFC 5869 TC3 OKM"
+    );
+}
+
+@test
+func test_hkdf_length_boundaries() {
+    let ikm = assert.isOk(hex.decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), "ikm");
+    let salt = assert.isOk(hex.decode("000102030405060708090a0b0c"), "salt");
+    let info = assert.isOk(hex.decode("f0f1f2f3f4f5f6f7f8f9"), "info");
+    let prk = extract(salt, ikm);
+
+    // Zero-length output succeeds
+    var dst0: [0]u8 = [];
+    assert.isTrue(expand(prk, info, dst0), "zero-length expand succeeds");
+    assert.isTrue(deriveKey(salt, ikm, info, dst0), "zero-length deriveKey succeeds");
+
+    // Maximum valid length: 255 * 32 = 8160 bytes
+    var max_dst = List.withCap!(u8)(8160usize);
+    for _ in 0usize..8160usize { max_dst.push(0u8); }
+    assert.isTrue(expand(prk, info, max_dst), "max length 8160 succeeds");
+    assert.eqStr(
+        hex.encode(max_dst[0usize..42usize]),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        "first 42 bytes of max-length OKM match TC1"
+    );
+
+    // 8161 bytes exceeds 255 * 32 -> returns false without modifying dst
+    var over_dst = List.withCap!(u8)(8161usize);
+    for _ in 0usize..8161usize { over_dst.push(0xAAu8); }
+    assert.isFalse(expand(prk, info, over_dst), "8161 bytes expand returns false");
+    assert.isFalse(deriveKey(salt, ikm, info, over_dst), "8161 bytes deriveKey returns false");
+    assert.eqI64(cast!(i64)(over_dst[0usize]), 0xAAi64, "dst untouched on error");
+}

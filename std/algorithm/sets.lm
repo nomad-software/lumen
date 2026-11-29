@@ -1,0 +1,201 @@
+// Lazy O(N) sorted set algebra and sorted merge over pull iterators.
+
+import std.cmp.{Ord, isLess, isGreater};
+import std.iter.{PullIter};
+import std.mem;
+
+func takeOpt!(T)(slot: inout Option!(T)) -> Option!(T) {
+    var empty_opt: Option!(T) = None;
+    return mem.replace!(Option!(T))(slot, empty_opt);
+}
+
+func optCmp!(T: Ord)(a: in Option!(T), b: in Option!(T)) -> i32 {
+    match a {
+        Some(va) => {
+            match b {
+                Some(vb) => {
+                    let ord = va.cmp(vb);
+                    if ord.isLess() { return -1i32; }
+                    if ord.isGreater() { return 1i32; }
+                    return 0i32;
+                }
+                None => { return -1i32; }
+            }
+        }
+        None => { return 1i32; }
+    }
+}
+
+// Lazy iterator yielding the sorted union of two sorted pull iterators.
+// Matching elements appearing in both inputs are yielded once.
+pub struct UnionIter!(T: Ord, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    pa: Option!(T),
+    pb: Option!(T),
+}
+
+// Creates a `UnionIter` yielding all elements from sorted iterators `self` and `b` in ascending order,
+// coalescing equal elements across the two inputs.
+pub func union!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> UnionIter!(T, A, B) {
+    let na: Option!(T) = None;
+    let nb: Option!(T) = None;
+    return UnionIter!(T, A, B) { a: self, b: b, pa: na, pb: nb };
+}
+
+// Advances the union iterator and returns the next smallest element, or `None` when both inputs are exhausted.
+pub func next!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: inout UnionIter!(T, A, B)) -> Option!(T) {
+    if self.pa.isNone() { self.pa = self.a.next(); }
+    if self.pb.isNone() { self.pb = self.b.next(); }
+    if self.pa.isNone() { return takeOpt!(T)(self.pb); }
+    if self.pb.isNone() { return takeOpt!(T)(self.pa); }
+    let c = optCmp!(T)(self.pa, self.pb);
+    if c == 0i32 {
+        let _ = takeOpt!(T)(self.pb);
+        return takeOpt!(T)(self.pa);
+    }
+    if c < 0i32 { return takeOpt!(T)(self.pa); }
+    return takeOpt!(T)(self.pb);
+}
+
+impl!(T: Ord, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for UnionIter!(T, A, B);
+
+// Lazy iterator yielding the sorted intersection of two sorted pull iterators.
+pub struct IntersectionIter!(T: Ord, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    pa: Option!(T),
+    pb: Option!(T),
+}
+
+// Creates an `IntersectionIter` yielding elements present in both sorted iterators `self` and `b`
+// in ascending order.
+pub func intersection!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> IntersectionIter!(T, A, B) {
+    let na: Option!(T) = None;
+    let nb: Option!(T) = None;
+    return IntersectionIter!(T, A, B) { a: self, b: b, pa: na, pb: nb };
+}
+
+// Advances the intersection iterator and returns the next common element, or `None` when done.
+pub func next!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: inout IntersectionIter!(T, A, B)) -> Option!(T) {
+    while true {
+        if self.pa.isNone() { self.pa = self.a.next(); }
+        if self.pb.isNone() { self.pb = self.b.next(); }
+        if self.pa.isNone() || self.pb.isNone() { return None; }
+        let c = optCmp!(T)(self.pa, self.pb);
+        if c < 0i32 {
+            let _ = takeOpt!(T)(self.pa);
+        } else if c > 0i32 {
+            let _ = takeOpt!(T)(self.pb);
+        } else {
+            let _ = takeOpt!(T)(self.pb);
+            return takeOpt!(T)(self.pa);
+        }
+    }
+    return None;
+}
+
+impl!(T: Ord, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for IntersectionIter!(T, A, B);
+
+// Lazy iterator yielding the sorted set difference (`a \ b`) of two sorted pull iterators.
+pub struct DifferenceIter!(T: Ord, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    pa: Option!(T),
+    pb: Option!(T),
+}
+
+// Creates a `DifferenceIter` yielding elements from sorted iterator `self` that do not appear in `b`.
+pub func difference!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> DifferenceIter!(T, A, B) {
+    let na: Option!(T) = None;
+    let nb: Option!(T) = None;
+    return DifferenceIter!(T, A, B) { a: self, b: b, pa: na, pb: nb };
+}
+
+// Advances the difference iterator and returns the next element present only in the first input, or `None`.
+pub func next!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: inout DifferenceIter!(T, A, B)) -> Option!(T) {
+    while true {
+        if self.pa.isNone() { self.pa = self.a.next(); }
+        if self.pa.isNone() { return None; }
+        if self.pb.isNone() { self.pb = self.b.next(); }
+        if self.pb.isNone() { return takeOpt!(T)(self.pa); }
+        let c = optCmp!(T)(self.pa, self.pb);
+        if c < 0i32 {
+            return takeOpt!(T)(self.pa);
+        } else if c > 0i32 {
+            let _ = takeOpt!(T)(self.pb);
+        } else {
+            let _ = takeOpt!(T)(self.pa);
+            let _ = takeOpt!(T)(self.pb);
+        }
+    }
+    return None;
+}
+
+impl!(T: Ord, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for DifferenceIter!(T, A, B);
+
+// Lazy iterator yielding the sorted symmetric difference (`(a \ b) ∪ (b \ a)`) of two sorted pull iterators.
+pub struct SymmetricDifferenceIter!(T: Ord, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    pa: Option!(T),
+    pb: Option!(T),
+}
+
+// Creates a `SymmetricDifferenceIter` yielding elements appearing in either sorted iterator `self`
+// or `b`, but not both, in ascending order.
+pub func symmetricDifference!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> SymmetricDifferenceIter!(T, A, B) {
+    let na: Option!(T) = None;
+    let nb: Option!(T) = None;
+    return SymmetricDifferenceIter!(T, A, B) { a: self, b: b, pa: na, pb: nb };
+}
+
+// Advances the symmetric difference iterator and returns the next element unique to one input, or `None`.
+pub func next!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: inout SymmetricDifferenceIter!(T, A, B)) -> Option!(T) {
+    while true {
+        if self.pa.isNone() { self.pa = self.a.next(); }
+        if self.pb.isNone() { self.pb = self.b.next(); }
+        if self.pa.isNone() { return takeOpt!(T)(self.pb); }
+        if self.pb.isNone() { return takeOpt!(T)(self.pa); }
+        let c = optCmp!(T)(self.pa, self.pb);
+        if c < 0i32 {
+            return takeOpt!(T)(self.pa);
+        } else if c > 0i32 {
+            return takeOpt!(T)(self.pb);
+        } else {
+            let _ = takeOpt!(T)(self.pa);
+            let _ = takeOpt!(T)(self.pb);
+        }
+    }
+    return None;
+}
+
+impl!(T: Ord, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for SymmetricDifferenceIter!(T, A, B);
+
+// Lazy iterator that stably merges two sorted pull iterators, preserving all duplicates.
+pub struct MergeSortedIter!(T: Ord, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    pa: Option!(T),
+    pb: Option!(T),
+}
+
+// Creates a `MergeSortedIter` merging sorted iterators `a` and `b` in non-decreasing order,
+// preserving duplicates and preferring elements from `a` on ties.
+pub func mergeSorted!(T: Ord, A: PullIter!(T), B: PullIter!(T))(a: own A, b: own B) -> MergeSortedIter!(T, A, B) {
+    let na: Option!(T) = None;
+    let nb: Option!(T) = None;
+    return MergeSortedIter!(T, A, B) { a: a, b: b, pa: na, pb: nb };
+}
+
+// Advances the merged iterator and returns the next smallest element across `a` and `b`, or `None`.
+pub func next!(T: Ord, A: PullIter!(T), B: PullIter!(T))(self: inout MergeSortedIter!(T, A, B)) -> Option!(T) {
+    if self.pa.isNone() { self.pa = self.a.next(); }
+    if self.pb.isNone() { self.pb = self.b.next(); }
+    if self.pa.isNone() { return takeOpt!(T)(self.pb); }
+    if self.pb.isNone() { return takeOpt!(T)(self.pa); }
+    if optCmp!(T)(self.pa, self.pb) <= 0i32 { return takeOpt!(T)(self.pa); }
+    return takeOpt!(T)(self.pb);
+}
+
+impl!(T: Ord, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for MergeSortedIter!(T, A, B);

@@ -1,0 +1,4 @@
+func main() -> i32 {
+    let z: i32 = 0;
+    return 10 / z;
+}

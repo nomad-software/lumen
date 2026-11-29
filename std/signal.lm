@@ -1,0 +1,69 @@
+// Buffered OS signal handling (SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2).
+
+// Interrupt signal sent from terminal (POSIX signal 2).
+pub const SIGINT: i32 = 2;
+// Hangup signal (POSIX signal 1).
+pub const SIGHUP: i32 = 1;
+// Termination request signal (POSIX signal 15).
+pub const SIGTERM: i32 = 15;
+// User-defined signal 1 (POSIX signal 10 on Linux).
+pub const SIGUSR1: i32 = 10;
+// User-defined signal 2 (POSIX signal 12 on Linux).
+pub const SIGUSR2: i32 = 12;
+
+extern "C" {
+    func lm_rt_sig_listen(sig: i32, out_r: inout i32, out_w: inout i32) -> i32;
+    func lm_rt_sig_recv(read_fd: i32) -> i32;
+    func lm_rt_sig_close(sig: i32, read_fd: i32, write_fd: i32);
+    func lm_rt_sig_raise_self(sig: i32) -> i32;
+    func lm_rt_errno() -> i32;
+    func lm_rt_strerror(err: i32, out: inout String);
+}
+
+// Self-pipe signal listener that delivers incoming OS signals synchronously via `recv`.
+// Restores the handler and closes pipe descriptors automatically on drop.
+pub struct Listener {
+    sig: i32,
+    read_fd: i32,
+    write_fd: i32,
+}
+
+func drop(self: inout Listener) {
+    if self.read_fd >= 0 || self.write_fd >= 0 {
+        unsafe(lm_rt_sig_close(self.sig, self.read_fd, self.write_fd));
+        self.read_fd = -1;
+        self.write_fd = -1;
+    }
+}
+
+// Registers a handler for signal `sig` and returns a `Listener` that receives delivered signals.
+pub func listen(sig: i32) -> Result!(Listener, String) {
+    var rfd = -1;
+    var wfd = -1;
+    if unsafe(lm_rt_sig_listen(sig, rfd, wfd)) != 0 {
+        var msg = String.new();
+        let e = unsafe(lm_rt_errno());
+        unsafe(lm_rt_strerror(e, msg));
+        return Err(msg);
+    }
+    return Ok(Listener { sig: sig, read_fd: rfd, write_fd: wfd });
+}
+
+// Blocks until a signal is delivered to this listener and returns its signal number, or `None` if closed.
+pub func recv(self: inout Listener) -> Option!(i32) {
+    if self.read_fd < 0 { return None; }
+    let s = unsafe(lm_rt_sig_recv(self.read_fd));
+    if s < 0 { return None; }
+    return Some(s);
+}
+
+// Sends signal `sig` to the current process (`raise`).
+pub func raiseSelf(sig: i32) -> Result!(void, String) {
+    if unsafe(lm_rt_sig_raise_self(sig)) != 0 {
+        var msg = String.new();
+        let e = unsafe(lm_rt_errno());
+        unsafe(lm_rt_strerror(e, msg));
+        return Err(msg);
+    }
+    return Ok(());
+}

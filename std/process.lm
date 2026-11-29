@@ -1,0 +1,222 @@
+// Subprocess spawning and piped I/O.
+
+extern "C" {
+    func lm_rt_proc_spawn(args_nul: in [u8], env_nul: in [u8], clear_env: bool,
+                          cwd_s: in [u8], pipe_in: bool, pipe_out: bool, pipe_err: bool,
+                          out_stdin: inout i32, out_stdout: inout i32, out_stderr: inout i32) -> i64;
+    func lm_rt_proc_wait(pid: i64, out_code: inout i32, out_sig: inout i32) -> i32;
+    func lm_rt_proc_try_wait(pid: i64, out_code: inout i32, out_sig: inout i32) -> i32;
+    func lm_rt_proc_kill(pid: i64, sig: i32) -> i32;
+    func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
+    func lm_rt_fd_close(fd: i32) -> i32;
+    func lm_rt_errno() -> i32;
+    func lm_rt_strerror(err: i32, out: inout String);
+}
+
+func lastErrStr() -> String {
+    let e = unsafe(lm_rt_errno());
+    var out = String.new();
+    unsafe(lm_rt_strerror(e, out));
+    return out;
+}
+
+// Termination status of a completed child process.
+pub struct ExitStatus {
+    // Exit status code returned by the process (0 on normal success).
+    pub code: i32,
+    // Terminating signal number if killed by a signal, or 0 otherwise.
+    pub signal: i32,
+}
+
+// Returns `true` if the child exited normally with code 0 and no terminating signal.
+pub func success(self: ExitStatus) -> bool {
+    return self.code == 0 && self.signal == 0;
+}
+
+// Captured exit status, stdout bytes, and stderr bytes produced by `Command.output`.
+pub struct ProcessOutput {
+    // Exit status of the completed child process.
+    pub status: ExitStatus,
+    // Raw bytes captured from the child's standard output.
+    pub stdout: List!(u8),
+    // Raw bytes captured from the child's standard error.
+    pub stderr: List!(u8),
+}
+
+// Handle to a spawned child process and any piped stdio file descriptors.
+// Automatically closes open pipe descriptors on drop.
+pub struct Child {
+    child_pid: i64,
+    // Writable pipe file descriptor connected to child stdin, or `-1` if not piped.
+    pub stdin_fd: i32,
+    // Readable pipe file descriptor connected to child stdout, or `-1` if not piped.
+    pub stdout_fd: i32,
+    // Readable pipe file descriptor connected to child stderr, or `-1` if not piped.
+    pub stderr_fd: i32,
+    waited: bool,
+}
+
+func drop(self: inout Child) {
+    if self.stdin_fd >= 0 { let _ = unsafe(lm_rt_fd_close(self.stdin_fd)); self.stdin_fd = -1; }
+    if self.stdout_fd >= 0 { let _ = unsafe(lm_rt_fd_close(self.stdout_fd)); self.stdout_fd = -1; }
+    if self.stderr_fd >= 0 { let _ = unsafe(lm_rt_fd_close(self.stderr_fd)); self.stderr_fd = -1; }
+}
+
+// Returns the OS process identifier (PID) of the child process.
+pub func pid(self: in Child) -> i64 {
+    return self.child_pid;
+}
+
+// Blocks until the child process exits and returns its `ExitStatus`.
+pub func wait(self: inout Child) -> Result!(ExitStatus, String) {
+    var code = 0;
+    var sig = 0;
+    if unsafe(lm_rt_proc_wait(self.child_pid, code, sig)) != 0 {
+        return Err(lastErrStr());
+    }
+    self.waited = true;
+    return Ok(ExitStatus { code: code, signal: sig });
+}
+
+// Polls whether the child has exited without blocking (`Ok(None)` if still running).
+pub func tryWait(self: inout Child) -> Result!(Option!(ExitStatus), String) {
+    var code = 0;
+    var sig = 0;
+    let rc = unsafe(lm_rt_proc_try_wait(self.child_pid, code, sig));
+    if rc < 0 { return Err(lastErrStr()); }
+    if rc == 0 { return Ok(None); }
+    self.waited = true;
+    return Ok(Some(ExitStatus { code: code, signal: sig }));
+}
+
+// Forces termination of the child process by sending `SIGKILL` (signal 9).
+pub func kill(self: inout Child) -> Result!(void, String) {
+    if unsafe(lm_rt_proc_kill(self.child_pid, 9)) != 0 {
+        return Err(lastErrStr());
+    }
+    return Ok(());
+}
+
+// Builder for configuring and spawning an external subprocess.
+pub struct Command {
+    args_nul: String,
+    env_nul: String,
+    clear_env: bool,
+    cwd_str: String,
+    pipe_in: bool,
+    pipe_out: bool,
+    pipe_err: bool,
+}
+
+// Creates a new `Command` configured to execute `program`.
+pub func commandNew(program: in str) -> Command {
+    var a = String.from(program);
+    a.push('\0');
+    return Command {
+        args_nul: a,
+        env_nul: String.new(),
+        clear_env: false,
+        cwd_str: String.new(),
+        pipe_in: false,
+        pipe_out: false,
+        pipe_err: false,
+    };
+}
+
+// Appends a single command-line argument `a` to the command.
+pub func arg(self: inout Command, a: in str) {
+    self.args_nul.pushStr(a);
+    self.args_nul.push('\0');
+}
+
+// Appends each string in `xs` as a command-line argument.
+pub func args(self: inout Command, xs: in [String]) {
+    for i in 0usize..xs.len() {
+        self.args_nul.pushStr(xs[i]);
+        self.args_nul.push('\0');
+    }
+}
+
+// Sets environment variable `key` to `val` for the spawned child process.
+pub func env(self: inout Command, key: in str, val: in str) {
+    self.env_nul.pushStr(key);
+    self.env_nul.push('\0');
+    self.env_nul.pushStr(val);
+    self.env_nul.push('\0');
+}
+
+// Clears inherited environment variables and any previously added `env` entries for the child process.
+pub func envClear(self: inout Command) {
+    self.clear_env = true;
+    self.env_nul.clear();
+}
+
+// Sets the working directory for the spawned child process.
+pub func cwd(self: inout Command, dir: in str) {
+    self.cwd_str = String.from(dir);
+}
+
+// Configures the child's standard input to be connected to a new pipe (`Child.stdin_fd`).
+pub func stdinPipe(self: inout Command) { self.pipe_in = true; }
+
+// Configures the child's standard output to be connected to a new pipe (`Child.stdout_fd`).
+pub func stdoutPipe(self: inout Command) { self.pipe_out = true; }
+
+// Configures the child's standard error to be connected to a new pipe (`Child.stderr_fd`).
+pub func stderrPipe(self: inout Command) { self.pipe_err = true; }
+
+// Spawns the configured command asynchronously and returns a `Child` handle.
+pub func start(self: in Command) -> Result!(Child, String) {
+    var in_fd = -1;
+    var out_fd = -1;
+    var err_fd = -1;
+    let p = unsafe(lm_rt_proc_spawn(
+        self.args_nul.bytes(), self.env_nul.bytes(), self.clear_env,
+        self.cwd_str.bytes(), self.pipe_in, self.pipe_out, self.pipe_err,
+        in_fd, out_fd, err_fd
+    ));
+    if p < 0i64 { return Err(lastErrStr()); }
+    return Ok(Child {
+        child_pid: p,
+        stdin_fd: in_fd,
+        stdout_fd: out_fd,
+        stderr_fd: err_fd,
+        waited: false,
+    });
+}
+
+// Spawns the command, waits for it to finish, and returns its `ExitStatus`.
+pub func run(self: in Command) -> Result!(ExitStatus, String) {
+    var ch = self.start()?;
+    return ch.wait();
+}
+
+func readAllFd(fd: i32) -> List!(u8) {
+    var out = List.new!(u8)();
+    if fd < 0 { return out; }
+    var buf: [4096]u8 = [0u8; 4096];
+    while true {
+        let n = unsafe(lm_rt_fd_read(fd, buf));
+        if n <= 0i64 { break; }
+        for i in 0usize..cast!(usize)(n) {
+            out.push(buf[i]);
+        }
+    }
+    return out;
+}
+
+// Spawns the command with piped stdout/stderr, collects both streams to EOF, waits, and returns `ProcessOutput`.
+pub func output(self: inout Command) -> Result!(ProcessOutput, String) {
+    let saved_out = self.pipe_out;
+    let saved_err = self.pipe_err;
+    self.pipe_out = true;
+    self.pipe_err = true;
+    let ch_res = self.start();
+    self.pipe_out = saved_out;
+    self.pipe_err = saved_err;
+    var ch = ch_res?;
+    let out_bytes = readAllFd(ch.stdout_fd);
+    let err_bytes = readAllFd(ch.stderr_fd);
+    let st = ch.wait()?;
+    return Ok(ProcessOutput { status: st, stdout: out_bytes, stderr: err_bytes });
+}

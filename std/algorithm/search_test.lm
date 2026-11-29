@@ -1,0 +1,185 @@
+// Exhaustive unit tests for std.algorithm.search.
+
+import std.testing.assert;
+
+@test
+func testAnyAllNone() {
+    let empty = List.new!(i64)();
+    assert.isFalse(anyOf!(i64)(empty, func(x: in i64) -> bool { return x == 0i64; }), "anyOf empty");
+    assert.isTrue(all!(i64)(empty, func(x: in i64) -> bool { return x > 100i64; }), "all empty vacuous");
+    assert.isTrue(none!(i64)(empty, func(x: in i64) -> bool { return x == 0i64; }), "none empty vacuous");
+
+    let evens = [2i64, 4i64, 6i64, 8i64];
+    assert.isTrue(anyOf!(i64)(evens, func(x: in i64) -> bool { return x == 6i64; }), "anyOf hit");
+    assert.isFalse(anyOf!(i64)(evens, func(x: in i64) -> bool { return x == 5i64; }), "anyOf miss");
+    assert.isTrue(all!(i64)(evens, func(x: in i64) -> bool { return (x % 2i64) == 0i64; }), "all true");
+    assert.isFalse(all!(i64)(evens, func(x: in i64) -> bool { return x < 8i64; }), "all false");
+    assert.isTrue(none!(i64)(evens, func(x: in i64) -> bool { return (x % 2i64) != 0i64; }), "none true");
+    assert.isFalse(none!(i64)(evens, func(x: in i64) -> bool { return x == 4i64; }), "none false");
+
+    // Verify short-circuiting
+    var calls: usize = 0usize;
+    let _ = anyOf!(i64)(evens, func(x: in i64) -> bool { calls += 1usize; return x == 4i64; });
+    assert.eqUsize(calls, 2usize, "anyOf short-circuits");
+
+    calls = 0usize;
+    let _ = all!(i64)(evens, func(x: in i64) -> bool { calls += 1usize; return x < 4i64; });
+    assert.eqUsize(calls, 2usize, "all short-circuits");
+
+    calls = 0usize;
+    let _ = none!(i64)(evens, func(x: in i64) -> bool { calls += 1usize; return x == 2i64; });
+    assert.eqUsize(calls, 1usize, "none short-circuits");
+}
+
+@test
+func testCountAndCountIf() {
+    let empty = List.new!(i64)();
+    assert.eqUsize(count!(i64)(empty, 1i64), 0usize, "count empty");
+    assert.eqUsize(countIf!(i64)(empty, func(_x: in i64) -> bool { return true; }), 0usize, "countIf empty");
+
+    let xs = [1i64, 2i64, 3i64, 2i64, 4i64, 2i64, 5i64];
+    assert.eqUsize(count!(i64)(xs, 2i64), 3usize, "count multiple");
+    assert.eqUsize(count!(i64)(xs, 5i64), 1usize, "count single");
+    assert.eqUsize(count!(i64)(xs, 99i64), 0usize, "count absent");
+    assert.eqUsize(countIf!(i64)(xs, func(x: in i64) -> bool { return x >= 3i64; }), 3usize, "countIf >= 3");
+}
+
+@test
+func testFindFindIfFindLastContains() {
+    let empty = List.new!(i64)();
+    assert.isNone!(usize)(find!(i64)(empty, 1i64), "find empty");
+    assert.isNone!(usize)(findIf!(i64)(empty, func(_x: in i64) -> bool { return true; }), "findIf empty");
+    assert.isNone!(usize)(findLast!(i64)(empty, 1i64), "findLast empty");
+    assert.isFalse(contains!(i64)(empty, 1i64), "contains empty");
+
+    let xs = [10i64, 20i64, 30i64, 20i64, 10i64];
+    assert.eqUsize(assert.isSome!(usize)(find!(i64)(xs, 10i64), "find first 10"), 0usize, "first 10 at 0");
+    assert.eqUsize(assert.isSome!(usize)(find!(i64)(xs, 20i64), "find first 20"), 1usize, "first 20 at 1");
+    assert.isNone!(usize)(find!(i64)(xs, 99i64), "find absent");
+
+    assert.eqUsize(assert.isSome!(usize)(findIf!(i64)(xs, func(x: in i64) -> bool { return x > 25i64; }), "findIf > 25"), 2usize, "findIf at 2");
+    assert.isNone!(usize)(findIf!(i64)(xs, func(x: in i64) -> bool { return x > 100i64; }), "findIf none");
+
+    assert.eqUsize(assert.isSome!(usize)(findLast!(i64)(xs, 10i64), "findLast 10"), 4usize, "last 10 at 4");
+    assert.eqUsize(assert.isSome!(usize)(findLast!(i64)(xs, 20i64), "findLast 20"), 3usize, "last 20 at 3");
+    assert.eqUsize(assert.isSome!(usize)(findLast!(i64)(xs, 30i64), "findLast 30"), 2usize, "last 30 at 2");
+    assert.isNone!(usize)(findLast!(i64)(xs, 99i64), "findLast absent");
+
+    assert.isTrue(contains!(i64)(xs, 30i64), "contains present");
+    assert.isFalse(contains!(i64)(xs, 31i64), "contains absent");
+}
+
+@test
+func testFindSliceStartsEndsCommonPrefix() {
+    let empty = List.new!(i64)();
+    let hay = [1i64, 2i64, 3i64, 2i64, 3i64, 4i64];
+
+    assert.eqUsize(assert.isSome!(usize)(findSlice!(i64)(hay, empty), "empty needle"), 0usize, "empty needle at 0");
+    assert.eqUsize(assert.isSome!(usize)(findSlice!(i64)(empty, empty), "empty in empty"), 0usize, "empty in empty at 0");
+    assert.isNone!(usize)(findSlice!(i64)(empty, [1i64]), "non-empty in empty");
+    assert.eqUsize(assert.isSome!(usize)(findSlice!(i64)(hay, [2i64, 3i64]), "findSlice first"), 1usize, "at 1");
+    assert.eqUsize(assert.isSome!(usize)(findSlice!(i64)(hay, [3i64, 4i64]), "findSlice tail"), 4usize, "at 4");
+    assert.eqUsize(assert.isSome!(usize)(findSlice!(i64)(hay, hay), "findSlice self"), 0usize, "self at 0");
+    assert.isNone!(usize)(findSlice!(i64)(hay, [2i64, 4i64]), "findSlice miss");
+    assert.isNone!(usize)(findSlice!(i64)(hay, [1i64, 2i64, 3i64, 2i64, 3i64, 4i64, 5i64]), "needle longer than hay");
+
+    assert.isTrue(startsWith!(i64)(hay, empty), "startsWith empty");
+    assert.isTrue(startsWith!(i64)(hay, [1i64, 2i64]), "startsWith match");
+    assert.isTrue(startsWith!(i64)(hay, hay), "startsWith self");
+    assert.isFalse(startsWith!(i64)(hay, [1i64, 3i64]), "startsWith mismatch");
+    assert.isFalse(startsWith!(i64)([1i64], [1i64, 2i64]), "startsWith longer prefix");
+
+    assert.isTrue(endsWith!(i64)(hay, empty), "endsWith empty");
+    assert.isTrue(endsWith!(i64)(hay, [3i64, 4i64]), "endsWith match");
+    assert.isTrue(endsWith!(i64)(hay, hay), "endsWith self");
+    assert.isFalse(endsWith!(i64)(hay, [2i64, 4i64]), "endsWith mismatch");
+    assert.isFalse(endsWith!(i64)([4i64], [3i64, 4i64]), "endsWith longer suffix");
+
+    assert.eqUsize(commonPrefixLen!(i64)(empty, hay), 0usize, "commonPrefix empty");
+    assert.eqUsize(commonPrefixLen!(i64)(hay, [1i64, 2i64, 9i64]), 2usize, "commonPrefix 2");
+    assert.eqUsize(commonPrefixLen!(i64)(hay, hay), 6usize, "commonPrefix identical");
+    assert.eqUsize(commonPrefixLen!(i64)([1i64, 2i64], [1i64, 2i64, 3i64]), 2usize, "commonPrefix shorter");
+    assert.eqUsize(commonPrefixLen!(i64)([9i64, 2i64], [1i64, 2i64]), 0usize, "commonPrefix none");
+}
+
+@test
+func testMinMaxExtrema() {
+    let empty = List.new!(i64)();
+    assert.isNone!(usize)(minElement!(i64)(empty), "minElement empty");
+    assert.isNone!(usize)(maxElement!(i64)(empty), "maxElement empty");
+    assert.isNone!((usize, usize))(minMaxIndex!(i64)(empty), "minMaxIndex empty");
+
+    let single = [42i64];
+    assert.eqUsize(assert.isSome!(usize)(minElement!(i64)(single), "min single"), 0usize, "min single");
+    assert.eqUsize(assert.isSome!(usize)(maxElement!(i64)(single), "max single"), 0usize, "max single");
+    let (smin, smax) = assert.isSome!((usize, usize))(minMaxIndex!(i64)(single), "minmax single");
+    assert.eqUsize(smin, 0usize, "minmax single lo");
+    assert.eqUsize(smax, 0usize, "minmax single hi");
+
+    // Duplicates verify first occurrence is returned
+    let xs = [5i64, 1i64, 9i64, 1i64, 9i64, 3i64];
+    assert.eqUsize(assert.isSome!(usize)(minElement!(i64)(xs), "min with ties"), 1usize, "first min index");
+    assert.eqUsize(assert.isSome!(usize)(maxElement!(i64)(xs), "max with ties"), 2usize, "first max index");
+    let (lo, hi) = assert.isSome!((usize, usize))(minMaxIndex!(i64)(xs), "minmax with ties");
+    assert.eqUsize(lo, 1usize, "minmax first min");
+    assert.eqUsize(hi, 2usize, "minmax first max");
+}
+
+@test
+func testBinarySearchAndBounds() {
+    let empty = List.new!(i64)();
+    assert.eqUsize(lowerBound!(i64)(empty, 5i64), 0usize, "lowerBound empty");
+    assert.eqUsize(upperBound!(i64)(empty, 5i64), 0usize, "upperBound empty");
+    let (elo, ehi) = equalRange!(i64)(empty, 5i64);
+    assert.eqUsize(elo, 0usize, "equalRange empty lo");
+    assert.eqUsize(ehi, 0usize, "equalRange empty hi");
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(empty, 5i64), "bsearch empty"), 0usize, "bsearch empty insert 0");
+
+    let single = [10i64];
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(single, 5i64), "single <"), 0usize, "before single");
+    assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(single, 10i64), "single =="), 0usize, "match single");
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(single, 15i64), "single >"), 1usize, "after single");
+
+    // Sorted slice with duplicates
+    let xs = [1i64, 2i64, 2i64, 2i64, 5i64, 7i64, 7i64, 10i64];
+    assert.eqUsize(lowerBound!(i64)(xs, 0i64), 0usize, "lowerBound < min");
+    assert.eqUsize(upperBound!(i64)(xs, 0i64), 0usize, "upperBound < min");
+    assert.eqUsize(lowerBound!(i64)(xs, 2i64), 1usize, "lowerBound dup");
+    assert.eqUsize(upperBound!(i64)(xs, 2i64), 4usize, "upperBound dup");
+    let (lo2, hi2) = equalRange!(i64)(xs, 2i64);
+    assert.eqUsize(lo2, 1usize, "equalRange(2) lo");
+    assert.eqUsize(hi2, 4usize, "equalRange(2) hi");
+
+    assert.eqUsize(lowerBound!(i64)(xs, 4i64), 4usize, "lowerBound missing mid");
+    assert.eqUsize(upperBound!(i64)(xs, 4i64), 4usize, "upperBound missing mid");
+    let (lo4, hi4) = equalRange!(i64)(xs, 4i64);
+    assert.eqUsize(lo4, 4usize, "equalRange(4) lo");
+    assert.eqUsize(hi4, 4usize, "equalRange(4) hi");
+
+    assert.eqUsize(lowerBound!(i64)(xs, 10i64), 7usize, "lowerBound max");
+    assert.eqUsize(upperBound!(i64)(xs, 10i64), 8usize, "upperBound max");
+    assert.eqUsize(lowerBound!(i64)(xs, 99i64), 8usize, "lowerBound > max");
+    assert.eqUsize(upperBound!(i64)(xs, 99i64), 8usize, "upperBound > max");
+
+    assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(xs, 1i64), "bsearch 1"), 0usize, "found 1");
+    assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(xs, 2i64), "bsearch 2"), 1usize, "found first 2");
+    assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(xs, 7i64), "bsearch 7"), 5usize, "found first 7");
+    assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(xs, 10i64), "bsearch 10"), 7usize, "found 10");
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(xs, 0i64), "bsearch 0"), 0usize, "insert 0");
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(xs, 3i64), "bsearch 3"), 4usize, "insert 3");
+    assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(xs, 99i64), "bsearch 99"), 8usize, "insert 99");
+}
+
+@test
+func testBinarySearchLargeSlice() {
+    var xs = List.withCap!(i64)(200usize);
+    for i in 0usize..200usize {
+        xs.push(cast!(i64)(i) * 2i64);
+    }
+    for i in 0usize..200usize {
+        let even = cast!(i64)(i) * 2i64;
+        let odd = even + 1i64;
+        assert.eqUsize(assert.isOk!(usize, usize)(binarySearch!(i64)(xs, even), "even found"), i, "even idx");
+        assert.eqUsize(assert.isErr!(usize, usize)(binarySearch!(i64)(xs, odd), "odd missing"), i + 1usize, "odd insert idx");
+    }
+}

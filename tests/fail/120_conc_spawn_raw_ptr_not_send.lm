@@ -1,0 +1,8 @@
+// EXPECT_ERROR: Send
+func main() {
+    let x = 1;
+    let p: *const i32 = unsafe(__addrOf!(i32)(x));
+    scope {
+        spawn { let _ = p; }
+    }
+}

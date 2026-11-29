@@ -1,0 +1,301 @@
+// Functional lazy adapters and eager consumers over pull iterators.
+
+import std.iter.{PullIter};
+import std.cmp.{Eq};
+import std.mem;
+import std.mem.{Clone};
+
+// Lazy iterator that transforms each element of an inner iterator with a mapping function.
+pub struct MapIter!(A, B, I: PullIter!(A)) {
+    inner: I,
+    f: func(own A) -> B,
+}
+
+// Wraps `self` in a `MapIter` that applies `f` to every yielded element.
+pub func map!(A, B, I: PullIter!(A))(self: own I, f: func(own A) -> B) -> MapIter!(A, B, I) {
+    return MapIter!(A, B, I) { inner: self, f: f };
+}
+
+// Pulls the next item from the underlying iterator and applies the mapping function.
+pub func next!(A, B, I: PullIter!(A))(self: inout MapIter!(A, B, I)) -> Option!(B) {
+    match self.inner.next() {
+        Some(v) => { return Some((self.f)(v)); }
+        None => { return None; }
+    }
+}
+
+impl!(A, B, I: PullIter!(A)) PullIter!(B) for MapIter!(A, B, I);
+
+// Lazy iterator that yields only elements matching a predicate.
+pub struct FilterIter!(T, I: PullIter!(T)) {
+    inner: I,
+    pred: func(in T) -> bool,
+}
+
+// Wraps `self` in a `FilterIter` yielding only items for which `pred` returns `true`.
+pub func filter!(T, I: PullIter!(T))(self: own I, pred: func(in T) -> bool) -> FilterIter!(T, I) {
+    return FilterIter!(T, I) { inner: self, pred: pred };
+}
+
+// Advances until the next element satisfies the predicate, returning `None` if exhausted.
+pub func next!(T, I: PullIter!(T))(self: inout FilterIter!(T, I)) -> Option!(T) {
+    while true {
+        match self.inner.next() {
+            Some(v) => {
+                if (self.pred)(v) { return Some(v); }
+            }
+            None => { return None; }
+        }
+    }
+    return None;
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for FilterIter!(T, I);
+
+// Lazy iterator that simultaneously filters and maps elements via a function returning `Option!(B)`.
+pub struct FilterMapIter!(A, B, I: PullIter!(A)) {
+    inner: I,
+    f: func(own A) -> Option!(B),
+}
+
+// Wraps `self` in a `FilterMapIter` yielding `b` whenever `f(a)` returns `Some(b)` and skipping `None`.
+pub func filterMap!(A, B, I: PullIter!(A))(self: own I, f: func(own A) -> Option!(B)) -> FilterMapIter!(A, B, I) {
+    return FilterMapIter!(A, B, I) { inner: self, f: f };
+}
+
+// Advances until `f` produces `Some(b)`, or returns `None` when the inner iterator is exhausted.
+pub func next!(A, B, I: PullIter!(A))(self: inout FilterMapIter!(A, B, I)) -> Option!(B) {
+    while true {
+        match self.inner.next() {
+            Some(v) => {
+                match (self.f)(v) {
+                    Some(b) => { return Some(b); }
+                    None => {}
+                }
+            }
+            None => { return None; }
+        }
+    }
+    return None;
+}
+
+impl!(A, B, I: PullIter!(A)) PullIter!(B) for FilterMapIter!(A, B, I);
+
+// Lazy iterator that maps each outer element to an inner iterator and flattens the results.
+pub struct FlatMapIter!(A, B, IB: PullIter!(B), IA: PullIter!(A)) {
+    outer: IA,
+    cur: Option!(IB),
+    f: func(own A) -> IB,
+}
+
+// Wraps `self` in a `FlatMapIter` that maps each element to a pull iterator using `f` and concatenates them.
+pub func flatMap!(A, B, IB: PullIter!(B), IA: PullIter!(A))(self: own IA, f: func(own A) -> IB) -> FlatMapIter!(A, B, IB, IA) {
+    let empty_cur: Option!(IB) = None;
+    return FlatMapIter!(A, B, IB, IA) { outer: self, cur: empty_cur, f: f };
+}
+
+// Pulls the next element from the current inner iterator, advancing the outer iterator as needed.
+pub func next!(A, B, IB: PullIter!(B), IA: PullIter!(A))(self: inout FlatMapIter!(A, B, IB, IA)) -> Option!(B) {
+    while true {
+        var empty_ib: Option!(IB) = None;
+        var cur_opt = mem.replace!(Option!(IB))(self.cur, empty_ib);
+        match cur_opt {
+            Some(inner_it) => {
+                var mit = inner_it;
+                match mit.next() {
+                    Some(v) => {
+                        self.cur = Some(mit);
+                        return Some(v);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        match self.outer.next() {
+            Some(a) => {
+                self.cur = Some((self.f)(a));
+            }
+            None => { return None; }
+        }
+    }
+    return None;
+}
+
+impl!(A, B, IB: PullIter!(B), IA: PullIter!(A)) PullIter!(B) for FlatMapIter!(A, B, IB, IA);
+
+// Lazy iterator that inserts a cloned separator between every adjacent pair of elements.
+pub struct IntersperseIter!(T: Clone, I: PullIter!(T)) {
+    inner: I,
+    sep: T,
+    pending: Option!(T),
+    started: bool,
+    emit_sep: bool,
+}
+
+// Wraps `self` in an `IntersperseIter` that emits clones of `sep` between consecutive elements.
+pub func intersperse!(T: Clone, I: PullIter!(T))(self: own I, sep: own T) -> IntersperseIter!(T, I) {
+    let empty_p: Option!(T) = None;
+    return IntersperseIter!(T, I) {
+        inner: self,
+        sep: sep,
+        pending: empty_p,
+        started: false,
+        emit_sep: false,
+    };
+}
+
+// Advances the intersperse iterator, alternating between separator clones and underlying elements.
+pub func next!(T: Clone, I: PullIter!(T))(self: inout IntersperseIter!(T, I)) -> Option!(T) {
+    if !self.started {
+        self.started = true;
+        return self.inner.next();
+    }
+    if self.emit_sep {
+        self.emit_sep = false;
+        var empty_t: Option!(T) = None;
+        return mem.replace!(Option!(T))(self.pending, empty_t);
+    }
+    match self.inner.next() {
+        Some(v) => {
+            self.pending = Some(v);
+            self.emit_sep = true;
+            return Some(self.sep.clone());
+        }
+        None => { return None; }
+    }
+}
+
+impl!(T: Clone, I: PullIter!(T)) PullIter!(T) for IntersperseIter!(T, I);
+
+// Lazy iterator that suppresses consecutive duplicate elements according to `Eq`.
+pub struct DedupIter!(T: Eq + Clone, I: PullIter!(T)) {
+    inner: I,
+    prev: Option!(T),
+}
+
+// Wraps `self` in a `DedupIter` that skips consecutive equal elements, yielding the first of each run.
+pub func dedup!(T: Eq + Clone, I: PullIter!(T))(self: own I) -> DedupIter!(T, I) {
+    let empty_prev: Option!(T) = None;
+    return DedupIter!(T, I) { inner: self, prev: empty_prev };
+}
+
+func optEq!(T: Eq)(opt: in Option!(T), v: in T) -> bool {
+    match opt {
+        Some(p) => { return p.eq(v); }
+        None => { return false; }
+    }
+}
+
+// Advances past any elements equal to the previously yielded item and returns the next distinct item.
+pub func next!(T: Eq + Clone, I: PullIter!(T))(self: inout DedupIter!(T, I)) -> Option!(T) {
+    while true {
+        match self.inner.next() {
+            Some(v) => {
+                if !optEq!(T)(self.prev, v) {
+                    self.prev = Some(v.clone());
+                    return Some(v);
+                }
+            }
+            None => { return None; }
+        }
+    }
+    return None;
+}
+
+impl!(T: Eq + Clone, I: PullIter!(T)) PullIter!(T) for DedupIter!(T, I);
+
+// Stateful lazy mapping iterator that threads mutable state `S` across elements and may stop early on `None`.
+pub struct ScanIter!(T, S, B, I: PullIter!(T)) {
+    inner: I,
+    state: S,
+    f: func(inout S, own T) -> Option!(B),
+}
+
+// Wraps `self` in a `ScanIter` initialized with state `init`, calling `f(state, item)` for each element.
+pub func scan!(T, S, B, I: PullIter!(T))(self: own I, init: own S, f: func(inout S, own T) -> Option!(B)) -> ScanIter!(T, S, B, I) {
+    return ScanIter!(T, S, B, I) { inner: self, state: init, f: f };
+}
+
+// Pulls the next inner element and invokes the scan closure with the mutable state.
+pub func next!(T, S, B, I: PullIter!(T))(self: inout ScanIter!(T, S, B, I)) -> Option!(B) {
+    match self.inner.next() {
+        Some(v) => { return (self.f)(self.state, v); }
+        None => { return None; }
+    }
+}
+
+impl!(T, S, B, I: PullIter!(T)) PullIter!(B) for ScanIter!(T, S, B, I);
+
+// =========================================================================
+// Eager Consumers
+// =========================================================================
+
+// Eagerly folds every element of `self` into an accumulator starting from `init`.
+pub func fold!(T, Acc, I: PullIter!(T))(self: own I, init: own Acc, f: inout func(own Acc, own T) -> Acc) -> Acc {
+    var src = self;
+    var acc = init;
+    while true {
+        match src.next() {
+            Some(v) => { acc = f(acc, v); }
+            None => { break; }
+        }
+    }
+    return acc;
+}
+
+// Eagerly reduces `self` using its first element as the initial accumulator.
+// Returns `None` if `self` is empty.
+pub func reduce!(T, I: PullIter!(T))(self: own I, f: inout func(own T, own T) -> T) -> Option!(T) {
+    var src = self;
+    match src.next() {
+        None => { return None; }
+        Some(first) => {
+            var acc = first;
+            while true {
+                match src.next() {
+                    Some(v) => { acc = f(acc, v); }
+                    None => { break; }
+                }
+            }
+            return Some(acc);
+        }
+    }
+}
+
+// Eagerly sums all `i64` elements of `self`, returning `0` if empty.
+pub func sumI64!(I: PullIter!(i64))(self: own I) -> i64 {
+    var src = self;
+    var total: i64 = 0i64;
+    while true {
+        match src.next() {
+            Some(v) => { total += v; }
+            None => { break; }
+        }
+    }
+    return total;
+}
+
+// Eagerly multiplies all `i64` elements of `self`, returning `1` if empty.
+pub func productI64!(I: PullIter!(i64))(self: own I) -> i64 {
+    var src = self;
+    var total: i64 = 1i64;
+    while true {
+        match src.next() {
+            Some(v) => { total *= v; }
+            None => { break; }
+        }
+    }
+    return total;
+}
+
+// Consumes `self`, invoking `f` once for each element in order.
+pub func forEach!(T, I: PullIter!(T))(self: own I, f: inout func(own T)) {
+    var src = self;
+    while true {
+        match src.next() {
+            Some(v) => { f(v); }
+            None => { break; }
+        }
+    }
+}

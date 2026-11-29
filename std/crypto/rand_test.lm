@@ -1,0 +1,51 @@
+// Unit tests for std.crypto.rand (fillBytes, nextU64, empty buffer, entropy sanity).
+
+import std.testing.assert;
+import std.crypto.consttime;
+
+@test
+func test_fill_bytes_empty_and_non_zero() {
+    // Empty buffer succeeds without error
+    var empty: [0]u8 = [];
+    let _ = assert.isOk(fillBytes(empty), "fillBytes empty buffer");
+
+    // 32-byte fill produces non-zero entropy and differs between calls
+    var a: [32]u8 = [0u8; 32];
+    var b: [32]u8 = [0u8; 32];
+    let _ = assert.isOk(fillBytes(a), "fillBytes a");
+    let _ = assert.isOk(fillBytes(b), "fillBytes b");
+
+    let zeros: [32]u8 = [0u8; 32];
+    assert.isFalse(consttime.equal(a, zeros), "32 random bytes should not be all zero");
+    assert.isFalse(consttime.equal(b, zeros), "second 32 random bytes should not be all zero");
+    assert.isFalse(consttime.equal(a, b), "two 32-byte random draws must differ");
+}
+
+@test
+func test_fill_bytes_large_diversity() {
+    var buf: [512]u8 = [0u8; 512];
+    let _ = assert.isOk(fillBytes(buf), "fillBytes 512");
+
+    var seen: [256]bool = [false; 256];
+    var distinct: usize = 0usize;
+    for i in 0usize..512usize {
+        let idx = cast!(usize)(buf[i]);
+        if !seen[idx] {
+            seen[idx] = true;
+            distinct += 1usize;
+        }
+    }
+    // Expected distinct values in 512 uniform random bytes is ~221; >128 is overwhelmingly certain
+    assert.gt(cast!(i64)(distinct), 128i64, "512 random bytes should cover >128 distinct byte values");
+}
+
+@test
+func test_next_u64() {
+    let a = assert.isOk(nextU64(), "nextU64 a");
+    let b = assert.isOk(nextU64(), "nextU64 b");
+    let c = assert.isOk(nextU64(), "nextU64 c");
+
+    // At least one pair must differ and not all be zero
+    assert.isFalse(a == 0u64 && b == 0u64 && c == 0u64, "three random u64s should not all be zero");
+    assert.isFalse(a == b && b == c, "three random u64s should not all be equal");
+}

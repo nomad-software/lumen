@@ -1,0 +1,258 @@
+// Unit tests for std.crypto.tls (record framing, RFC 8448 HKDF-Expand-Label & Derive-Secret, AEAD RecordProtector).
+
+import std.crypto.aesgcm;
+import std.crypto.hkdf;
+import std.encoding.hex;
+import std.testing.assert;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidRecord => 1,
+        Error.PayloadTooLarge => 2,
+        Error.CryptoError => 3,
+        Error.DecryptFailed => 4,
+    };
+}
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+@test
+func test_tls_constants_and_record_framing() {
+    assert.eqI64(cast!(i64)(CONTENT_CHANGE_CIPHER_SPEC), 20i64, "CCS = 20");
+    assert.eqI64(cast!(i64)(CONTENT_ALERT), 21i64, "Alert = 21");
+    assert.eqI64(cast!(i64)(CONTENT_HANDSHAKE), 22i64, "Handshake = 22");
+    assert.eqI64(cast!(i64)(CONTENT_APP_DATA), 23i64, "AppData = 23");
+    assert.eqI64(cast!(i64)(LEGACY_VERSION), 0x0303i64, "LEGACY_VERSION = 0x0303");
+
+    // Empty payload record round-trip
+    let rec0 = Record {
+        content_type: CONTENT_HANDSHAKE,
+        legacy_version: LEGACY_VERSION,
+        payload: List.new!(u8)(),
+    };
+    let wire0 = assert.isOk!(List!(u8), Error)(encodeRecord(rec0), "encode empty record");
+    assert.eqUsize(wire0.len(), 5usize, "empty record is 5 bytes");
+    let (dec_rec0, dec_n0) = assert.isOk!((Record, usize), Error)(decodeRecord(wire0), "decode empty record");
+    assert.eqUsize(dec_n0, 5usize, "consumed 5 bytes");
+    assert.eqI64(cast!(i64)(dec_rec0.content_type), 22i64, "decoded content_type");
+    assert.eqI64(cast!(i64)(dec_rec0.legacy_version), 0x0303i64, "decoded legacy_version");
+    assert.eqUsize(dec_rec0.payload.len(), 0usize, "decoded empty payload");
+
+    // Two concatenated records decoded sequentially
+    var p1 = List.new!(u8)();
+    p1.push(0xAAu8);
+    p1.push(0xBBu8);
+    p1.push(0xCCu8);
+    let rec1 = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: p1 };
+    var p2 = List.new!(u8)();
+    p2.push(0x01u8);
+    p2.push(0x00u8);
+    let rec2 = Record { content_type: CONTENT_ALERT, legacy_version: 0x0301u16, payload: p2 };
+
+    var stream = assert.isOk!(List!(u8), Error)(encodeRecord(rec1), "encode rec1");
+    let w2 = assert.isOk!(List!(u8), Error)(encodeRecord(rec2), "encode rec2");
+    for i in 0usize..w2.len() { stream.push(w2[i]); }
+
+    let (d1_rec, d1_n) = assert.isOk!((Record, usize), Error)(decodeRecord(stream), "decode first record");
+    assert.eqUsize(d1_n, 8usize, "rec1 consumed 8 bytes");
+    let exp1: [3]u8 = [0xAAu8, 0xBBu8, 0xCCu8];
+    assert.eqBytes(d1_rec.payload, exp1, "rec1 payload");
+
+    let (d2_rec, d2_n) = assert.isOk!((Record, usize), Error)(decodeRecord(stream[d1_n..stream.len()]), "decode second record");
+    assert.eqUsize(d2_n, 7usize, "rec2 consumed 7 bytes");
+    assert.eqI64(cast!(i64)(d2_rec.content_type), 21i64, "rec2 content_type");
+    assert.eqI64(cast!(i64)(d2_rec.legacy_version), 0x0301i64, "rec2 legacy_version");
+    let exp2: [2]u8 = [0x01u8, 0x00u8];
+    assert.eqBytes(d2_rec.payload, exp2, "rec2 payload");
+}
+
+@test
+func test_tls_record_framing_boundaries_and_errors() {
+    // Max valid payload: 16640 bytes
+    var max_payload = List.withCap!(u8)(16640usize);
+    for i in 0usize..16640usize { max_payload.push(cast!(u8)(i & 0xFFusize)); }
+    let max_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: max_payload };
+    let wire_max = assert.isOk!(List!(u8), Error)(encodeRecord(max_rec), "encode 16640-byte record");
+    assert.eqUsize(wire_max.len(), 16645usize, "5 + 16640");
+    let (dec_max_rec, _) = assert.isOk!((Record, usize), Error)(decodeRecord(wire_max), "decode 16640-byte record");
+    assert.eqUsize(dec_max_rec.payload.len(), 16640usize, "decoded max len");
+
+    // Oversized payload: 16641 bytes -> PayloadTooLarge
+    var over = List.withCap!(u8)(16641usize);
+    for _ in 0usize..16641usize { over.push(0u8); }
+    let over_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: over };
+    let over_err = assert.isErr!(List!(u8), Error)(encodeRecord(over_rec), "oversized encode");
+    assert.eqI64(cast!(i64)(errTag(over_err)), 2i64, "PayloadTooLarge");
+
+    // decodeRecord errors: <5 bytes, truncated payload, declared len > 16640
+    let short4: [4]u8 = [23u8, 3u8, 3u8, 0u8];
+    let e_short = assert.isErr!((Record, usize), Error)(decodeRecord(short4), "short4");
+    assert.eqI64(cast!(i64)(errTag(e_short)), 1i64, "short4 InvalidRecord");
+
+    let trunc: [7]u8 = [23u8, 3u8, 3u8, 0u8, 10u8, 1u8, 2u8];
+    let e_trunc = assert.isErr!((Record, usize), Error)(decodeRecord(trunc), "truncated");
+    assert.eqI64(cast!(i64)(errTag(e_trunc)), 1i64, "truncated InvalidRecord");
+
+    // Declared length = 16641 (0x4101)
+    let hdr_over: [5]u8 = [23u8, 3u8, 3u8, 0x41u8, 0x01u8];
+    let e_over = assert.isErr!((Record, usize), Error)(decodeRecord(hdr_over), "hdr over");
+    assert.eqI64(cast!(i64)(errTag(e_over)), 1i64, "len>16640 InvalidRecord");
+}
+
+@test
+func test_tls_rfc8448_key_schedule_vectors() {
+    // RFC 8448 §3 Early Secret = HKDF-Extract(0^32, 0^32)
+    let zeros32: [32]u8 = [0u8; 32];
+    let early = hkdf.extract(zeros32, zeros32);
+    assert.eqStr(
+        hex.encode(early),
+        "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a",
+        "RFC 8448 early secret"
+    );
+
+    // Derive-Secret(early, "derived", "")
+    let empty: [0]u8 = [];
+    let derived = deriveSecret(early, "derived", empty);
+    assert.eqStr(
+        hex.encode(derived),
+        "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba",
+        "RFC 8448 Derive-Secret(early, 'derived', '')"
+    );
+
+    // HKDF-Expand-Label for "key" (16 bytes) and "iv" (12 bytes)
+    var k16: [16]u8 = [0u8; 16];
+    var iv12: [12]u8 = [0u8; 12];
+    assert.isTrue(hkdfExpandLabel(derived, "key", empty, k16), "expand key succeeds");
+    assert.isTrue(hkdfExpandLabel(derived, "iv", empty, iv12), "expand iv succeeds");
+    assert.eqStr(hex.encode(k16), "dbcdd131d8cc2215797646af02e12787", "derived->key16");
+    assert.eqStr(hex.encode(iv12), "41e2938f405524502cffd9fc", "derived->iv12");
+
+    // Over-length dst (> 8160 bytes) returns false
+    var too_big = List.withCap!(u8)(8161usize);
+    for _ in 0usize..8161usize { too_big.push(0u8); }
+    assert.isFalse(hkdfExpandLabel(derived, "key", empty, too_big), "oversized hkdfExpandLabel returns false");
+}
+
+func runProtectorSuiteTest(suite: CipherSuite) {
+    var secret: [32]u8 = [0u8; 32];
+    for i in 0usize..32usize { secret[i] = cast!(u8)(0xA0usize + i); }
+
+    var sender = fromTrafficSecret(suite, secret);
+    var receiver = fromTrafficSecret(suite, secret);
+
+    // Record 0: handshake message
+    let r0 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_HANDSHAKE, "ClientFinished".bytes()), "seal r0");
+    assert.eqI64(cast!(i64)(r0.content_type), 23i64, "outer type is CONTENT_APP_DATA");
+    assert.eqI64(cast!(i64)(r0.legacy_version), 0x0303i64, "outer legacy_version");
+    let (o0_ty, o0_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r0), "open r0");
+    assert.eqI64(cast!(i64)(o0_ty), 22i64, "inner type handshake");
+    assert.eqBytes(o0_data, "ClientFinished".bytes(), "r0 plaintext");
+
+    // Record 1 & Record 2: identical plaintexts must encrypt to different ciphertexts (sequence increments nonce)
+    let r1 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, "same message".bytes()), "seal r1");
+    let r2 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, "same message".bytes()), "seal r2");
+    assert.isFalse(strEq(hex.encode(r1.payload), hex.encode(r2.payload)), "distinct ciphertexts for seq 1 vs seq 2");
+
+    // Out-of-order delivery (passing r2 when receiver expects seq 1) fails without advancing receiver seq
+    let e_ooo = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(r2), "out-of-order r2");
+    assert.eqI64(cast!(i64)(errTag(e_ooo)), 4i64, "out-of-order DecryptFailed");
+
+    // Receiver can still decrypt r1 then r2 in order!
+    let (o1_ty, o1_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r1), "open r1");
+    assert.eqI64(cast!(i64)(o1_ty), 23i64, "inner type app_data");
+    assert.eqBytes(o1_data, "same message".bytes(), "r1 plaintext");
+
+    let (o2_ty, o2_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r2), "open r2");
+    assert.eqI64(cast!(i64)(o2_ty), 23i64, "inner type app_data");
+    assert.eqBytes(o2_data, "same message".bytes(), "r2 plaintext");
+
+    // Record 3: empty plaintext alert
+    let empty: [0]u8 = [];
+    let r3 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_ALERT, empty), "seal empty alert");
+    let (o3_ty, o3_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r3), "open empty alert");
+    assert.eqI64(cast!(i64)(o3_ty), 21i64, "inner type alert");
+    assert.eqUsize(o3_data.len(), 0usize, "empty plaintext preserved");
+
+    // Record 4: large 2048-byte application data + tampered ciphertext & tampered AAD checks
+    var big = List.withCap!(u8)(2048usize);
+    for i in 0usize..2048usize { big.push(cast!(u8)((i * 7usize + 1usize) & 0xFFusize)); }
+    let r4 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, big), "seal 2048 bytes");
+
+    // Tampered ciphertext rejected
+    var bad_ct_payload = List.withCap!(u8)(r4.payload.len());
+    for i in 0usize..r4.payload.len() { bad_ct_payload.push(r4.payload[i]); }
+    bad_ct_payload[10usize] = bad_ct_payload[10usize] ^ 0x01u8;
+    let bad_ct_rec = Record { content_type: r4.content_type, legacy_version: r4.legacy_version, payload: bad_ct_payload };
+    let e_ct = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_ct_rec), "tampered ct");
+    assert.eqI64(cast!(i64)(errTag(e_ct)), 4i64, "tampered ct DecryptFailed");
+
+    // Tampered AAD (outer content_type changed) rejected
+    var bad_aad_payload = List.withCap!(u8)(r4.payload.len());
+    for i in 0usize..r4.payload.len() { bad_aad_payload.push(r4.payload[i]); }
+    let bad_aad_rec = Record { content_type: CONTENT_HANDSHAKE, legacy_version: r4.legacy_version, payload: bad_aad_payload };
+    let e_aad = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_aad_rec), "tampered aad");
+    assert.eqI64(cast!(i64)(errTag(e_aad)), 4i64, "tampered aad DecryptFailed");
+
+    // Short payload (< 17 bytes) rejected
+    var short_pl = List.withCap!(u8)(16usize);
+    for _ in 0usize..16usize { short_pl.push(0u8); }
+    let short_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: short_pl };
+    let e_short = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(short_rec), "short payload");
+    assert.eqI64(cast!(i64)(errTag(e_short)), 4i64, "short payload DecryptFailed");
+
+    // Original unmodified r4 still decrypts cleanly
+    let (_, o4_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r4), "open r4");
+    assert.eqBytes(o4_data, big, "2048-byte plaintext matches");
+}
+
+@test
+func test_tls_record_protector_both_cipher_suites() {
+    runProtectorSuiteTest(CipherSuite.TlsAes128GcmSha256);
+    runProtectorSuiteTest(CipherSuite.TlsChaCha20Poly1305Sha256);
+}
+
+@test
+func test_tls_open_record_zero_padding_and_invalid_all_zero_inner() {
+    // Manually construct an AES-128-GCM record with trailing 0x00 padding after inner_type,
+    // and one with all-zero decrypted inner plaintext (no non-zero content type -> InvalidRecord).
+    let secret: [32]u8 = [0x5Au8; 32];
+    var receiver = fromTrafficSecret(CipherSuite.TlsAes128GcmSha256, secret);
+
+    var key: [16]u8 = [0u8; 16];
+    var iv: [12]u8 = [0u8; 12];
+    let empty: [0]u8 = [];
+    let _ = hkdfExpandLabel(secret, "key", empty, key);
+    let _ = hkdfExpandLabel(secret, "iv", empty, iv);
+
+    // Record 0 (seq=0 => nonce == iv): plaintext "ok" + CONTENT_APP_DATA + 4 zero padding bytes
+    let inner0: [7]u8 = [0x6Fu8, 0x6Bu8, CONTENT_APP_DATA, 0u8, 0u8, 0u8, 0u8];
+    let ct_len0: usize = 7usize + 16usize;
+    let aad0: [5]u8 = [CONTENT_APP_DATA, 0x03u8, 0x03u8, 0u8, cast!(u8)(ct_len0)];
+    var ct0 = List.withCap!(u8)(ct_len0);
+    for _ in 0usize..ct_len0 { ct0.push(0u8); }
+    let _ = assert.isOk!(usize, aesgcm.Error)(aesgcm.sealInto(key, iv, aad0, inner0, ct0), "manual padded seal");
+
+    let rec0 = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: ct0 };
+    let (dec0_ty, dec0_data) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(rec0), "open padded record");
+    assert.eqI64(cast!(i64)(dec0_ty), 23i64, "recovered inner_type after stripping zeros");
+    assert.eqBytes(dec0_data, "ok".bytes(), "recovered plaintext without trailing zeros");
+
+    // Record 1 (seq=1 => iv ^ 1): all-zero inner plaintext -> InvalidRecord
+    var nonce1 = iv;
+    nonce1[11usize] = nonce1[11usize] ^ 1u8;
+    let inner1: [4]u8 = [0u8, 0u8, 0u8, 0u8];
+    let ct_len1: usize = 4usize + 16usize;
+    let aad1: [5]u8 = [CONTENT_APP_DATA, 0x03u8, 0x03u8, 0u8, cast!(u8)(ct_len1)];
+    var ct1 = List.withCap!(u8)(ct_len1);
+    for _ in 0usize..ct_len1 { ct1.push(0u8); }
+    let _ = assert.isOk!(usize, aesgcm.Error)(aesgcm.sealInto(key, nonce1, aad1, inner1, ct1), "manual all-zero seal");
+
+    let rec1 = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: ct1 };
+    let e_zero = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(rec1), "all-zero inner");
+    assert.eqI64(cast!(i64)(errTag(e_zero)), 1i64, "all-zero inner -> InvalidRecord");
+
+    // Touch Error.CryptoError variant for enum coverage
+    assert.eqI64(cast!(i64)(errTag(Error.CryptoError)), 3i64, "CryptoError variant");
+}

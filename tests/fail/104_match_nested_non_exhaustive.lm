@@ -1,0 +1,9 @@
+// EXPECT_ERROR: exhaustive
+func main() {
+    let t = (true, false);
+    let x = match t {
+        (true, true) => 1,
+        (false, _) => 2,
+    };
+    let _ = x;
+}

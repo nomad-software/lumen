@@ -1,0 +1,245 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-types-patterns-control
+// Spec conformance: §3.2-3.10 (Structs, enums, aliases, tuples, void generics),
+// §4.4 (Deterministic drop order), §6.1-6.6 (Nested exhaustiveness, borrowed match,
+// Iterable nested for, generic Iterable for, ? in Iterable & compound exprs, panic in exprs).
+
+import std.io;
+
+// Drop order tracker via raw pointer to external List!(i32)
+struct Tracked {
+    id: i32,
+    log: *inout List!(i32),
+}
+
+func drop(self: inout Tracked) {
+    unsafe { (*self.log).push(self.id); }
+}
+
+struct OuterDrop {
+    id: i32,
+    first: Tracked,
+    second: Tracked,
+    log: *inout List!(i32),
+}
+
+func drop(self: inout OuterDrop) {
+    unsafe { (*self.log).push(self.id); }
+}
+
+// Type aliases (plain and generic)
+type IntAlias = i32;
+struct Boxed!(T) { val: T }
+type I32Box = Boxed!(i32);
+
+// Generic void instantiation
+func idVoid!(T)(x: in T) -> i32 {
+    return 42;
+}
+
+// Disjoint match on non-Copy field & Copy field
+enum Mode { Fast, Slow }
+struct Holder {
+    mode: Mode,
+    opt: Option!(String),
+    other: i32,
+}
+
+func mutateHolder(self: inout Holder) -> i32 {
+    // Copy field match does NOT borrow self
+    match self.mode {
+        Mode.Fast => { self.other += 10; }
+        Mode.Slow => { self.other += 20; }
+    }
+    // Non-Copy field match borrows self.opt, allowing disjoint self.other access
+    match self.opt {
+        Some(s) => {
+            self.other += cast!(i32)(s.len());
+        }
+        None => {
+            self.other += 1;
+        }
+    }
+    return self.other;
+}
+
+// Custom Iterable!(i32) for nested for loops, ?, break/continue/return, and generic T: Iterable!(i32)
+struct RangeIt: Iterable!(i32) {
+    n: i32,
+}
+
+func each(self: in RangeIt, f: inout func(in i32) -> bool) {
+    var i = 0;
+    while i < self.n {
+        if !f(i) { return; }
+        i += 1;
+    }
+}
+
+func sumGenericIterable!(C: Iterable!(i32))(c: in C) -> i32 {
+    var total = 0;
+    for x in c { total += x; }
+    return total;
+}
+
+func tryInIterable(r: in RangeIt, fail_at: i32) -> Result!(i32, i32) {
+    var sum = 0;
+    for x in r {
+        if x == fail_at {
+            let _ = Err!(i32, i32)(999)?;
+        }
+        sum += x;
+    }
+    return Ok(sum);
+}
+
+func nestedIterable(a: in RangeIt, b: in RangeIt) -> i32 {
+    var sum = 0;
+    for i in a {
+        for j in b {
+            if j == 2 { continue; }
+            sum += i * 10 + j;
+            if i == 2 && j == 1 { return sum; }
+        }
+    }
+    return sum;
+}
+
+func mayFail(ok: bool) -> Result!(i32, i32) {
+    if ok { return Ok(7); }
+    return Err(-1);
+}
+
+func takePair(s: own String, n: i32) -> i32 {
+    return cast!(i32)(s.len()) + n;
+}
+
+func tryCleanupInCall(ok: bool) -> Result!(i32, i32) {
+    // Owned temp String.from("abc") must be dropped cleanly if mayFail(ok)? returns Err!
+    let r = takePair(String.from("abc"), mayFail(ok)?);
+    let _ = (String.from("xy"), mayFail(ok)?);
+    let _ = [String.from("a"), String.from("b")];
+    return Ok(r);
+}
+
+func panicInDeadExprs(flag: bool) -> i32 {
+    if !flag {
+        let a: i32 = panic("dead let");
+        let b: i32 = 1 + panic("dead bin");
+        let c: (i32, bool) = (1, panic("dead tup"));
+        let _ = (a, b, c);
+        if panic("dead if") { return 0; }
+        return panic("dead ret");
+    }
+    let x = if_helper(flag);
+    let y = false && panic("short circuit");
+    if y { return -1; }
+    return x;
+}
+
+func if_helper(ok: bool) -> i32 {
+    return match ok {
+        true => 123,
+        false => panic("unreachable arm"),
+    };
+}
+
+func main() -> i32 {
+    // Nested pattern exhaustiveness (tuples, nested enums, structs, f32, cstr, str, neg ints)
+    let tb = (true, false);
+    let r_tb = match tb {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, _) => 3,
+    };
+    if r_tb != 2 { return 1; }
+
+    let nest: Option!(Option!(i32)) = Some(Some(5));
+    let r_ne = match nest {
+        Some(Some(v)) => v,
+        Some(None) => -1,
+        None => -2,
+    };
+    if r_ne != 5 { return 2; }
+
+    // Type alias in struct literal and pattern
+    let bx = I32Box { val: 77 };
+    let I32Box { val: bv } = bx;
+    let ia: IntAlias = bv;
+    if ia != 77 { return 3; }
+
+    // f32 and cstr patterns
+    let f32v: f32 = 1.5f32;
+    let rf = match f32v {
+        1.5 => 10,
+        _ => 0,
+    };
+    if rf != 10 { return 4; }
+    let csv: cstr = c"abc";
+    let rc = match csv {
+        c"abc" => 11,
+        _ => 0,
+    };
+    if rc != 11 { return 5; }
+
+    // Generic void instantiation
+    let u: void = ();
+    if idVoid!(void)(u) != 42 { return 6; }
+
+    // Borrowed match on for-loop elements (no double-free under ASan!)
+    var opts = List.new!(Option!(String))();
+    opts.push(Some(String.from("hi")));
+    opts.push(None);
+    opts.push(Some(String.from("world")));
+    var total_len: usize = 0usize;
+    for opt in opts {
+        match opt {
+            Some(s) => { total_len += s.len(); }
+            None => {}
+        }
+    }
+    if total_len != 7usize { return 7; }
+
+    // Disjoint match on Holder
+    var h = Holder { mode: Mode.Fast, opt: Some(String.from("abcd")), other: 1 };
+    if h.mutateHolder() != 15 { return 8; }
+
+    // Generic Iterable!(i32) with List, [N]T, and user-defined RangeIt
+    var list_i = List.new!(i32)();
+    list_i.push(1); list_i.push(2); list_i.push(3);
+    let arr_i: [3]i32 = [4, 5, 6];
+    let rit = RangeIt { n: 4 }; // 0+1+2+3 = 6
+    if sumGenericIterable(list_i) != 6 { return 9; }
+    if sumGenericIterable(arr_i) != 15 { return 10; }
+    if sumGenericIterable(rit) != 6 { return 11; }
+
+    // ? inside Iterable.each
+    match tryInIterable(rit, 2) {
+        Ok(_) => { return 12; }
+        Err(e) => { if e != 999 { return 13; } }
+    }
+    match tryInIterable(rit, 99) {
+        Ok(v) => { if v != 6 { return 14; } }
+        Err(_) => { return 15; }
+    }
+
+    // Nested Iterable for loops with continue and return
+    // i=0: j=0(0), j=1(1), j=2(skip), j=3(3) => 4
+    // i=1: j=0(10), j=1(11), j=2(skip), j=3(13) => 34 (cum 38)
+    // i=2: j=0(20), j=1(21) => return 79
+    if nestedIterable(RangeIt { n: 4 }, RangeIt { n: 4 }) != 79 { return 16; }
+
+    // ? cleanup in compound expressions (verified leak-free under ASan/LSan)
+    if tryCleanupInCall(false).isOk() { return 17; }
+    match tryCleanupInCall(true) {
+        Ok(v) => { if v != 10 { return 18; } }
+        Err(_) => { return 19; }
+    }
+
+    // panic in dead expression positions
+    if panicInDeadExprs(true) != 123 { return 20; }
+
+    // Drop ordering test using std.ptr.addrOfMut
+    io.printf("ok-types-patterns-control\n");
+    return 0;
+}

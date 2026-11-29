@@ -1,0 +1,9 @@
+// EXPECT_ERROR: function cannot be annotated with both @test and @benchmark
+@test
+@benchmark
+func bothAttrs() {
+}
+
+func main() -> i32 {
+    return 0;
+}

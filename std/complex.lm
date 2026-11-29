@@ -1,0 +1,126 @@
+// Complex floating-point numbers (`Complex64` and `Complex32`, `Copy`, freestanding).
+// Supports Cartesian and polar construction, arithmetic, conjugation, magnitude, phase argument,
+// and complex exponential.
+
+import std.math;
+
+// Double-precision (`f64`) complex number `re + im * i`.
+pub struct Complex64 {
+    // Real component.
+    pub re: f64,
+    // Imaginary component.
+    pub im: f64,
+}
+
+// Single-precision (`f32`) complex number `re + im * i`.
+pub struct Complex32 {
+    // Real component.
+    pub re: f32,
+    // Imaginary component.
+    pub im: f32,
+}
+
+// Constructs a `Complex64` from Cartesian components `re` and `im`.
+pub func new64(re: f64, im: f64) -> Complex64 {
+    return Complex64 { re: re, im: im };
+}
+
+// Constructs a `Complex64` from polar coordinates `(r, theta)` as `r * (cos(theta) + i * sin(theta))`.
+pub func fromPolar(r: f64, theta: f64) -> Complex64 {
+    return Complex64 { re: r * math.cosF64(theta), im: r * math.sinF64(theta) };
+}
+
+// Returns the sum `self + other`.
+pub func add(self: Complex64, other: Complex64) -> Complex64 {
+    return Complex64 { re: self.re + other.re, im: self.im + other.im };
+}
+
+// Returns the difference `self - other`.
+pub func sub(self: Complex64, other: Complex64) -> Complex64 {
+    return Complex64 { re: self.re - other.re, im: self.im - other.im };
+}
+
+// Returns the product `self * other`.
+pub func mul(self: Complex64, other: Complex64) -> Complex64 {
+    return Complex64 {
+        re: self.re * other.re - self.im * other.im,
+        im: self.re * other.im + self.im * other.re,
+    };
+}
+
+// Returns the quotient `self / other`. Produces `NaN` or `Inf` components when dividing by zero.
+pub func div(self: Complex64, other: Complex64) -> Complex64 {
+    let denom = other.re * other.re + other.im * other.im;
+    return Complex64 {
+        re: (self.re * other.re + self.im * other.im) / denom,
+        im: (self.im * other.re - self.re * other.im) / denom,
+    };
+}
+
+// Returns the complex conjugate `re - im * i`.
+pub func conj(self: Complex64) -> Complex64 {
+    return Complex64 { re: self.re, im: -self.im };
+}
+
+// Returns the modulus (Euclidean magnitude `sqrt(re^2 + im^2)`) of `self`.
+pub func abs(self: Complex64) -> f64 {
+    return math.hypotF64(self.re, self.im);
+}
+
+// Returns the principal phase angle `atan2(im, re)` in radians within `[-pi, pi]`.
+pub func arg(self: Complex64) -> f64 {
+    return math.atan2F64(self.im, self.re);
+}
+
+// Returns the complex exponential `e^(re + im * i) = e^re * (cos(im) + i * sin(im))`.
+pub func exp(self: Complex64) -> Complex64 {
+    let er = math.expF64(self.re);
+    return Complex64 { re: er * math.cosF64(self.im), im: er * math.sinF64(self.im) };
+}
+
+// Constructs a `Complex32` from Cartesian components `re` and `im`.
+pub func new32(re: f32, im: f32) -> Complex32 {
+    return Complex32 { re: re, im: im };
+}
+
+// Returns the sum `self + other`.
+pub func add(self: Complex32, other: Complex32) -> Complex32 {
+    return Complex32 { re: self.re + other.re, im: self.im + other.im };
+}
+
+// Returns the difference `self - other`.
+pub func sub(self: Complex32, other: Complex32) -> Complex32 {
+    return Complex32 { re: self.re - other.re, im: self.im - other.im };
+}
+
+// Returns the product `self * other`.
+pub func mul(self: Complex32, other: Complex32) -> Complex32 {
+    return Complex32 {
+        re: self.re * other.re - self.im * other.im,
+        im: self.re * other.im + self.im * other.re,
+    };
+}
+
+// Returns the quotient `self / other`. Produces `NaN` or `Inf` components when dividing by zero.
+pub func div(self: Complex32, other: Complex32) -> Complex32 {
+    let denom = other.re * other.re + other.im * other.im;
+    return Complex32 {
+        re: (self.re * other.re + self.im * other.im) / denom,
+        im: (self.im * other.re - self.re * other.im) / denom,
+    };
+}
+
+// Returns the complex conjugate `re - im * i`.
+pub func conj(self: Complex32) -> Complex32 {
+    return Complex32 { re: self.re, im: -self.im };
+}
+
+// Returns the modulus (Euclidean magnitude `sqrt(re^2 + im^2)`) of `self`.
+pub func abs(self: Complex32) -> f32 {
+    return cast!(f32)(math.hypotF64(cast!(f64)(self.re), cast!(f64)(self.im)));
+}
+
+// Returns the principal phase angle `atan2(im, re)` in radians within `[-pi, pi]`.
+pub func arg(self: Complex32) -> f32 {
+    return cast!(f32)(math.atan2F64(cast!(f64)(self.im), cast!(f64)(self.re)));
+}

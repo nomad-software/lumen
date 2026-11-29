@@ -1,0 +1,13 @@
+// EXPECT_ERROR: moved
+func main() {
+    var s = String.from("hello");
+    var i = 0;
+    while i < 1 {
+        if i == 0 {
+            dispose(s);
+            break;
+        }
+        i += 1;
+    }
+    let _ = s.len();
+}

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: undefined
+func main() {
+    io.printf("hi\n");
+}

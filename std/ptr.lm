@@ -1,0 +1,59 @@
+// Raw pointer helpers complementing the Lumen memory model (freestanding).
+// Provides null pointer construction and checks, typed reads/writes, pointer arithmetic,
+// and overlapping or non-overlapping memory copies.
+
+// Returns a null immutable raw pointer of type `*const T`.
+pub func null!(T)() -> *const T {
+    return unsafe(cast!(*const T)(0usize));
+}
+
+// Returns a null mutable raw pointer of type `*inout T`.
+pub func nullMut!(T)() -> *inout T {
+    return unsafe(cast!(*inout T)(0usize));
+}
+
+// Returns `true` if the immutable raw pointer `self` is null (address `0`).
+pub func isNull!(T)(self: *const T) -> bool {
+    return unsafe(cast!(usize)(self) == 0usize);
+}
+
+// Returns `true` if the mutable raw pointer `self` is null (address `0`).
+pub func isNullMut!(T)(self: *inout T) -> bool {
+    return unsafe(cast!(usize)(self) == 0usize);
+}
+
+// Reads and returns a value of type `T` from the memory location `p`.
+// Caller must ensure `p` is non-null, properly aligned, and points to a valid initialized `T`.
+pub func read!(T)(p: *const T) -> T {
+    return unsafe(__ptrRead!(T)(p));
+}
+
+// Overwrites the memory location `p` with `val` without reading or dropping the previous value.
+// Caller must ensure `p` is non-null, properly aligned, and writable.
+pub func write!(T)(p: *inout T, val: own T) {
+    unsafe(__ptrWrite!(T)(p, val));
+}
+
+// Advances the immutable raw pointer `p` by `count` elements of size `sizeof(T)` (may be negative).
+// Caller must ensure the resulting pointer stays within the same allocation (or one past the end).
+pub func offset!(T)(p: *const T, count: isize) -> *const T {
+    return unsafe(p.offset(count));
+}
+
+// Advances the mutable raw pointer `p` by `count` elements of size `sizeof(T)` (may be negative).
+// Caller must ensure the resulting pointer stays within the same allocation (or one past the end).
+pub func offsetMut!(T)(p: *inout T, count: isize) -> *inout T {
+    return unsafe(p.offset(count));
+}
+
+// Copies `count` elements of type `T` from `src` to `dst`; source and destination regions may overlap.
+// Equivalent to C `memmove` scaled by `sizeof(T)`.
+pub func copy!(T)(src: *const T, dst: *inout T, count: usize) {
+    unsafe(__ptrCopy!(T)(src, dst, count));
+}
+
+// Copies `count` elements of type `T` from `src` to `dst`; source and destination regions must not overlap.
+// Equivalent to C `memcpy` scaled by `sizeof(T)`.
+pub func copyNonOverlapping!(T)(src: *const T, dst: *inout T, count: usize) {
+    unsafe(__ptrCopyNonOverlapping!(T)(src, dst, count));
+}

@@ -1,0 +1,226 @@
+// IEEE-754 floating-point math (freestanding, backed by C11 libm).
+
+// Archimedes' constant pi (ratio of a circle's circumference to its diameter).
+pub const PI: f64 = 3.14159265358979323846;
+// Full circle constant tau (`2 * PI`).
+pub const TAU: f64 = 6.28318530717958647692;
+// Euler's number `e` (base of the natural logarithm).
+pub const E: f64 = 2.71828182845904523536;
+
+extern "C" {
+    func fabs(x: f64) -> f64;
+    func copysign(x: f64, y: f64) -> f64;
+    func floor(x: f64) -> f64;
+    func ceil(x: f64) -> f64;
+    func trunc(x: f64) -> f64;
+    func round(x: f64) -> f64;
+    func rint(x: f64) -> f64;
+    func fmod(x: f64, y: f64) -> f64;
+    func remainder(x: f64, y: f64) -> f64;
+    func fma(x: f64, y: f64, z: f64) -> f64;
+    func hypot(x: f64, y: f64) -> f64;
+    func nextafter(x: f64, y: f64) -> f64;
+    func sin(x: f64) -> f64;
+    func cos(x: f64) -> f64;
+    func tan(x: f64) -> f64;
+    func asin(x: f64) -> f64;
+    func acos(x: f64) -> f64;
+    func atan(x: f64) -> f64;
+    func atan2(y: f64, x: f64) -> f64;
+    func sinh(x: f64) -> f64;
+    func cosh(x: f64) -> f64;
+    func tanh(x: f64) -> f64;
+    func sqrt(x: f64) -> f64;
+    func exp(x: f64) -> f64;
+    func log(x: f64) -> f64;
+    func log2(x: f64) -> f64;
+    func log10(x: f64) -> f64;
+    func pow(x: f64, y: f64) -> f64;
+}
+
+// Reinterprets the IEEE-754 bit pattern of `x` as an unsigned 64-bit integer.
+pub func toBits(x: f64) -> u64 {
+    return __f64ToBits(x);
+}
+
+// Reinterprets an unsigned 64-bit integer bit pattern as an IEEE-754 `f64`.
+pub func fromBits(bits: u64) -> f64 {
+    return __f64FromBits(bits);
+}
+
+// Reinterprets the IEEE-754 bit pattern of `x` as an unsigned 32-bit integer.
+pub func toBits32(x: f32) -> u32 {
+    return __f32ToBits(x);
+}
+
+// Reinterprets an unsigned 32-bit integer bit pattern as an IEEE-754 `f32`.
+pub func fromBits32(bits: u32) -> f32 {
+    return __f32FromBits(bits);
+}
+
+// Returns positive IEEE-754 infinity (`+Inf`).
+pub func inf() -> f64 {
+    return __f64FromBits(0x7FF0000000000000u64);
+}
+
+// Returns negative IEEE-754 infinity (`-Inf`).
+pub func negInf() -> f64 {
+    return __f64FromBits(0xFFF0000000000000u64);
+}
+
+// Returns a canonical quiet IEEE-754 Not-a-Number (`NaN`).
+pub func nan() -> f64 {
+    return __f64FromBits(0x7FF8000000000000u64);
+}
+
+// Returns true if `x` is `NaN`.
+pub func isNaN(x: f64) -> bool {
+    return x != x;
+}
+
+// Returns true if `x` is positive or negative infinity.
+pub func isInf(x: f64) -> bool {
+    let b = toBits(x) & 0x7FFFFFFFFFFFFFFFu64;
+    return b == 0x7FF0000000000000u64;
+}
+
+// Returns true if `x` is neither infinite nor `NaN`.
+pub func isFinite(x: f64) -> bool {
+    let exp_bits = (toBits(x) >> 52u64) & 0x7FFu64;
+    return exp_bits != 0x7FFu64;
+}
+
+// Returns the absolute value of `x` (clears the sign bit).
+pub func abs(x: f64) -> f64 {
+    return unsafe(fabs(x));
+}
+
+// Returns a value with the magnitude of `x` and the sign bit of `y`.
+pub func copySign(x: f64, y: f64) -> f64 {
+    return unsafe(copysign(x, y));
+}
+
+// Returns the largest integer value less than or equal to `x`.
+pub func floorF64(x: f64) -> f64 {
+    return unsafe(floor(x));
+}
+
+// Returns the smallest integer value greater than or equal to `x`.
+pub func ceilF64(x: f64) -> f64 {
+    return unsafe(ceil(x));
+}
+
+// Returns the integer part of `x`, truncating fractional digits toward zero.
+pub func truncF64(x: f64) -> f64 {
+    return unsafe(trunc(x));
+}
+
+// Returns the nearest integer to `x`, rounding halfway cases away from zero.
+pub func roundF64(x: f64) -> f64 {
+    return unsafe(round(x));
+}
+
+// Returns the nearest integer to `x` using the current rounding mode (ties to even by default).
+pub func roundEven(x: f64) -> f64 {
+    return unsafe(rint(x));
+}
+
+// Returns the floating-point remainder of `x / y` with the same sign as `x`.
+pub func modF64(x: f64, y: f64) -> f64 {
+    return unsafe(fmod(x, y));
+}
+
+// Returns the IEEE-754 remainder of `x / y` (`x - n*y` where `n` is the nearest integer to `x / y`, ties to even).
+pub func remainderF64(x: f64, y: f64) -> f64 {
+    return unsafe(remainder(x, y));
+}
+
+// Computes fused multiply-add `(a * b) + c` with a single rounding step.
+pub func mulAdd(a: f64, b: f64, c: f64) -> f64 {
+    return unsafe(fma(a, b, c));
+}
+
+// Returns the smaller of `a` and `b`. If one argument is `NaN`, returns the other.
+pub func minF64(a: f64, b: f64) -> f64 {
+    if isNaN(a) { return b; }
+    if isNaN(b) { return a; }
+    if a < b { return a; }
+    return b;
+}
+
+// Returns the larger of `a` and `b`. If one argument is `NaN`, returns the other.
+pub func maxF64(a: f64, b: f64) -> f64 {
+    if isNaN(a) { return b; }
+    if isNaN(b) { return a; }
+    if a > b { return a; }
+    return b;
+}
+
+// Clamps `x` to the inclusive range `[lo, hi]`.
+pub func clampF64(x: f64, lo: f64, hi: f64) -> f64 {
+    return minF64(maxF64(x, lo), hi);
+}
+
+// Computes `sqrt(x*x + y*y)` without undue intermediate overflow or underflow.
+pub func hypotF64(x: f64, y: f64) -> f64 {
+    return unsafe(hypot(x, y));
+}
+
+// Linearly interpolates between `a` and `b` by factor `t` (`a + (b - a) * t`).
+pub func lerp(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t;
+}
+
+// Returns true if `a` and `b` are equal or differ by at most `max(rel_tol * max(|a|, |b|), abs_tol)`.
+// Returns false if either argument is `NaN`, or if either is infinite and `a != b`.
+pub func isClose(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
+    if a == b { return true; }
+    if isNaN(a) || isNaN(b) || isInf(a) || isInf(b) { return false; }
+    let diff = abs(a - b);
+    let scale = maxF64(abs(a), abs(b));
+    let tol = maxF64(rel_tol * scale, abs_tol);
+    return diff <= tol;
+}
+
+// Returns the smallest representable `f64` greater than `x` (toward `+Inf`).
+pub func nextUp(x: f64) -> f64 {
+    return unsafe(nextafter(x, inf()));
+}
+
+// Returns the largest representable `f64` less than `x` (toward `-Inf`).
+pub func nextDown(x: f64) -> f64 {
+    return unsafe(nextafter(x, negInf()));
+}
+
+// Computes the sine of `x` (in radians).
+pub func sinF64(x: f64) -> f64 { return unsafe(sin(x)); }
+// Computes the cosine of `x` (in radians).
+pub func cosF64(x: f64) -> f64 { return unsafe(cos(x)); }
+// Computes the tangent of `x` (in radians).
+pub func tanF64(x: f64) -> f64 { return unsafe(tan(x)); }
+// Computes the principal arc sine of `x` in `[-PI/2, PI/2]`; returns `NaN` if `|x| > 1`.
+pub func asinF64(x: f64) -> f64 { return unsafe(asin(x)); }
+// Computes the principal arc cosine of `x` in `[0, PI]`; returns `NaN` if `|x| > 1`.
+pub func acosF64(x: f64) -> f64 { return unsafe(acos(x)); }
+// Computes the principal arc tangent of `x` in `[-PI/2, PI/2]`.
+pub func atanF64(x: f64) -> f64 { return unsafe(atan(x)); }
+// Computes the four-quadrant arc tangent of `y / x` in `[-PI, PI]`.
+pub func atan2F64(y: f64, x: f64) -> f64 { return unsafe(atan2(y, x)); }
+// Computes the hyperbolic sine of `x`.
+pub func sinhF64(x: f64) -> f64 { return unsafe(sinh(x)); }
+// Computes the hyperbolic cosine of `x`.
+pub func coshF64(x: f64) -> f64 { return unsafe(cosh(x)); }
+// Computes the hyperbolic tangent of `x`.
+pub func tanhF64(x: f64) -> f64 { return unsafe(tanh(x)); }
+// Computes the square root of `x`; returns `NaN` for negative `x`.
+pub func sqrtF64(x: f64) -> f64 { return unsafe(sqrt(x)); }
+// Computes `e^x` (natural exponential).
+pub func expF64(x: f64) -> f64 { return unsafe(exp(x)); }
+// Computes the natural logarithm `ln(x)`; returns `-Inf` for `0` and `NaN` for negative `x`.
+pub func logF64(x: f64) -> f64 { return unsafe(log(x)); }
+// Computes the base-2 logarithm of `x`; returns `-Inf` for `0` and `NaN` for negative `x`.
+pub func log2F64(x: f64) -> f64 { return unsafe(log2(x)); }
+// Computes the base-10 logarithm of `x`; returns `-Inf` for `0` and `NaN` for negative `x`.
+pub func log10F64(x: f64) -> f64 { return unsafe(log10(x)); }
+// Computes `x` raised to the power `y` (`x^y`).
+pub func powF64(x: f64, y: f64) -> f64 { return unsafe(pow(x, y)); }

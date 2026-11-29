@@ -1,0 +1,11 @@
+// EXPECT_ERROR: data race
+func main() {
+    scope {
+        var v = List.new!(i32)();
+        v.push(1);
+        spawn {
+            v.push(2);
+        }
+        v.push(3);
+    }
+}

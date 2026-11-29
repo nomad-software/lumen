@@ -1,0 +1,5 @@
+func main() -> i32 {
+    let x: i32 = 1;
+    let sh: i32 = 32;
+    return x << sh;
+}

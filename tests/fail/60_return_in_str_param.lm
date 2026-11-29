@@ -1,0 +1,9 @@
+// EXPECT_ERROR: borrowed 'str'
+func escapeParam(s: in str) -> str {
+    return s;
+}
+
+func main() {
+    let s = String.from("hello");
+    let _ = escapeParam(s);
+}

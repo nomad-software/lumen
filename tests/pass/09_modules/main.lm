@@ -1,0 +1,12 @@
+// EXPECT_STDOUT: 27 54
+import std.io;
+import geom.{Circle, area};
+import math_util;
+
+func main() -> i32 {
+    let c = Circle { r: 3 };
+    let a = c.area();
+    let b = math_util.scaleVal(a);
+    io.printf("%d %d\n", a, b);
+    return 0;
+}

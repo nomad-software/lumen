@@ -1,0 +1,151 @@
+// UTF-8 validation and scalar encoding/decoding (freestanding).
+// Note: `Error` is compiler-known (shared with `String.fromUtf8`) with variants:
+// InvalidByte, UnexpectedEof, Overlong, Surrogate, OutOfRange.
+
+// Returns true if `cp` is a valid Unicode scalar value (`0x0000`..=`0x10FFFF`, excluding UTF-16 surrogates `0xD800`..=`0xDFFF`).
+pub func isValidScalar(cp: u32) -> bool {
+    return cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32);
+}
+
+// Returns the number of UTF-8 bytes (1..=4) required to encode `c`.
+pub func encodedLen(c: char) -> usize {
+    let cp = cast!(u32)(c);
+    if cp <= 0x7Fu32 { return 1usize; }
+    if cp <= 0x7FFu32 { return 2usize; }
+    if cp <= 0xFFFFu32 { return 3usize; }
+    return 4usize;
+}
+
+// Encodes `c` as UTF-8 into the start of `buf` and returns the number of bytes written.
+// Returns `0` without writing if `buf.len() < encodedLen(c)`.
+pub func encodeChar(c: char, buf: inout [u8]) -> usize {
+    let cp = cast!(u32)(c);
+    let n = encodedLen(c);
+    if buf.len() < n { return 0usize; }
+    if n == 1usize {
+        buf[0usize] = cast!(u8)(cp);
+    } else if n == 2usize {
+        buf[0usize] = cast!(u8)(0xC0u32 | (cp >> 6u32));
+        buf[1usize] = cast!(u8)(0x80u32 | (cp & 0x3Fu32));
+    } else if n == 3usize {
+        buf[0usize] = cast!(u8)(0xE0u32 | (cp >> 12u32));
+        buf[1usize] = cast!(u8)(0x80u32 | ((cp >> 6u32) & 0x3Fu32));
+        buf[2usize] = cast!(u8)(0x80u32 | (cp & 0x3Fu32));
+    } else {
+        buf[0usize] = cast!(u8)(0xF0u32 | (cp >> 18u32));
+        buf[1usize] = cast!(u8)(0x80u32 | ((cp >> 12u32) & 0x3Fu32));
+        buf[2usize] = cast!(u8)(0x80u32 | ((cp >> 6u32) & 0x3Fu32));
+        buf[3usize] = cast!(u8)(0x80u32 | (cp & 0x3Fu32));
+    }
+    return n;
+}
+
+// Decodes the first UTF-8 scalar value from `bytes`, returning `(char, byte_len)` on success.
+// Returns `Err` with `UnexpectedEof`, `InvalidByte`, `Overlong`, `Surrogate`, or `OutOfRange` on malformed input.
+pub func decodeCharChecked(bytes: in [u8]) -> Result!((char, usize), Error) {
+    if bytes.len() == 0usize {
+        return Err(Error.UnexpectedEof);
+    }
+    let b0 = bytes[0usize];
+    if b0 < 0x80u8 {
+        return Ok((char.fromU32(cast!(u32)(b0)).orPanic("valid ascii"), 1usize));
+    }
+    if b0 < 0xC0u8 {
+        return Err(Error.InvalidByte);
+    }
+    if b0 < 0xE0u8 {
+        if bytes.len() < 2usize { return Err(Error.UnexpectedEof); }
+        let b1 = bytes[1usize];
+        if (b1 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+        let cp = (cast!(u32)(b0 & 0x1Fu8) << 6u32) | cast!(u32)(b1 & 0x3Fu8);
+        if cp < 0x80u32 { return Err(Error.Overlong); }
+        return Ok((char.fromU32(cp).orPanic("valid scalar"), 2usize));
+    }
+    if b0 < 0xF0u8 {
+        if bytes.len() < 3usize { return Err(Error.UnexpectedEof); }
+        let b1 = bytes[1usize];
+        let b2 = bytes[2usize];
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+        let cp = (cast!(u32)(b0 & 0x0Fu8) << 12u32) | (cast!(u32)(b1 & 0x3Fu8) << 6u32) | cast!(u32)(b2 & 0x3Fu8);
+        if cp < 0x800u32 { return Err(Error.Overlong); }
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return Err(Error.Surrogate); }
+        return Ok((char.fromU32(cp).orPanic("valid scalar"), 3usize));
+    }
+    if b0 < 0xF8u8 {
+        if bytes.len() < 4usize { return Err(Error.UnexpectedEof); }
+        let b1 = bytes[1usize];
+        let b2 = bytes[2usize];
+        let b3 = bytes[3usize];
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return Err(Error.InvalidByte);
+        }
+        let cp = (cast!(u32)(b0 & 0x07u8) << 18u32) | (cast!(u32)(b1 & 0x3Fu8) << 12u32) |
+                 (cast!(u32)(b2 & 0x3Fu8) << 6u32) | cast!(u32)(b3 & 0x3Fu8);
+        if cp < 0x10000u32 { return Err(Error.Overlong); }
+        if cp > 0x10FFFFu32 { return Err(Error.OutOfRange); }
+        return Ok((char.fromU32(cp).orPanic("valid scalar"), 4usize));
+    }
+    return Err(Error.InvalidByte);
+}
+
+// Decodes the first UTF-8 scalar value from `bytes`, substituting U+FFFD on invalid input.
+// Returns `(U+FFFD, 0)` for empty input and `(U+FFFD, 1)` for any invalid leading sequence.
+pub func decodeChar(bytes: in [u8]) -> (char, usize) {
+    let repl = char.fromU32(0xFFFDu32).orPanic("replacement");
+    if bytes.len() == 0usize {
+        return (repl, 0usize);
+    }
+    match decodeCharChecked(bytes) {
+        Ok(pair) => { return pair; }
+        Err(_) => { return (repl, 1usize); }
+    }
+}
+
+// Decodes the last UTF-8 scalar value from `bytes`, returning `(char, byte_len)`.
+// Returns `(U+FFFD, 0)` for empty input and `(U+FFFD, 1)` if the trailing bytes are not a valid scalar.
+pub func decodeLastChar(bytes: in [u8]) -> (char, usize) {
+    let repl = char.fromU32(0xFFFDu32).orPanic("replacement");
+    let n = bytes.len();
+    if n == 0usize { return (repl, 0usize); }
+    var start = n - 1usize;
+    var back: usize = 0usize;
+    while start > 0usize && back < 3usize && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start -= 1usize;
+        back += 1usize;
+    }
+    match decodeCharChecked(bytes[start..n]) {
+        Ok(pair) => {
+            let (ch, step) = pair;
+            if step == n - start { return (ch, step); }
+            return (repl, 1usize);
+        }
+        Err(_) => { return (repl, 1usize); }
+    }
+}
+
+extern "C" {
+    func lm_rt_utf8_validate(p: *const u8, len: usize) -> i32;
+}
+
+// Returns true if the entire `bytes` slice is valid UTF-8.
+pub func isValid(bytes: in [u8]) -> bool {
+    if bytes.len() == 0usize {
+        return true;
+    }
+    return unsafe(lm_rt_utf8_validate(__slicePtr!(u8)(bytes), bytes.len()) == 0);
+}
+
+func charCountBytes(bs: in [u8]) -> usize {
+    var count: usize = 0usize;
+    for i in 0usize..bs.len() {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            count += 1usize;
+        }
+    }
+    return count;
+}
+
+// Returns the number of Unicode scalar values in the valid UTF-8 string `s`.
+pub func charCount(s: in str) -> usize {
+    return charCountBytes(s.bytes());
+}

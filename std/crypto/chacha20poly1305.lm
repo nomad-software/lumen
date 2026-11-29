@@ -1,0 +1,269 @@
+// RFC 8439 ChaCha20-Poly1305 AEAD (freestanding, constant-time).
+
+import std.crypto.consttime;
+
+// Errors returned by ChaCha20-Poly1305 AEAD operations.
+pub enum Error {
+    // Key length was not 32 bytes.
+    InvalidKeyLen,
+    // Nonce length was not 12 bytes.
+    InvalidNonceLen,
+    // Output buffer was too small for the ciphertext+tag or plaintext.
+    BufferTooSmall,
+    // Poly1305 authentication tag verification failed or input was shorter than 16 bytes.
+    AuthFailed,
+}
+
+func rotl32(x: u32, n: u32) -> u32 { return (x << n) | (x >> (32u32 - n)); }
+
+func qr(s: inout [16]u32, a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a] +% s[b]; s[d] = rotl32(s[d] ^ s[a], 16u32);
+    s[c] = s[c] +% s[d]; s[b] = rotl32(s[b] ^ s[c], 12u32);
+    s[a] = s[a] +% s[b]; s[d] = rotl32(s[d] ^ s[a], 8u32);
+    s[c] = s[c] +% s[d]; s[b] = rotl32(s[b] ^ s[c], 7u32);
+}
+
+func readU32Le(b: in [u8], off: usize) -> u32 {
+    return cast!(u32)(b[off]) |
+           (cast!(u32)(b[off + 1usize]) << 8u32) |
+           (cast!(u32)(b[off + 2usize]) << 16u32) |
+           (cast!(u32)(b[off + 3usize]) << 24u32);
+}
+
+func chacha20Block(key: in [u8], counter: u32, nonce: in [u8]) -> [64]u8 {
+    var init: [16]u32 = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        readU32Le(key, 0usize), readU32Le(key, 4usize), readU32Le(key, 8usize), readU32Le(key, 12usize),
+        readU32Le(key, 16usize), readU32Le(key, 20usize), readU32Le(key, 24usize), readU32Le(key, 28usize),
+        counter,
+        readU32Le(nonce, 0usize), readU32Le(nonce, 4usize), readU32Le(nonce, 8usize),
+    ];
+    var st = init;
+    for _ in 0usize..10usize {
+        qr(st, 0usize, 4usize, 8usize, 12usize);
+        qr(st, 1usize, 5usize, 9usize, 13usize);
+        qr(st, 2usize, 6usize, 10usize, 14usize);
+        qr(st, 3usize, 7usize, 11usize, 15usize);
+        qr(st, 0usize, 5usize, 10usize, 15usize);
+        qr(st, 1usize, 6usize, 11usize, 12usize);
+        qr(st, 2usize, 7usize, 8usize, 13usize);
+        qr(st, 3usize, 4usize, 9usize, 14usize);
+    }
+    var out: [64]u8 = [0u8; 64];
+    for i in 0usize..16usize {
+        let w = st[i] +% init[i];
+        out[i * 4usize] = cast!(u8)(w & 0xFFu32);
+        out[i * 4usize + 1usize] = cast!(u8)((w >> 8u32) & 0xFFu32);
+        out[i * 4usize + 2usize] = cast!(u8)((w >> 16u32) & 0xFFu32);
+        out[i * 4usize + 3usize] = cast!(u8)((w >> 24u32) & 0xFFu32);
+    }
+    return out;
+}
+
+func chacha20Xor(key: in [u8], counter_in: u32, nonce: in [u8], src: in [u8], dst: inout [u8]) {
+    var ctr = counter_in;
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        let ks = chacha20Block(key, ctr, nonce);
+        var n = src.len() - pos;
+        if n > 64usize { n = 64usize; }
+        for i in 0usize..n { dst[pos + i] = src[pos + i] ^ ks[i]; }
+        pos += n;
+        ctr = ctr +% 1u32;
+    }
+}
+
+// Poly1305 (Donna 5x26-bit limb constant-time implementation)
+struct Poly1305 {
+    r: [5]u64,
+    h: [5]u64,
+    pad: [4]u32,
+    buf: [16]u8,
+    buf_len: usize,
+}
+
+func polyInit(key32: in [u8]) -> Poly1305 {
+    let t0 = readU32Le(key32, 0usize);
+    let t1 = readU32Le(key32, 4usize);
+    let t2 = readU32Le(key32, 8usize);
+    let t3 = readU32Le(key32, 12usize);
+    let r0 = cast!(u64)(t0 & 0x03FFFFFFu32);
+    let r1 = cast!(u64)(((t0 >> 26u32) | (t1 << 6u32)) & 0x03FFFF03u32);
+    let r2 = cast!(u64)(((t1 >> 20u32) | (t2 << 12u32)) & 0x03FFC0FFu32);
+    let r3 = cast!(u64)(((t2 >> 14u32) | (t3 << 18u32)) & 0x03F03FFFu32);
+    let r4 = cast!(u64)((t3 >> 8u32) & 0x000FFFFFu32);
+    return Poly1305 {
+        r: [r0, r1, r2, r3, r4],
+        h: [0u64; 5],
+        pad: [readU32Le(key32, 16usize), readU32Le(key32, 20usize), readU32Le(key32, 24usize), readU32Le(key32, 28usize)],
+        buf: [0u8; 16],
+        buf_len: 0usize,
+    };
+}
+
+func polyBlock(st: inout Poly1305, blk: in [u8], hibit: u64) {
+    let r0 = st.r[0usize]; let r1 = st.r[1usize]; let r2 = st.r[2usize]; let r3 = st.r[3usize]; let r4 = st.r[4usize];
+    let s1 = r1 * 5u64; let s2 = r2 * 5u64; let s3 = r3 * 5u64; let s4 = r4 * 5u64;
+    let t0 = cast!(u64)(readU32Le(blk, 0usize));
+    let t1 = cast!(u64)(readU32Le(blk, 4usize));
+    let t2 = cast!(u64)(readU32Le(blk, 8usize));
+    let t3 = cast!(u64)(readU32Le(blk, 12usize));
+    let h0 = st.h[0usize] + (t0 & 0x03FFFFFFu64);
+    let h1 = st.h[1usize] + (((t0 >> 26u64) | (t1 << 6u64)) & 0x03FFFFFFu64);
+    let h2 = st.h[2usize] + (((t1 >> 20u64) | (t2 << 12u64)) & 0x03FFFFFFu64);
+    let h3 = st.h[3usize] + (((t2 >> 14u64) | (t3 << 18u64)) & 0x03FFFFFFu64);
+    let h4 = st.h[4usize] + ((t3 >> 8u64) | hibit);
+
+    var d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+    var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+    var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+    var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+    var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+    var c = d0 >> 26u64; let n0 = d0 & 0x03FFFFFFu64;
+    d1 += c; c = d1 >> 26u64; let n1 = d1 & 0x03FFFFFFu64;
+    d2 += c; c = d2 >> 26u64; let n2 = d2 & 0x03FFFFFFu64;
+    d3 += c; c = d3 >> 26u64; let n3 = d3 & 0x03FFFFFFu64;
+    d4 += c; c = d4 >> 26u64; let n4 = d4 & 0x03FFFFFFu64;
+    let m0 = n0 + c * 5u64;
+    let c2 = m0 >> 26u64;
+    st.h[0usize] = m0 & 0x03FFFFFFu64;
+    st.h[1usize] = n1 + c2;
+    st.h[2usize] = n2;
+    st.h[3usize] = n3;
+    st.h[4usize] = n4;
+}
+
+func polyUpdate(st: inout Poly1305, data: in [u8]) {
+    var pos: usize = 0usize;
+    if st.buf_len > 0usize {
+        while pos < data.len() && st.buf_len < 16usize {
+            st.buf[st.buf_len] = data[pos];
+            st.buf_len += 1usize;
+            pos += 1usize;
+        }
+        if st.buf_len == 16usize {
+            let b = st.buf;
+            polyBlock(st, b, 1u64 << 24u64);
+            st.buf_len = 0usize;
+        }
+    }
+    while pos + 16usize <= data.len() {
+        polyBlock(st, data[pos..(pos + 16usize)], 1u64 << 24u64);
+        pos += 16usize;
+    }
+    while pos < data.len() {
+        st.buf[st.buf_len] = data[pos];
+        st.buf_len += 1usize;
+        pos += 1usize;
+    }
+}
+
+func polyPad16(st: inout Poly1305, len: usize) {
+    let rem = len % 16usize;
+    if rem != 0usize {
+        let zeros: [16]u8 = [0u8; 16];
+        polyUpdate(st, zeros[0usize..(16usize - rem)]);
+    }
+}
+
+func polyFinish(st: inout Poly1305) -> [16]u8 {
+    if st.buf_len > 0usize {
+        var last = st.buf;
+        last[st.buf_len] = 1u8;
+        for i in (st.buf_len + 1usize)..16usize { last[i] = 0u8; }
+        polyBlock(st, last, 0u64);
+        st.buf_len = 0usize;
+    }
+    var h0 = st.h[0usize]; var h1 = st.h[1usize]; var h2 = st.h[2usize]; var h3 = st.h[3usize]; var h4 = st.h[4usize];
+    var c = h1 >> 26u64; h1 = h1 & 0x03FFFFFFu64;
+    h2 += c; c = h2 >> 26u64; h2 = h2 & 0x03FFFFFFu64;
+    h3 += c; c = h3 >> 26u64; h3 = h3 & 0x03FFFFFFu64;
+    h4 += c; c = h4 >> 26u64; h4 = h4 & 0x03FFFFFFu64;
+    h0 += c * 5u64; c = h0 >> 26u64; h0 = h0 & 0x03FFFFFFu64;
+    h1 += c;
+
+    var g0 = h0 + 5u64; c = g0 >> 26u64; g0 = g0 & 0x03FFFFFFu64;
+    var g1 = h1 + c; c = g1 >> 26u64; g1 = g1 & 0x03FFFFFFu64;
+    var g2 = h2 + c; c = g2 >> 26u64; g2 = g2 & 0x03FFFFFFu64;
+    var g3 = h3 + c; c = g3 >> 26u64; g3 = g3 & 0x03FFFFFFu64;
+    let g4 = (h4 + c) -% (1u64 << 26u64);
+
+    let mask = (g4 >> 63u64) -% 1u64;
+    h0 = (h0 & (~mask)) | (g0 & mask);
+    h1 = (h1 & (~mask)) | (g1 & mask);
+    h2 = (h2 & (~mask)) | (g2 & mask);
+    h3 = (h3 & (~mask)) | (g3 & mask);
+    h4 = (h4 & (~mask)) | (g4 & mask);
+
+    let f0 = ((h0) | (h1 << 26u64)) & 0xFFFFFFFFu64;
+    let f1 = ((h1 >> 6u64) | (h2 << 20u64)) & 0xFFFFFFFFu64;
+    let f2 = ((h2 >> 12u64) | (h3 << 14u64)) & 0xFFFFFFFFu64;
+    let f3 = ((h3 >> 18u64) | (h4 << 8u64)) & 0xFFFFFFFFu64;
+
+    var w0 = f0 + cast!(u64)(st.pad[0usize]);
+    var w1 = f1 + cast!(u64)(st.pad[1usize]) + (w0 >> 32u64);
+    var w2 = f2 + cast!(u64)(st.pad[2usize]) + (w1 >> 32u64);
+    let w3 = f3 + cast!(u64)(st.pad[3usize]) + (w2 >> 32u64);
+    let ws: [4]u32 = [cast!(u32)(w0), cast!(u32)(w1), cast!(u32)(w2), cast!(u32)(w3)];
+    var tag: [16]u8 = [0u8; 16];
+    for i in 0usize..4usize {
+        tag[i * 4usize] = cast!(u8)(ws[i] & 0xFFu32);
+        tag[i * 4usize + 1usize] = cast!(u8)((ws[i] >> 8u32) & 0xFFu32);
+        tag[i * 4usize + 2usize] = cast!(u8)((ws[i] >> 16u32) & 0xFFu32);
+        tag[i * 4usize + 3usize] = cast!(u8)((ws[i] >> 24u32) & 0xFFu32);
+    }
+    return tag;
+}
+
+func computeTag(key: in [u8], nonce: in [u8], aad: in [u8], ct: in [u8]) -> [16]u8 {
+    let otk = chacha20Block(key, 0u32, nonce);
+    var st = polyInit(otk[0usize..32usize]);
+    polyUpdate(st, aad);
+    polyPad16(st, aad.len());
+    polyUpdate(st, ct);
+    polyPad16(st, ct.len());
+    let alen = cast!(u64)(aad.len());
+    let clen = cast!(u64)(ct.len());
+    let lens: [16]u8 = [
+        cast!(u8)(alen & 0xFFu64), cast!(u8)((alen >> 8u64) & 0xFFu64),
+        cast!(u8)((alen >> 16u64) & 0xFFu64), cast!(u8)((alen >> 24u64) & 0xFFu64),
+        cast!(u8)((alen >> 32u64) & 0xFFu64), cast!(u8)((alen >> 40u64) & 0xFFu64),
+        cast!(u8)((alen >> 48u64) & 0xFFu64), cast!(u8)((alen >> 56u64) & 0xFFu64),
+        cast!(u8)(clen & 0xFFu64), cast!(u8)((clen >> 8u64) & 0xFFu64),
+        cast!(u8)((clen >> 16u64) & 0xFFu64), cast!(u8)((clen >> 24u64) & 0xFFu64),
+        cast!(u8)((clen >> 32u64) & 0xFFu64), cast!(u8)((clen >> 40u64) & 0xFFu64),
+        cast!(u8)((clen >> 48u64) & 0xFFu64), cast!(u8)((clen >> 56u64) & 0xFFu64),
+    ];
+    polyUpdate(st, lens);
+    return polyFinish(st);
+}
+
+// Encrypts `plaintext` and authenticates `aad` with RFC 8439 ChaCha20-Poly1305, writing ciphertext followed by the 16-byte tag into `dst`.
+// Requires a 32-byte `key`, 12-byte `nonce`, and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
+pub func sealInto(key: in [u8], nonce: in [u8], aad: in [u8], plaintext: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if key.len() != 32usize { return Err(Error.InvalidKeyLen); }
+    if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    let need = plaintext.len() + 16usize;
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    chacha20Xor(key, 1u32, nonce, plaintext, dst[0usize..plaintext.len()]);
+    let tag = computeTag(key, nonce, aad, dst[0usize..plaintext.len()]);
+    for i in 0usize..16usize { dst[plaintext.len() + i] = tag[i]; }
+    return Ok(need);
+}
+
+// Authenticates and decrypts `ciphertext_and_tag` with `aad` using RFC 8439 ChaCha20-Poly1305, writing plaintext into `dst`.
+// Verifies the 16-byte Poly1305 tag in constant time before writing plaintext; returns `Err(Error.AuthFailed)` on tampering.
+pub func openInto(key: in [u8], nonce: in [u8], aad: in [u8], ciphertext_and_tag: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if key.len() != 32usize { return Err(Error.InvalidKeyLen); }
+    if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    if ciphertext_and_tag.len() < 16usize { return Err(Error.AuthFailed); }
+    let pt_len = ciphertext_and_tag.len() - 16usize;
+    if dst.len() < pt_len { return Err(Error.BufferTooSmall); }
+    let expect = computeTag(key, nonce, aad, ciphertext_and_tag[0usize..pt_len]);
+    if !consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]) {
+        return Err(Error.AuthFailed);
+    }
+    chacha20Xor(key, 1u32, nonce, ciphertext_and_tag[0usize..pt_len], dst[0usize..pt_len]);
+    return Ok(pt_len);
+}

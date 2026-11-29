@@ -1,0 +1,4 @@
+// EXPECT_ERROR: ignored by 'build' and 'run'
+func main() -> i32 {
+    return 0;
+}

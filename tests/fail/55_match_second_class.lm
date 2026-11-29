@@ -1,0 +1,17 @@
+// EXPECT_ERROR: second-class
+func makeList() -> List!(i32) {
+    var l = List.new!(i32)();
+    l.push(42);
+    return l;
+}
+
+func first(xs: in [i32]) -> i32 {
+    return xs[0usize];
+}
+
+func main() {
+    let _ = first(match true {
+        true => makeList()[0usize..1usize],
+        false => makeList()[0usize..1usize],
+    });
+}

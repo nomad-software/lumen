@@ -1,0 +1,224 @@
+// Exhaustive unit tests for std.net.ws.
+
+import std.testing.assert;
+
+func opCodeId(op: Opcode) -> i64 {
+    return match op {
+        Opcode.Continuation => 0i64,
+        Opcode.Text => 1i64,
+        Opcode.Binary => 2i64,
+        Opcode.Close => 8i64,
+        Opcode.Ping => 9i64,
+        Opcode.Pong => 10i64,
+    };
+}
+
+func isUnexpectedEof(e: Error) -> bool {
+    match e { Error.UnexpectedEof => { return true; } _ => { return false; } }
+}
+
+func isInvalidOpcode(e: Error) -> bool {
+    match e { Error.InvalidOpcode => { return true; } _ => { return false; } }
+}
+
+func isPayloadTooLarge(e: Error) -> bool {
+    match e { Error.PayloadTooLarge => { return true; } _ => { return false; } }
+}
+
+@test
+func test_rfc6455_accept_key_and_handshake() {
+    // RFC 6455 Section 1.3 canonical test vector
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    assert.eqStr(acceptKey(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 accept key");
+
+    let req = buildUpgradeRequest("server.example.com", "/chat", key);
+    assert.startsWith(req, "GET /chat HTTP/1.1\r\n", "upgrade request line");
+    assert.contains(req, "Host: server.example.com\r\n", "Host header");
+    assert.contains(req, "Upgrade: websocket\r\n", "Upgrade header");
+    assert.contains(req, "Connection: Upgrade\r\n", "Connection header");
+    assert.contains(req, "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "Sec-WebSocket-Key");
+    assert.contains(req, "Sec-WebSocket-Version: 13\r\n", "Sec-WebSocket-Version");
+    assert.endsWith(req, "\r\n\r\n", "upgrade request terminator");
+
+    let resp = buildUpgradeResponse(key);
+    assert.startsWith(resp, "HTTP/1.1 101 Switching Protocols\r\n", "101 status line");
+    assert.contains(resp, "Upgrade: websocket\r\n", "resp Upgrade");
+    assert.contains(resp, "Connection: Upgrade\r\n", "resp Connection");
+    assert.contains(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", "resp Accept");
+    assert.endsWith(resp, "\r\n\r\n", "upgrade response terminator");
+}
+
+@test
+func test_rfc6455_unmasked_and_masked_text_vectors() {
+    // RFC 6455 Section 5.7: single-frame unmasked text message "Hello"
+    let f = textFrame("Hello");
+    assert.isTrue(f.fin, "fin true");
+    assert.isFalse(f.masked, "unmasked");
+    assert.eqI64(opCodeId(f.opcode), 1i64, "Text opcode");
+    let wire = encodeFrame(f);
+    let expected_unmasked: [7]u8 = [0x81u8, 0x05u8, 0x48u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8];
+    assert.eqBytes(wire, expected_unmasked, "RFC 6455 unmasked Hello bytes");
+
+    let (dec, consumed) = assert.isOk(decodeFrame(wire), "decode unmasked Hello");
+    assert.eqUsize(consumed, 7usize, "consumed 7 bytes");
+    assert.isTrue(dec.fin, "decoded fin");
+    assert.isFalse(dec.masked, "decoded masked false");
+    assert.eqI64(opCodeId(dec.opcode), 1i64, "decoded Text opcode");
+    assert.eqStr(String.fromUtf8(dec.payload).orPanic("utf8"), "Hello", "decoded payload");
+
+    // RFC 6455 Section 5.7: single-frame masked text message "Hello" with mask key 37 fa 21 3d
+    let mf = Frame {
+        fin: true,
+        opcode: Opcode.Text,
+        masked: true,
+        mask_key: [0x37u8, 0xfau8, 0x21u8, 0x3du8],
+        payload: copyBytes("Hello".bytes()),
+    };
+    let mwire = encodeFrame(mf);
+    let expected_masked: [11]u8 = [
+        0x81u8, 0x85u8,
+        0x37u8, 0xfau8, 0x21u8, 0x3du8,
+        0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8,
+    ];
+    assert.eqBytes(mwire, expected_masked, "RFC 6455 masked Hello bytes");
+
+    let (mdec, mcons) = assert.isOk(decodeFrame(mwire), "decode masked Hello");
+    assert.eqUsize(mcons, 11usize, "consumed 11 bytes");
+    assert.isTrue(mdec.masked, "decoded masked true");
+    assert.eqBytes(mdec.mask_key, [0x37u8, 0xfau8, 0x21u8, 0x3du8], "mask key preserved");
+    assert.eqStr(String.fromUtf8(mdec.payload).orPanic("utf8"), "Hello", "unmasked payload");
+}
+
+@test
+func test_control_and_fragmented_frames() {
+    // Binary frame (including empty payload)
+    let empty_bin: [0]u8 = [];
+    let bf0 = binaryFrame(empty_bin);
+    let bw0 = encodeFrame(bf0);
+    assert.eqUsize(bw0.len(), 2usize, "empty binary frame is 2 bytes");
+    let (bd0, bc0) = assert.isOk(decodeFrame(bw0), "decode empty binary");
+    assert.eqUsize(bc0, 2usize, "consumed 2");
+    assert.eqI64(opCodeId(bd0.opcode), 2i64, "Binary opcode");
+    assert.eqUsize(bd0.payload.len(), 0usize, "0 payload bytes");
+
+    // Ping & Pong frames
+    let ping_data: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let pwire = encodeFrame(pingFrame(ping_data));
+    let (pdec, _) = assert.isOk(decodeFrame(pwire), "decode ping");
+    assert.eqI64(opCodeId(pdec.opcode), 9i64, "Ping opcode");
+    assert.eqBytes(pdec.payload, ping_data, "ping payload");
+
+    let pong_wire = encodeFrame(pongFrame(ping_data));
+    let (pong_dec, _) = assert.isOk(decodeFrame(pong_wire), "decode pong");
+    assert.eqI64(opCodeId(pong_dec.opcode), 10i64, "Pong opcode");
+    assert.eqBytes(pong_dec.payload, ping_data, "pong payload");
+
+    // Close frame with status code 1000 (0x03E8)
+    let cf = closeFrame(1000u16);
+    let cwire = encodeFrame(cf);
+    let (cdec, _) = assert.isOk(decodeFrame(cwire), "decode close");
+    assert.eqI64(opCodeId(cdec.opcode), 8i64, "Close opcode");
+    assert.eqBytes(cdec.payload, [0x03u8, 0xE8u8], "close code 1000 big-endian");
+
+    // Fragmented message: fin=false Text + fin=true Continuation concatenated in one buffer
+    let frag1 = Frame { fin: false, opcode: Opcode.Text, masked: false, mask_key: [0u8; 4], payload: copyBytes("Hel".bytes()) };
+    let frag2 = Frame { fin: true, opcode: Opcode.Continuation, masked: false, mask_key: [0u8; 4], payload: copyBytes("lo".bytes()) };
+
+    let w1 = encodeFrame(frag1);
+    let w2 = encodeFrame(frag2);
+    var stream = List.new!(u8)();
+    for i in 0usize..w1.len() { stream.push(w1[i]); }
+    for i in 0usize..w2.len() { stream.push(w2[i]); }
+
+    let (d1, n1) = assert.isOk(decodeFrame(stream), "decode frag1");
+    assert.isFalse(d1.fin, "frag1 fin=false");
+    assert.eqI64(opCodeId(d1.opcode), 1i64, "frag1 Text");
+    assert.eqStr(String.fromUtf8(d1.payload).orPanic("utf8"), "Hel", "frag1 payload");
+
+    let (d2, n2) = assert.isOk(decodeFrame(stream[n1..stream.len()]), "decode frag2");
+    assert.isTrue(d2.fin, "frag2 fin=true");
+    assert.eqI64(opCodeId(d2.opcode), 0i64, "frag2 Continuation");
+    assert.eqStr(String.fromUtf8(d2.payload).orPanic("utf8"), "lo", "frag2 payload");
+    assert.eqUsize(n1 + n2, stream.len(), "exact stream consumption");
+}
+
+@test
+func test_extended_payload_lengths_126_and_127() {
+    // Boundary 125 bytes -> 7-bit length (header = 2 bytes)
+    var b125 = List.withCap!(u8)(125usize);
+    for i in 0usize..125usize { b125.push(cast!(u8)(i % 251usize)); }
+    let w125 = encodeFrame(binaryFrame(b125));
+    assert.eqUsize(w125.len(), 127usize, "125-byte payload uses 2-byte header");
+    assert.eqI64(cast!(i64)(w125[1usize]), 125i64, "len7 == 125");
+    let (d125, c125) = assert.isOk(decodeFrame(w125), "decode 125-byte frame");
+    assert.eqUsize(c125, 127usize, "consumed 127");
+    assert.eqBytes(d125.payload, b125, "125-byte payload intact");
+
+    // 16-bit extended length (126 bytes -> header = 4 bytes)
+    var b126 = List.withCap!(u8)(126usize);
+    for i in 0usize..126usize { b126.push(cast!(u8)((i * 7usize) & 0xFFusize)); }
+    let w126 = encodeFrame(binaryFrame(b126));
+    assert.eqUsize(w126.len(), 130usize, "126-byte payload uses 4-byte header");
+    assert.eqI64(cast!(i64)(w126[1usize]), 126i64, "len7 == 126");
+    let (d126, c126) = assert.isOk(decodeFrame(w126), "decode 126-byte frame");
+    assert.eqUsize(c126, 130usize, "consumed 130");
+    assert.eqBytes(d126.payload, b126, "126-byte payload intact");
+
+    // 16-bit extended length masked (1000 bytes -> header = 4 + 4 = 8 bytes)
+    var b1000 = List.withCap!(u8)(1000usize);
+    for i in 0usize..1000usize { b1000.push(cast!(u8)(i & 0xFFusize)); }
+    let mf1000 = Frame {
+        fin: true,
+        opcode: Opcode.Binary,
+        masked: true,
+        mask_key: [0xAAu8, 0x55u8, 0x12u8, 0x34u8],
+        payload: b1000,
+    };
+    let w1000 = encodeFrame(mf1000);
+    assert.eqUsize(w1000.len(), 1008usize, "1000-byte masked frame len");
+    assert.eqI64(cast!(i64)(w1000[1usize]), cast!(i64)(0x80u8 | 126u8), "masked + len7 126");
+    let (d1000, c1000) = assert.isOk(decodeFrame(w1000), "decode 1000-byte masked");
+    assert.eqUsize(c1000, 1008usize, "consumed 1008");
+    assert.eqUsize(d1000.payload.len(), 1000usize, "decoded len 1000");
+    for i in 0usize..1000usize {
+        assert.eqI64(cast!(i64)(d1000.payload[i]), cast!(i64)(i & 0xFFusize), "byte match");
+    }
+
+    // 64-bit extended length (65536 bytes -> header = 10 bytes)
+    var b65536 = List.withCap!(u8)(65536usize);
+    for i in 0usize..65536usize { b65536.push(cast!(u8)((i * 3usize + 1usize) & 0xFFusize)); }
+    let w65536 = encodeFrame(binaryFrame(b65536));
+    assert.eqUsize(w65536.len(), 65546usize, "65536-byte payload uses 10-byte header");
+    assert.eqI64(cast!(i64)(w65536[1usize]), 127i64, "len7 == 127");
+    let (d65536, c65536) = assert.isOk(decodeFrame(w65536), "decode 65536-byte frame");
+    assert.eqUsize(c65536, 65546usize, "consumed 65546");
+    assert.eqBytes(d65536.payload, b65536, "65536-byte payload intact");
+}
+
+@test
+func test_decode_frame_errors() {
+    // Empty and 1-byte buffers
+    let empty: [0]u8 = [];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame(empty), "empty")), "empty -> UnexpectedEof");
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x81u8]), "1 byte")), "1 byte -> UnexpectedEof");
+
+    // Invalid reserved opcodes (0x3..0x7, 0xB..0xF)
+    assert.isTrue(isInvalidOpcode(assert.isErr(decodeFrame([0x83u8, 0x00u8]), "opcode 3")), "opcode 3 -> InvalidOpcode");
+    assert.isTrue(isInvalidOpcode(assert.isErr(decodeFrame([0x8Fu8, 0x00u8]), "opcode 15")), "opcode 15 -> InvalidOpcode");
+
+    // Truncated 16-bit extended length (126)
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x82u8, 126u8, 0x01u8]), "trunc len16")), "trunc len16");
+
+    // Truncated 64-bit extended length (127)
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x82u8, 127u8, 0u8, 0u8, 0u8]), "trunc len64")), "trunc len64");
+
+    // PayloadTooLarge (> 64 MiB = 67108864 = 0x04000000)
+    let too_big: [10]u8 = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0x04u8, 0x00u8, 0x00u8, 0x01u8];
+    assert.isTrue(isPayloadTooLarge(assert.isErr(decodeFrame(too_big), "64MiB+1")), "PayloadTooLarge");
+
+    // Truncated mask key
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x81u8, 0x82u8, 0x01u8, 0x02u8]), "trunc mask")), "trunc mask");
+
+    // Truncated payload
+    assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x81u8, 0x05u8, 0x48u8, 0x65u8]), "trunc payload")), "trunc payload");
+}

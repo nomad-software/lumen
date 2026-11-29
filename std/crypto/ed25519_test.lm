@@ -1,0 +1,173 @@
+// Unit tests for std.crypto.ed25519 (RFC 8032 vectors, canonical checks, tampering, panics).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+@test
+func test_ed25519_rfc8032_vectors() {
+    // RFC 8032 §7.1 TEST 1: empty message
+    let seed1 = assert.isOk(
+        hex.decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+        "seed1"
+    );
+    let pk1 = publicKeyFromSeed(seed1);
+    assert.eqStr(
+        hex.encode(pk1),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "RFC 8032 TEST 1 public key"
+    );
+    let empty: [0]u8 = [];
+    let sig1 = sign(seed1, empty);
+    assert.eqStr(
+        hex.encode(sig1),
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        "RFC 8032 TEST 1 signature"
+    );
+    assert.isTrue(verify(pk1, empty, sig1), "RFC 8032 TEST 1 verify");
+
+    // RFC 8032 §7.1 TEST 2: 1-byte message 0x72
+    let seed2 = assert.isOk(
+        hex.decode("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"),
+        "seed2"
+    );
+    let pk2 = publicKeyFromSeed(seed2);
+    assert.eqStr(
+        hex.encode(pk2),
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "RFC 8032 TEST 2 public key"
+    );
+    let msg2: [1]u8 = [0x72u8];
+    let sig2 = sign(seed2, msg2);
+    assert.eqStr(
+        hex.encode(sig2),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        "RFC 8032 TEST 2 signature"
+    );
+    assert.isTrue(verify(pk2, msg2, sig2), "RFC 8032 TEST 2 verify");
+
+    // RFC 8032 §7.1 TEST 3: 2-byte message 0xaf82
+    let seed3 = assert.isOk(
+        hex.decode("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"),
+        "seed3"
+    );
+    let pk3 = publicKeyFromSeed(seed3);
+    assert.eqStr(
+        hex.encode(pk3),
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        "RFC 8032 TEST 3 public key"
+    );
+    let msg3: [2]u8 = [0xAFu8, 0x82u8];
+    let sig3 = sign(seed3, msg3);
+    assert.eqStr(
+        hex.encode(sig3),
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        "RFC 8032 TEST 3 signature"
+    );
+    assert.isTrue(verify(pk3, msg3, sig3), "RFC 8032 TEST 3 verify");
+}
+
+@test
+func test_ed25519_long_message_and_tampering() {
+    var seed: [32]u8 = [0u8; 32];
+    for i in 0usize..32usize { seed[i] = cast!(u8)(i + 10usize); }
+    let pk = publicKeyFromSeed(seed);
+
+    var msg: [512]u8 = [0u8; 512];
+    for i in 0usize..512usize { msg[i] = cast!(u8)((i * 29usize + 3usize) & 0xFFusize); }
+    let sig = sign(seed, msg);
+    assert.isTrue(verify(pk, msg, sig), "512-byte message verifies");
+
+    // Flip bit in message -> false
+    var bad_msg = msg;
+    bad_msg[256usize] = bad_msg[256usize] ^ 0x01u8;
+    assert.isFalse(verify(pk, bad_msg, sig), "tampered message rejected");
+
+    // Flip bit in R (start and end) -> false
+    var bad_r0 = sig;
+    bad_r0[0usize] = bad_r0[0usize] ^ 0x01u8;
+    assert.isFalse(verify(pk, msg, bad_r0), "tampered R[0] rejected");
+
+    var bad_r31 = sig;
+    bad_r31[31usize] = bad_r31[31usize] ^ 0x80u8;
+    assert.isFalse(verify(pk, msg, bad_r31), "tampered R[31] sign bit rejected");
+
+    // Flip bit in S -> false
+    var bad_s = sig;
+    bad_s[32usize] = bad_s[32usize] ^ 0x01u8;
+    assert.isFalse(verify(pk, msg, bad_s), "tampered S[0] rejected");
+
+    // Wrong public key -> false
+    var other_seed = seed;
+    other_seed[0usize] = other_seed[0usize] ^ 0xFFu8;
+    let other_pk = publicKeyFromSeed(other_seed);
+    assert.isFalse(verify(other_pk, msg, sig), "wrong public key rejected");
+}
+
+@test
+func test_ed25519_strict_canonical_and_length_checks() {
+    let seed: [32]u8 = [0x55u8; 32];
+    let pk = publicKeyFromSeed(seed);
+    let msg_s = String.from("canonical test");
+    let sig = sign(seed, msg_s.bytes());
+    assert.isTrue(verify(pk, msg_s.bytes(), sig), "valid baseline");
+
+    // Wrong pk / sig lengths
+    let empty: [0]u8 = [];
+    assert.isFalse(verify(empty, msg_s.bytes(), sig), "empty pk rejected");
+    assert.isFalse(verify(pk[0usize..31usize], msg_s.bytes(), sig), "31-byte pk rejected");
+    assert.isFalse(verify(pk, msg_s.bytes(), empty), "empty sig rejected");
+    assert.isFalse(verify(pk, msg_s.bytes(), sig[0usize..63usize]), "63-byte sig rejected");
+
+    // Non-canonical S == L (must be rejected strictly)
+    let order_l: [32]u8 = [
+        0xEDu8, 0xD3u8, 0xF5u8, 0x5Cu8, 0x1Au8, 0x63u8, 0x12u8, 0x58u8,
+        0xD6u8, 0x9Cu8, 0xF7u8, 0xA2u8, 0xDEu8, 0xF9u8, 0xDEu8, 0x14u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8,
+    ];
+    var non_canon_s = sig;
+    for i in 0usize..32usize { non_canon_s[32usize + i] = order_l[i]; }
+    assert.isFalse(verify(pk, msg_s.bytes(), non_canon_s), "non-canonical S == L rejected");
+
+    // S > L (all 0xFF)
+    var huge_s = sig;
+    for i in 32usize..64usize { huge_s[i] = 0xFFu8; }
+    assert.isFalse(verify(pk, msg_s.bytes(), huge_s), "non-canonical S > L rejected");
+
+    // Non-canonical field element y == p = 2^255 - 19 in pk and in R
+    var non_canon_y: [32]u8 = [0xFFu8; 32];
+    non_canon_y[0usize] = 0xEDu8;
+    non_canon_y[31usize] = 0x7Fu8;
+    assert.isFalse(verify(non_canon_y, msg_s.bytes(), sig), "non-canonical pk (y == p) rejected");
+
+    var non_canon_r = sig;
+    for i in 0usize..32usize { non_canon_r[i] = non_canon_y[i]; }
+    assert.isFalse(verify(pk, msg_s.bytes(), non_canon_r), "non-canonical R (y == p) rejected");
+
+    // Invalid sign bit for x == 0 (y = 1, sign = 1 -> non-canonical encoding of neutral point)
+    var bad_zero_x: [32]u8 = [0u8; 32];
+    bad_zero_x[0usize] = 1u8;
+    bad_zero_x[31usize] = 0x80u8;
+    assert.isFalse(verify(bad_zero_x, msg_s.bytes(), sig), "negative zero x in pk rejected");
+}
+
+@test
+func test_ed25519_invalid_seed_panics() {
+    var f_pk_short = func() {
+        let short_seed: [31]u8 = [0u8; 31];
+        let _ = publicKeyFromSeed(short_seed);
+    };
+    assert.panics(f_pk_short, "publicKeyFromSeed panics on 31-byte seed");
+
+    var f_pk_long = func() {
+        let long_seed: [33]u8 = [0u8; 33];
+        let _ = publicKeyFromSeed(long_seed);
+    };
+    assert.panics(f_pk_long, "publicKeyFromSeed panics on 33-byte seed");
+
+    var f_sign_empty = func() {
+        let empty_seed: [0]u8 = [];
+        let _ = sign(empty_seed, "hi".bytes());
+    };
+    assert.panics(f_sign_empty, "sign panics on empty seed");
+}

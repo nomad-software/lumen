@@ -1,0 +1,151 @@
+// Token kinds, numeric suffixes, and Copy Token struct.
+
+import common.{Span, StrId};
+
+pub const TOK_EOF: i32 = 0;
+pub const TOK_ERROR: i32 = 1;
+
+pub const TOK_IDENT: i32 = 2;
+pub const TOK_UNDERSCORE: i32 = 3;
+pub const TOK_INT: i32 = 4;
+pub const TOK_FLOAT: i32 = 5;
+pub const TOK_CHAR: i32 = 6;
+pub const TOK_STRING: i32 = 7;
+pub const TOK_CSTRING: i32 = 8;
+
+// Keywords (31)
+pub const TOK_KW_FUNC: i32 = 10;
+pub const TOK_KW_STRUCT: i32 = 11;
+pub const TOK_KW_ENUM: i32 = 12;
+pub const TOK_KW_INTERFACE: i32 = 13;
+pub const TOK_KW_IMPL: i32 = 14;
+pub const TOK_KW_TYPE: i32 = 15;
+pub const TOK_KW_CONST: i32 = 16;
+pub const TOK_KW_LET: i32 = 17;
+pub const TOK_KW_VAR: i32 = 18;
+pub const TOK_KW_IMPORT: i32 = 19;
+pub const TOK_KW_PUB: i32 = 20;
+pub const TOK_KW_IF: i32 = 21;
+pub const TOK_KW_ELSE: i32 = 22;
+pub const TOK_KW_MATCH: i32 = 23;
+pub const TOK_KW_WHILE: i32 = 24;
+pub const TOK_KW_FOR: i32 = 25;
+pub const TOK_KW_IN: i32 = 26;
+pub const TOK_KW_BREAK: i32 = 27;
+pub const TOK_KW_CONTINUE: i32 = 28;
+pub const TOK_KW_RETURN: i32 = 29;
+pub const TOK_KW_OWN: i32 = 30;
+pub const TOK_KW_INOUT: i32 = 31;
+pub const TOK_KW_UNSAFE: i32 = 32;
+pub const TOK_KW_SCOPE: i32 = 33;
+pub const TOK_KW_SPAWN: i32 = 34;
+pub const TOK_KW_EXTERN: i32 = 35;
+pub const TOK_KW_EXPORT: i32 = 36;
+pub const TOK_KW_TRUE: i32 = 37;
+pub const TOK_KW_FALSE: i32 = 38;
+pub const TOK_KW_SELF: i32 = 39;
+pub const TOK_KW_SELF_TY: i32 = 40;
+
+// Delimiters & punctuation
+pub const TOK_LPAREN: i32 = 50;
+pub const TOK_RPAREN: i32 = 51;
+pub const TOK_LBRACE: i32 = 52;
+pub const TOK_RBRACE: i32 = 53;
+pub const TOK_LBRACKET: i32 = 54;
+pub const TOK_RBRACKET: i32 = 55;
+pub const TOK_COMMA: i32 = 56;
+pub const TOK_SEMI: i32 = 57;
+pub const TOK_COLON: i32 = 58;
+pub const TOK_DOT: i32 = 59;
+pub const TOK_DOTDOT: i32 = 60;
+pub const TOK_AT: i32 = 61;
+pub const TOK_ARROW: i32 = 62;
+pub const TOK_FAT_ARROW: i32 = 63;
+pub const TOK_QUESTION: i32 = 64;
+
+// Operators
+pub const TOK_PLUS: i32 = 70;
+pub const TOK_MINUS: i32 = 71;
+pub const TOK_STAR: i32 = 72;
+pub const TOK_SLASH: i32 = 73;
+pub const TOK_PERCENT: i32 = 74;
+pub const TOK_PLUS_PCT: i32 = 75;
+pub const TOK_MINUS_PCT: i32 = 76;
+pub const TOK_STAR_PCT: i32 = 77;
+
+pub const TOK_AMP: i32 = 80;
+pub const TOK_PIPE: i32 = 81;
+pub const TOK_CARET: i32 = 82;
+pub const TOK_TILDE: i32 = 83;
+pub const TOK_SHL: i32 = 84;
+pub const TOK_SHR: i32 = 85;
+pub const TOK_BANG: i32 = 86;
+pub const TOK_ANDAND: i32 = 87;
+pub const TOK_OROR: i32 = 88;
+
+pub const TOK_EQEQ: i32 = 90;
+pub const TOK_NEQ: i32 = 91;
+pub const TOK_LT: i32 = 92;
+pub const TOK_LE: i32 = 93;
+pub const TOK_GT: i32 = 94;
+pub const TOK_GE: i32 = 95;
+
+pub const TOK_EQ: i32 = 100;
+pub const TOK_PLUS_EQ: i32 = 101;
+pub const TOK_MINUS_EQ: i32 = 102;
+pub const TOK_STAR_EQ: i32 = 103;
+pub const TOK_SLASH_EQ: i32 = 104;
+pub const TOK_PERCENT_EQ: i32 = 105;
+pub const TOK_PLUS_PCT_EQ: i32 = 106;
+pub const TOK_MINUS_PCT_EQ: i32 = 107;
+pub const TOK_STAR_PCT_EQ: i32 = 108;
+pub const TOK_AMP_EQ: i32 = 109;
+pub const TOK_PIPE_EQ: i32 = 110;
+pub const TOK_CARET_EQ: i32 = 111;
+pub const TOK_SHL_EQ: i32 = 112;
+pub const TOK_SHR_EQ: i32 = 113;
+
+// Numeric literal suffixes
+pub const SUF_NONE: i32 = 0;
+pub const SUF_I8: i32 = 1;
+pub const SUF_I16: i32 = 2;
+pub const SUF_I32: i32 = 3;
+pub const SUF_I64: i32 = 4;
+pub const SUF_ISIZE: i32 = 5;
+pub const SUF_U8: i32 = 6;
+pub const SUF_U16: i32 = 7;
+pub const SUF_U32: i32 = 8;
+pub const SUF_U64: i32 = 9;
+pub const SUF_USIZE: i32 = 10;
+pub const SUF_F32: i32 = 11;
+pub const SUF_F64: i32 = 12;
+
+pub struct Comment {
+    pub text_id: StrId,
+    pub span: Span,
+    pub is_trailing: bool,
+}
+
+pub struct Token {
+    pub kind: i32,
+    pub span: Span,
+    pub text_id: StrId,
+    pub int_val: u64,
+    pub float_val: f64,
+    pub char_val: u32,
+    pub suffix: i32,
+    pub int_overflow: bool,
+}
+
+pub func tokenZero(kind: i32, sp: Span) -> Token {
+    return Token {
+        kind: kind,
+        span: sp,
+        text_id: 0,
+        int_val: 0u64,
+        float_val: 0.0,
+        char_val: 0u32,
+        suffix: SUF_NONE,
+        int_overflow: false,
+    };
+}

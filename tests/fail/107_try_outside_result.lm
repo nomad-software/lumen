@@ -1,0 +1,6 @@
+// EXPECT_ERROR: Result
+func f() -> i32 {
+    let x = Ok!(i32, i32)(1)?;
+    return x;
+}
+func main() {}

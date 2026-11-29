@@ -1,0 +1,181 @@
+// DER/ASN.1 Tag-Length-Value (TLV) and Object Identifier (OID) encoding and decoding
+// (freestanding `*Into` functions and hosted helpers).
+
+import std.fmt;
+
+// Errors returned by ASN.1 DER parsing and encoding functions.
+pub enum Error {
+    UnexpectedEof,  // Input ended before the tag, length header, or value payload completed.
+    InvalidLength,  // Indefinite length (`0x80`) or multi-byte length exceeding 4 octets.
+    UnexpectedTag,  // Decoded TLV tag did not match the expected tag byte.
+    InvalidOid,     // Empty or truncated base-128 OID subidentifier encoding.
+    BufferTooSmall, // Destination slice cannot hold the encoded TLV or OID string.
+}
+
+// Parsed DER Tag-Length-Value header and slice offsets into the source buffer.
+pub struct Tlv {
+    pub tag: u8,           // ASN.1 identifier (tag) byte.
+    pub value_start: usize, // Byte offset where the value payload begins.
+    pub value_len: usize,   // Length of the value payload in bytes.
+    pub total_len: usize,   // Total encoded TLV length (`value_start + value_len`).
+}
+
+// Parses a single DER TLV element from the start of `bs`.
+// Supports short-form lengths (`0..127`) and definite long-form lengths up to 4 octets.
+// Returns `Error.UnexpectedEof` or `Error.InvalidLength` on malformed input.
+pub func readTlv(bs: in [u8]) -> Result!(Tlv, Error) {
+    if bs.len() < 2usize { return Err(Error.UnexpectedEof); }
+    let tag = bs[0usize];
+    let lb = bs[1usize];
+    var vstart: usize = 2usize;
+    var vlen: usize = 0usize;
+    if (lb & 0x80u8) == 0u8 {
+        vlen = cast!(usize)(lb);
+    } else {
+        let num_bytes = cast!(usize)(lb & 0x7Fu8);
+        if num_bytes == 0usize || num_bytes > 4usize { return Err(Error.InvalidLength); }
+        if bs.len() < 2usize + num_bytes { return Err(Error.UnexpectedEof); }
+        for i in 0usize..num_bytes {
+            vlen = (vlen << 8usize) | cast!(usize)(bs[2usize + i]);
+        }
+        vstart = 2usize + num_bytes;
+    }
+    if vstart + vlen > bs.len() { return Err(Error.UnexpectedEof); }
+    return Ok(Tlv {
+        tag: tag,
+        value_start: vstart,
+        value_len: vlen,
+        total_len: vstart + vlen,
+    });
+}
+
+// Parses a DER TLV element from `bs` and verifies that its tag equals `expected_tag`.
+// Returns `Error.UnexpectedTag` if the tag does not match.
+pub func expectTlv(bs: in [u8], expected_tag: u8) -> Result!(Tlv, Error) {
+    let tlv = readTlv(bs)?;
+    if tlv.tag != expected_tag { return Err(Error.UnexpectedTag); }
+    return Ok(tlv);
+}
+
+func appendU64Ascii(v: u64, dst: inout [u8], pos: inout usize) -> Result!(void, Error) {
+    var tmp: [24]u8 = [0u8; 24];
+    var n: usize = 0usize;
+    match fmt.u64Into(v, tmp) {
+        Ok(k) => { n = k; }
+        Err(_) => { return Err(Error.BufferTooSmall); }
+    }
+    if pos + n > dst.len() { return Err(Error.BufferTooSmall); }
+    for i in 0usize..n {
+        dst[pos] = tmp[i];
+        pos += 1usize;
+    }
+    return Ok(());
+}
+
+// Decodes DER OID value bytes `bs` into dotted-decimal ASCII in `dst`, returning bytes written.
+// Supports X.690 base-128 VLQ encoding for both the initial `40*X + Y` arc (including `2.40+`) and subsequent arcs.
+// Returns `Error.InvalidOid` on empty/truncated input or `Error.BufferTooSmall` if `dst` is too small.
+pub func decodeOidInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if bs.len() == 0usize { return Err(Error.InvalidOid); }
+    var i: usize = 0usize;
+    var first_val: u64 = 0u64;
+    var first_done = false;
+    while i < bs.len() {
+        let b = bs[i];
+        i += 1usize;
+        first_val = (first_val << 7u64) | cast!(u64)(b & 0x7Fu8);
+        if (b & 0x80u8) == 0u8 { first_done = true; break; }
+    }
+    if !first_done { return Err(Error.InvalidOid); }
+    var arc0: u64 = 0u64;
+    var arc1: u64 = 0u64;
+    if first_val < 40u64 {
+        arc0 = 0u64;
+        arc1 = first_val;
+    } else if first_val < 80u64 {
+        arc0 = 1u64;
+        arc1 = first_val - 40u64;
+    } else {
+        arc0 = 2u64;
+        arc1 = first_val - 80u64;
+    }
+    var pos: usize = 0usize;
+    appendU64Ascii(arc0, dst, pos)?;
+    if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+    dst[pos] = 46u8; pos += 1usize;
+    appendU64Ascii(arc1, dst, pos)?;
+
+    while i < bs.len() {
+        var val: u64 = 0u64;
+        var finished = false;
+        while i < bs.len() {
+            let b = bs[i];
+            i += 1usize;
+            val = (val << 7u64) | cast!(u64)(b & 0x7Fu8);
+            if (b & 0x80u8) == 0u8 { finished = true; break; }
+        }
+        if !finished { return Err(Error.InvalidOid); }
+        if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+        dst[pos] = 46u8; pos += 1usize;
+        appendU64Ascii(val, dst, pos)?;
+    }
+    return Ok(pos);
+}
+
+// Decodes DER OID value bytes `bs` into an owned dotted-decimal `String` (up to 256 bytes).
+// Returns `Error.InvalidOid` or `Error.BufferTooSmall` on failure.
+pub func decodeOid(bs: in [u8]) -> Result!(String, Error) {
+    var buf: [256]u8 = [0u8; 256];
+    let n = decodeOidInto(bs, buf)?;
+    return Ok(String.fromUtf8(buf[0usize..n]).orPanic("oid utf8"));
+}
+
+func lenHeaderSize(vlen: usize) -> usize {
+    if vlen < 128usize { return 1usize; }
+    if vlen < 256usize { return 2usize; }
+    if vlen < 65536usize { return 3usize; }
+    if vlen < 16777216usize { return 4usize; }
+    return 5usize;
+}
+
+// Writes a DER TLV element with identifier `tag` and value payload `val` into `dst`, returning bytes written.
+// Returns `Error.BufferTooSmall` if `dst` cannot hold the encoded element.
+pub func writeTlvInto(tag: u8, val: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    let lh = lenHeaderSize(val.len());
+    let total = 1usize + lh + val.len();
+    if dst.len() < total { return Err(Error.BufferTooSmall); }
+    dst[0usize] = tag;
+    if lh == 1usize {
+        dst[1usize] = cast!(u8)(val.len());
+    } else {
+        let nb = lh - 1usize;
+        dst[1usize] = cast!(u8)(0x80usize | nb);
+        for i in 0usize..nb {
+            let shift = (nb - 1usize - i) * 8usize;
+            dst[2usize + i] = cast!(u8)((val.len() >> shift) & 0xFFusize);
+        }
+    }
+    for i in 0usize..val.len() {
+        dst[1usize + lh + i] = val[i];
+    }
+    return Ok(total);
+}
+
+// Appends a DER TLV element with identifier `tag` and value payload `val` onto `dst`.
+pub func appendTlv(dst: inout List!(u8), tag: u8, val: in [u8]) {
+    dst.push(tag);
+    let lh = lenHeaderSize(val.len());
+    if lh == 1usize {
+        dst.push(cast!(u8)(val.len()));
+    } else {
+        let nb = lh - 1usize;
+        dst.push(cast!(u8)(0x80usize | nb));
+        for i in 0usize..nb {
+            let shift = (nb - 1usize - i) * 8usize;
+            dst.push(cast!(u8)((val.len() >> shift) & 0xFFusize));
+        }
+    }
+    for i in 0usize..val.len() {
+        dst.push(val[i]);
+    }
+}

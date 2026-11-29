@@ -1,0 +1,6 @@
+// EXPECT_ERROR: second-class
+func id!(T)(x: in T) { let _ = x; }
+func f(xs: in [i32]) {
+    id!([i32])(xs);
+}
+func main() {}

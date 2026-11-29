@@ -1,0 +1,6 @@
+// EXPECT_ERROR: closure
+func callIn(f: in func(i32)) { f(1); }
+func main() {
+    var x = 0;
+    callIn(func(v: i32) { x += v; });
+}

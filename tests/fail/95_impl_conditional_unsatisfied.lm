@@ -1,0 +1,15 @@
+// EXPECT_ERROR: satisfy bound
+interface Show {
+    func show(self: in Self) -> i32;
+}
+struct Wrap!(T) { v: T }
+struct NoShow { x: i32 }
+func show(self: in i32) -> i32 { return self; }
+impl Show for i32;
+func show!(T: Show)(self: in Wrap!(T)) -> i32 { return self.v.show(); }
+impl!(T: Show) Show for Wrap!(T);
+func needShow!(T: Show)(x: in T) -> i32 { return x.show(); }
+func main() {
+    let w = Wrap!(NoShow) { v: NoShow { x: 1 } };
+    let _ = needShow(w);
+}

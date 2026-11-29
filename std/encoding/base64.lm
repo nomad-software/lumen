@@ -1,0 +1,185 @@
+// RFC 4648 Standard, URL-safe, and unpadded Base64 encoding and decoding.
+
+// Errors returned by Base64 encoding and decoding operations.
+pub enum Error {
+    BufferTooSmall, // Destination slice cannot hold the encoded or decoded output.
+    InvalidLength,  // Input length is not valid for the selected Base64 variant.
+    InvalidByte,    // Input contains a byte outside the selected Base64 alphabet.
+    InvalidPadding, // Trailing `=` padding is unexpected or trailing unused bits are non-zero.
+}
+
+func encChar(v: u8, url_safe: bool) -> u8 {
+    if v < 26u8 { return 65u8 + v; }          // A-Z
+    if v < 52u8 { return 97u8 + (v - 26u8); } // a-z
+    if v < 62u8 { return 48u8 + (v - 52u8); } // 0-9
+    if v == 62u8 {
+        if url_safe { return 45u8; }          // '-'
+        return 43u8;                          // '+'
+    }
+    if url_safe { return 95u8; }              // '_'
+    return 47u8;                              // '/'
+}
+
+func decChar(b: u8, url_safe: bool) -> Option!(u8) {
+    if b >= 65u8 && b <= 90u8 { return Some(b - 65u8); }
+    if b >= 97u8 && b <= 122u8 { return Some(b - 97u8 + 26u8); }
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8 + 52u8); }
+    if url_safe {
+        if b == 45u8 { return Some(62u8); }
+        if b == 95u8 { return Some(63u8); }
+    } else {
+        if b == 43u8 { return Some(62u8); }
+        if b == 47u8 { return Some(63u8); }
+    }
+    return None;
+}
+
+func encodeCoreInto(src: in [u8], dst: inout [u8], url_safe: bool, padded: bool) -> Result!(usize, Error) {
+    let full = src.len() / 3usize;
+    let rem = src.len() % 3usize;
+    var need = full * 4usize;
+    if rem > 0usize {
+        if padded { need += 4usize; }
+        else { need += rem + 1usize; }
+    }
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    var si: usize = 0usize;
+    var di: usize = 0usize;
+    for _ in 0usize..full {
+        let v = (cast!(u32)(src[si]) << 16u32) | (cast!(u32)(src[si + 1usize]) << 8u32) | cast!(u32)(src[si + 2usize]);
+        dst[di] = encChar(cast!(u8)((v >> 18u32) & 63u32), url_safe);
+        dst[di + 1usize] = encChar(cast!(u8)((v >> 12u32) & 63u32), url_safe);
+        dst[di + 2usize] = encChar(cast!(u8)((v >> 6u32) & 63u32), url_safe);
+        dst[di + 3usize] = encChar(cast!(u8)(v & 63u32), url_safe);
+        si += 3usize;
+        di += 4usize;
+    }
+    if rem == 1usize {
+        let v = cast!(u32)(src[si]) << 16u32;
+        dst[di] = encChar(cast!(u8)((v >> 18u32) & 63u32), url_safe);
+        dst[di + 1usize] = encChar(cast!(u8)((v >> 12u32) & 63u32), url_safe);
+        di += 2usize;
+        if padded { dst[di] = 61u8; dst[di + 1usize] = 61u8; di += 2usize; }
+    } else if rem == 2usize {
+        let v = (cast!(u32)(src[si]) << 16u32) | (cast!(u32)(src[si + 1usize]) << 8u32);
+        dst[di] = encChar(cast!(u8)((v >> 18u32) & 63u32), url_safe);
+        dst[di + 1usize] = encChar(cast!(u8)((v >> 12u32) & 63u32), url_safe);
+        dst[di + 2usize] = encChar(cast!(u8)((v >> 6u32) & 63u32), url_safe);
+        di += 3usize;
+        if padded { dst[di] = 61u8; di += 1usize; }
+    }
+    return Ok(di);
+}
+
+func decodeCoreInto(src: in [u8], dst: inout [u8], url_safe: bool, expect_pad: bool) -> Result!(usize, Error) {
+    var len = src.len();
+    if len == 0usize { return Ok(0usize); }
+    if expect_pad {
+        if (len % 4usize) != 0usize { return Err(Error.InvalidLength); }
+        if src[len - 1usize] == 61u8 { len -= 1usize; }
+        if len > 0usize && src[len - 1usize] == 61u8 { len -= 1usize; }
+    } else {
+        if src[len - 1usize] == 61u8 { return Err(Error.InvalidPadding); }
+    }
+    let rem = len % 4usize;
+    if rem == 1usize { return Err(Error.InvalidLength); }
+    let full = len / 4usize;
+    var out_len = full * 3usize;
+    if rem == 2usize { out_len += 1usize; }
+    else if rem == 3usize { out_len += 2usize; }
+    if dst.len() < out_len { return Err(Error.BufferTooSmall); }
+
+    var si: usize = 0usize;
+    var di: usize = 0usize;
+    for _ in 0usize..full {
+        var c0: u8 = 0u8; var c1: u8 = 0u8; var c2: u8 = 0u8; var c3: u8 = 0u8;
+        match decChar(src[si], url_safe) { Some(x) => { c0 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 1usize], url_safe) { Some(x) => { c1 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 2usize], url_safe) { Some(x) => { c2 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 3usize], url_safe) { Some(x) => { c3 = x; } None => { return Err(Error.InvalidByte); } }
+        let v = (cast!(u32)(c0) << 18u32) | (cast!(u32)(c1) << 12u32) | (cast!(u32)(c2) << 6u32) | cast!(u32)(c3);
+        dst[di] = cast!(u8)((v >> 16u32) & 0xFFu32);
+        dst[di + 1usize] = cast!(u8)((v >> 8u32) & 0xFFu32);
+        dst[di + 2usize] = cast!(u8)(v & 0xFFu32);
+        si += 4usize;
+        di += 3usize;
+    }
+    if rem == 2usize {
+        var c0: u8 = 0u8; var c1: u8 = 0u8;
+        match decChar(src[si], url_safe) { Some(x) => { c0 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 1usize], url_safe) { Some(x) => { c1 = x; } None => { return Err(Error.InvalidByte); } }
+        if (c1 & 0x0Fu8) != 0u8 { return Err(Error.InvalidPadding); }
+        dst[di] = (c0 << 2u8) | (c1 >> 4u8);
+        di += 1usize;
+    } else if rem == 3usize {
+        var c0: u8 = 0u8; var c1: u8 = 0u8; var c2: u8 = 0u8;
+        match decChar(src[si], url_safe) { Some(x) => { c0 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 1usize], url_safe) { Some(x) => { c1 = x; } None => { return Err(Error.InvalidByte); } }
+        match decChar(src[si + 2usize], url_safe) { Some(x) => { c2 = x; } None => { return Err(Error.InvalidByte); } }
+        if (c2 & 0x03u8) != 0u8 { return Err(Error.InvalidPadding); }
+        dst[di] = (c0 << 2u8) | (c1 >> 4u8);
+        dst[di + 1usize] = ((c1 & 0x0Fu8) << 4u8) | (c2 >> 2u8);
+        di += 2usize;
+    }
+    return Ok(di);
+}
+
+// Encodes `src` into `dst` using the standard RFC 4648 Base64 alphabet (`+`, `/`) with `=` padding.
+// Returns the number of bytes written or `Error.BufferTooSmall`.
+pub func encodeStdInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return encodeCoreInto(src, dst, false, true); }
+
+// Decodes padded standard Base64 bytes from `src` into `dst`, returning bytes written.
+// Returns `Error.InvalidLength`, `Error.InvalidByte`, `Error.InvalidPadding`, or `Error.BufferTooSmall`.
+pub func decodeStdInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return decodeCoreInto(src, dst, false, true); }
+
+// Encodes `src` into `dst` using the URL-safe Base64 alphabet (`-`, `_`) with `=` padding.
+// Returns the number of bytes written or `Error.BufferTooSmall`.
+pub func encodeUrlInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return encodeCoreInto(src, dst, true, true); }
+
+// Decodes padded URL-safe Base64 bytes from `src` into `dst`, returning bytes written.
+// Returns `Error.InvalidLength`, `Error.InvalidByte`, `Error.InvalidPadding`, or `Error.BufferTooSmall`.
+pub func decodeUrlInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return decodeCoreInto(src, dst, true, true); }
+
+// Encodes `src` into `dst` using the URL-safe Base64 alphabet (`-`, `_`) without `=` padding.
+// Returns the number of bytes written or `Error.BufferTooSmall`.
+pub func encodeRawUrlInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return encodeCoreInto(src, dst, true, false); }
+
+// Decodes unpadded URL-safe Base64 bytes from `src` into `dst`, returning bytes written.
+// Rejects trailing `=` padding with `Error.InvalidPadding`.
+pub func decodeRawUrlInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return decodeCoreInto(src, dst, true, false); }
+
+func encodeAlloc(src: in [u8], url_safe: bool, padded: bool) -> String {
+    let cap = ((src.len() + 2usize) / 3usize) * 4usize;
+    var buf = List.withCap!(u8)(cap);
+    for _ in 0usize..cap { buf.push(0u8); }
+    let n = encodeCoreInto(src, buf, url_safe, padded).orPanic("base64 encode");
+    buf.truncate(n);
+    return String.fromUtf8(buf).orPanic("base64 utf8");
+}
+
+func decodeAlloc(bs: in [u8], url_safe: bool, padded: bool) -> Result!(List!(u8), Error) {
+    let cap = (bs.len() / 4usize + 1usize) * 3usize;
+    var out = List.withCap!(u8)(cap);
+    for _ in 0usize..cap { out.push(0u8); }
+    let n = decodeCoreInto(bs, out, url_safe, padded)?;
+    out.truncate(n);
+    return Ok(out);
+}
+
+// Encodes `src` into an owned padded standard Base64 `String`.
+pub func encodeStd(src: in [u8]) -> String { return encodeAlloc(src, false, true); }
+
+// Decodes a padded standard Base64 string `s` into an owned byte `List!(u8)`.
+pub func decodeStd(s: in str) -> Result!(List!(u8), Error) { return decodeAlloc(s.bytes(), false, true); }
+
+// Encodes `src` into an owned padded URL-safe Base64 `String`.
+pub func encodeUrl(src: in [u8]) -> String { return encodeAlloc(src, true, true); }
+
+// Decodes a padded URL-safe Base64 string `s` into an owned byte `List!(u8)`.
+pub func decodeUrl(s: in str) -> Result!(List!(u8), Error) { return decodeAlloc(s.bytes(), true, true); }
+
+// Encodes `src` into an owned unpadded URL-safe Base64 `String`.
+pub func encodeRawUrl(src: in [u8]) -> String { return encodeAlloc(src, true, false); }
+
+// Decodes an unpadded URL-safe Base64 string `s` into an owned byte `List!(u8)`.
+pub func decodeRawUrl(s: in str) -> Result!(List!(u8), Error) { return decodeAlloc(s.bytes(), true, false); }

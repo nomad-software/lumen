@@ -1,0 +1,104 @@
+// Exhaustive unit tests for std.compress.lz4.
+
+import std.testing.assert;
+
+func isUnexpectedEof(e: Error) -> bool {
+    return match e { UnexpectedEof => true, _ => false };
+}
+func isInvalidOffset(e: Error) -> bool {
+    return match e { InvalidOffset => true, _ => false };
+}
+func isOutputLimitExceeded(e: Error) -> bool {
+    return match e { OutputLimitExceeded => true, _ => false };
+}
+
+func makePseudoRandom(n: usize) -> List!(u8) {
+    var out = List.withCap!(u8)(n);
+    var state: u32 = 0x9E3779B9u32;
+    for _ in 0usize..n {
+        state = state *% 1664525u32 +% 1013904223u32;
+        out.push(cast!(u8)((state >> 24u32) & 0xFFu32));
+    }
+    return out;
+}
+
+func pushStrBytes(dst: inout List!(u8), s: in str) {
+    let n = s.len();
+    for i in 0usize..n { dst.push(s.bytes()[i]); }
+}
+
+@test
+func testRoundTripsEmptySmallRepeatedAndRandom() {
+    // Empty
+    let empty: [0]u8 = [];
+    let c0 = compress(empty);
+    assert.eqUsize(c0.len(), 0usize, "empty compressed len 0");
+    assert.eqBytes(assert.isOk(decompress(c0, 0usize), "decomp empty"), empty, "empty rt");
+
+    // Small inputs shorter than mflimit (12 bytes)
+    let c_small = compress("hi lz4!".bytes());
+    assert.eqBytes(assert.isOk(decompress(c_small, 100usize), "decomp small"), "hi lz4!".bytes(), "small rt");
+
+    // Highly compressible repeated text (triggers long match extended lengths >= 15 and >= 270)
+    var rep = List.new!(u8)();
+    for _ in 0usize..120usize {
+        pushStrBytes(rep, "LZ4 block compression test repeated pattern! ");
+    }
+    let c_rep = compress(rep);
+    assert.lt(cast!(i64)(c_rep.len()), cast!(i64)(rep.len() / 10usize), "lz4 high ratio");
+    assert.eqBytes(assert.isOk(decompress(c_rep, rep.len()), "decomp rep exact cap"), rep, "rep rt");
+
+    // Overlapping match (distance = 1 run of 600 bytes)
+    var run = List.withCap!(u8)(600usize);
+    for _ in 0usize..600usize { run.push(88u8); }
+    let c_run = compress(run);
+    assert.eqBytes(assert.isOk(decompress(c_run, 600usize), "decomp run"), run, "run rt");
+
+    // Long incompressible literal run (> 300 bytes to exercise multi-byte 255 extended literal length)
+    let rnd = makePseudoRandom(1024usize);
+    let c_rnd = compress(rnd);
+    assert.eqBytes(assert.isOk(decompress(c_rnd, 1024usize), "decomp rnd"), rnd, "rnd rt");
+}
+
+@test
+func testOutputLimitExceeded() {
+    // Exceeds cap during literal copy
+    let c_small = compress("0123456789".bytes());
+    assert.isTrue(isOutputLimitExceeded(assert.isErr(decompress(c_small, 9usize), "lit cap")), "lit cap");
+    assert.eqBytes(assert.isOk(decompress(c_small, 10usize), "exact lit cap"), "0123456789".bytes(), "exact lit cap");
+
+    // Exceeds cap during match copy (e.g. 500 identical bytes with cap 20)
+    var run = List.withCap!(u8)(500usize);
+    for _ in 0usize..500usize { run.push(65u8); }
+    let c_run = compress(run);
+    assert.isTrue(isOutputLimitExceeded(assert.isErr(decompress(c_run, 20usize), "match cap")), "match cap");
+    assert.isTrue(isOutputLimitExceeded(assert.isErr(decompress(c_run, 499usize), "match cap -1")), "match cap -1");
+    assert.eqBytes(assert.isOk(decompress(c_run, 500usize), "exact match cap"), run, "exact match cap");
+}
+
+@test
+func testCorruptionAndOffsetErrors() {
+    // Truncated extended literal length (token 0xF0 with no extra length byte)
+    let trunc_lit_ext: [1]u8 = [0xF0u8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_lit_ext, 1024usize), "trunc lit ext")), "trunc lit ext");
+
+    // Truncated literal payload (token says 5 literals, only 2 present)
+    let trunc_lit: [3]u8 = [0x50u8, 0x41u8, 0x42u8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_lit, 1024usize), "trunc lit")), "trunc lit");
+
+    // Truncated offset (1 literal + 1 byte instead of 2-byte offset)
+    let trunc_off: [3]u8 = [0x10u8, 0x41u8, 0x01u8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_off, 1024usize), "trunc off")), "trunc off");
+
+    // Invalid offset == 0
+    let zero_off: [4]u8 = [0x10u8, 0x41u8, 0x00u8, 0x00u8];
+    assert.isTrue(isInvalidOffset(assert.isErr(decompress(zero_off, 1024usize), "zero off")), "zero off");
+
+    // Invalid offset > out.len() (1 literal decoded, offset = 5)
+    let oob_off: [4]u8 = [0x10u8, 0x41u8, 0x05u8, 0x00u8];
+    assert.isTrue(isInvalidOffset(assert.isErr(decompress(oob_off, 1024usize), "oob off")), "oob off");
+
+    // Truncated extended match length (1 literal, valid offset 1, match nibble 15, missing extra byte)
+    let trunc_match_ext: [4]u8 = [0x1Fu8, 0x41u8, 0x01u8, 0x00u8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_match_ext, 1024usize), "trunc match ext")), "trunc match ext");
+}

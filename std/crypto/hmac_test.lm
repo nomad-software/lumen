@@ -1,0 +1,160 @@
+// Unit tests for std.crypto.hmac (RFC 4231 HMAC-SHA256 & HMAC-SHA512 vectors, streaming, verifySha256).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+@test
+func test_hmac_sha256_rfc4231_vectors() {
+    // Test Case 1: 20-byte key 0x0b, "Hi There"
+    let k1: [20]u8 = [0x0Bu8; 20];
+    assert.eqStr(
+        sha256Hex(k1, "Hi There".bytes()),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "RFC 4231 TC1 HMAC-SHA256"
+    );
+
+    // Test Case 2: key "Jefe", "what do ya want for nothing?"
+    assert.eqStr(
+        sha256Hex("Jefe".bytes(), "what do ya want for nothing?".bytes()),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "RFC 4231 TC2 HMAC-SHA256"
+    );
+
+    // Test Case 3: 20-byte key 0xaa, 50-byte data 0xdd
+    let k3: [20]u8 = [0xAAu8; 20];
+    let d3: [50]u8 = [0xDDu8; 50];
+    assert.eqStr(
+        sha256Hex(k3, d3),
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+        "RFC 4231 TC3 HMAC-SHA256"
+    );
+
+    // Test Case 4: 25-byte key 0x01..0x19, 50-byte data 0xcd
+    let k4 = assert.isOk(hex.decode("0102030405060708090a0b0c0d0e0f10111213141516171819"), "k4 hex");
+    let d4: [50]u8 = [0xCDu8; 50];
+    assert.eqStr(
+        sha256Hex(k4, d4),
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+        "RFC 4231 TC4 HMAC-SHA256"
+    );
+
+    // Test Case 6: 131-byte key (> 64-byte block size)
+    let k6: [131]u8 = [0xAAu8; 131];
+    assert.eqStr(
+        sha256Hex(k6, "Test Using Larger Than Block-Size Key - Hash Key First".bytes()),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        "RFC 4231 TC6 HMAC-SHA256 long key"
+    );
+
+    // Test Case 7: 131-byte key and large data
+    assert.eqStr(
+        sha256Hex(k6, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".bytes()),
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+        "RFC 4231 TC7 HMAC-SHA256 long key + long data"
+    );
+
+    // Empty key and empty message
+    let empty: [0]u8 = [];
+    assert.eqStr(
+        sha256Hex(empty, empty),
+        "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+        "HMAC-SHA256 empty key and message"
+    );
+}
+
+@test
+func test_hmac_sha512_rfc4231_vectors() {
+    let k1: [20]u8 = [0x0Bu8; 20];
+    assert.eqStr(
+        hex.encode(sha512Tag(k1, "Hi There".bytes())),
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+        "RFC 4231 TC1 HMAC-SHA512"
+    );
+
+    assert.eqStr(
+        hex.encode(sha512Tag("Jefe".bytes(), "what do ya want for nothing?".bytes())),
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+        "RFC 4231 TC2 HMAC-SHA512"
+    );
+
+    let k3: [20]u8 = [0xAAu8; 20];
+    let d3: [50]u8 = [0xDDu8; 50];
+    assert.eqStr(
+        hex.encode(sha512Tag(k3, d3)),
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+        "RFC 4231 TC3 HMAC-SHA512"
+    );
+
+    // 131-byte key (> 128-byte SHA-512 block size)
+    let k6: [131]u8 = [0xAAu8; 131];
+    assert.eqStr(
+        hex.encode(sha512Tag(k6, "Test Using Larger Than Block-Size Key - Hash Key First".bytes())),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+        "RFC 4231 TC6 HMAC-SHA512 long key"
+    );
+
+    assert.eqStr(
+        hex.encode(sha512Tag(k6, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".bytes())),
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+        "RFC 4231 TC7 HMAC-SHA512 long key + long data"
+    );
+
+    let empty: [0]u8 = [];
+    assert.eqStr(
+        hex.encode(sha512Tag(empty, empty)),
+        "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47",
+        "HMAC-SHA512 empty key and message"
+    );
+}
+
+@test
+func test_hmac_streaming_and_verify() {
+    let key_s = String.from("super-secret-signing-key");
+    let msg_s = String.from("The quick brown fox jumps over the lazy dog and keeps running across multiple blocks!");
+
+    // Streaming HMAC-SHA256
+    var h256 = hmacSha256New(key_s.bytes());
+    var pos: usize = 0usize;
+    while pos < msg_s.len() {
+        var end = pos + 7usize;
+        if end > msg_s.len() { end = msg_s.len(); }
+        h256.write(msg_s.bytes()[pos..end]);
+        pos = end;
+    }
+    let tag256 = h256.finish();
+    assert.eqBytes(tag256, sha256Tag(key_s.bytes(), msg_s.bytes()), "streaming HMAC-SHA256 equals one-shot");
+
+    // Streaming HMAC-SHA512
+    var h512 = hmacSha512New(key_s.bytes());
+    pos = 0usize;
+    while pos < msg_s.len() {
+        var end = pos + 11usize;
+        if end > msg_s.len() { end = msg_s.len(); }
+        h512.write(msg_s.bytes()[pos..end]);
+        pos = end;
+    }
+    let tag512 = h512.finish();
+    assert.eqBytes(tag512, sha512Tag(key_s.bytes(), msg_s.bytes()), "streaming HMAC-SHA512 equals one-shot");
+
+    // verifySha256 positive and negative cases
+    assert.isTrue(verifySha256(key_s.bytes(), msg_s.bytes(), tag256), "valid tag verifies");
+
+    // Flip 1 bit in tag
+    var bad_tag = tag256;
+    bad_tag[15usize] = bad_tag[15usize] ^ 0x01u8;
+    assert.isFalse(verifySha256(key_s.bytes(), msg_s.bytes(), bad_tag), "tampered tag rejected");
+
+    // Tampered message
+    assert.isFalse(verifySha256(key_s.bytes(), "wrong message".bytes(), tag256), "tampered message rejected");
+
+    // Wrong key
+    assert.isFalse(verifySha256("wrong-key".bytes(), msg_s.bytes(), tag256), "wrong key rejected");
+
+    // Wrong tag lengths
+    let empty: [0]u8 = [];
+    assert.isFalse(verifySha256(key_s.bytes(), msg_s.bytes(), empty), "empty tag rejected");
+    assert.isFalse(verifySha256(key_s.bytes(), msg_s.bytes(), tag256[0usize..31usize]), "31-byte truncated tag rejected");
+    var long_tag: [33]u8 = [0u8; 33];
+    for i in 0usize..32usize { long_tag[i] = tag256[i]; }
+    assert.isFalse(verifySha256(key_s.bytes(), msg_s.bytes(), long_tag), "33-byte oversized tag rejected");
+}

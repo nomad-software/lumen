@@ -1,0 +1,264 @@
+// Civil calendar dates and RFC 3339 formatting/parsing.
+
+import std.parse;
+import std.fmt;
+
+extern "C" {
+    func lm_rt_realtime_secs() -> i64;
+}
+
+// Civil UTC date and time components in the proleptic Gregorian calendar.
+pub struct DateTime {
+    // Full signed Gregorian year (e.g., 2026).
+    pub year: i32,
+    // Month of the year in `1..=12`.
+    pub month: u8,
+    // Day of the month in `1..=31`.
+    pub day: u8,
+    // Hour of the day in `0..=23`.
+    pub hour: u8,
+    // Minute of the hour in `0..=59`.
+    pub minute: u8,
+    // Second of the minute in `0..=59` (or `60` for parsed leap seconds).
+    pub second: u8,
+}
+
+// Returns `true` if `year` is a leap year in the proleptic Gregorian calendar.
+pub func isLeapYear(year: i32) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+func daysInMonth(year: i32, month: u8) -> u8 {
+    if month == 1u8 || month == 3u8 || month == 5u8 || month == 7u8 ||
+       month == 8u8 || month == 10u8 || month == 12u8 {
+        return 31u8;
+    }
+    if month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8 {
+        return 30u8;
+    }
+    if isLeapYear(year) { return 29u8; }
+    return 28u8;
+}
+
+// Converts signed Unix epoch seconds (including negative pre-1970 timestamps) into a UTC `DateTime`.
+pub func fromUnixSecs(secs: i64) -> DateTime {
+    var days = secs / 86400i64;
+    var rem = secs % 86400i64;
+    if rem < 0i64 {
+        rem += 86400i64;
+        days -= 1i64;
+    }
+    let hour = cast!(u8)(rem / 3600i64);
+    let minute = cast!(u8)((rem % 3600i64) / 60i64);
+    let second = cast!(u8)(rem % 60i64);
+
+    let z = days + 719468i64;
+    var era: i64 = 0i64;
+    if z >= 0i64 { era = z / 146097i64; }
+    else { era = (z - 146096i64) / 146097i64; }
+    let doe = z - era * 146097i64;
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y = yoe + era * 400i64;
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp = (5i64 * doy + 2i64) / 153i64;
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    var m = mp + 3i64;
+    if mp >= 10i64 { m = mp - 9i64; }
+    var year = y;
+    if m <= 2i64 { year += 1i64; }
+
+    return DateTime {
+        year: cast!(i32)(year),
+        month: cast!(u8)(m),
+        day: cast!(u8)(d),
+        hour: hour,
+        minute: minute,
+        second: second,
+    };
+}
+
+// Returns the current UTC wall-clock date and time from the system realtime clock.
+pub func nowUtc() -> DateTime {
+    return fromUnixSecs(unsafe(lm_rt_realtime_secs()));
+}
+
+// Converts a UTC `DateTime` into signed Unix epoch seconds (negative for dates before 1970-01-01).
+pub func toUnixSecs(self: DateTime) -> i64 {
+    var y = cast!(i64)(self.year);
+    let m = cast!(i64)(self.month);
+    let d = cast!(i64)(self.day);
+    if m <= 2i64 { y -= 1i64; }
+    var era: i64 = 0i64;
+    if y >= 0i64 { era = y / 400i64; }
+    else { era = (y - 399i64) / 400i64; }
+    let yoe = y - era * 400i64;
+    var mp = m - 3i64;
+    if m <= 2i64 { mp = m + 9i64; }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64;
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+    let days = era * 146097i64 + doe - 719468i64;
+    return days * 86400i64 + cast!(i64)(self.hour) * 3600i64 +
+           cast!(i64)(self.minute) * 60i64 + cast!(i64)(self.second);
+}
+
+// Returns the day of the week for `self`: `0` = Sunday, `1` = Monday, ..., `6` = Saturday.
+pub func weekday(self: DateTime) -> u8 {
+    let secs = toUnixSecs(self);
+    var days = secs / 86400i64;
+    if secs % 86400i64 < 0i64 { days -= 1i64; }
+    var w = (days + 4i64) % 7i64;
+    if w < 0i64 { w += 7i64; }
+    return cast!(u8)(w);
+}
+
+// Returns the 1-based ordinal day of the year (`1..=365`, or `1..=366` in leap years).
+pub func dayOfYear(self: DateTime) -> u16 {
+    var total: u16 = 0u16;
+    var m: u8 = 1u8;
+    while m < self.month {
+        total += cast!(u16)(daysInMonth(self.year, m));
+        m += 1u8;
+    }
+    return total + cast!(u16)(self.day);
+}
+
+func pushPad2(out: inout String, v: u8) {
+    let d1 = cast!(u32)(v / 10u8) + 48u32;
+    let d2 = cast!(u32)(v % 10u8) + 48u32;
+    out.push(char.fromU32(d1).orPanic("digit"));
+    out.push(char.fromU32(d2).orPanic("digit"));
+}
+
+func pushPad4(out: inout String, y: i32) {
+    var v = y;
+    if v < 0 {
+        out.push('-');
+        v = -v;
+    }
+    let d1 = cast!(u32)((v / 1000) % 10) + 48u32;
+    let d2 = cast!(u32)((v / 100) % 10) + 48u32;
+    let d3 = cast!(u32)((v / 10) % 10) + 48u32;
+    let d4 = cast!(u32)(v % 10) + 48u32;
+    out.push(char.fromU32(d1).orPanic("digit"));
+    out.push(char.fromU32(d2).orPanic("digit"));
+    out.push(char.fromU32(d3).orPanic("digit"));
+    out.push(char.fromU32(d4).orPanic("digit"));
+}
+
+// Formats the date portion of `self` in ISO 8601 format (`YYYY-MM-DD`).
+pub func formatIsoDate(self: DateTime) -> String {
+    var out = String.withCap(10usize);
+    pushPad4(out, self.year);
+    out.push('-');
+    pushPad2(out, self.month);
+    out.push('-');
+    pushPad2(out, self.day);
+    return out;
+}
+
+// Formats `self` as a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub func formatRfc3339(self: DateTime) -> String {
+    var out = String.withCap(20usize);
+    pushPad4(out, self.year);
+    out.push('-');
+    pushPad2(out, self.month);
+    out.push('-');
+    pushPad2(out, self.day);
+    out.push('T');
+    pushPad2(out, self.hour);
+    out.push(':');
+    pushPad2(out, self.minute);
+    out.push(':');
+    pushPad2(out, self.second);
+    out.push('Z');
+    return out;
+}
+
+func formatPatternBytes(self: DateTime, bs: in [u8], out: inout String) {
+    var i: usize = 0usize;
+    while i < bs.len() {
+        if bs[i] == 37u8 && i + 1usize < bs.len() {
+            let spec = bs[i + 1usize];
+            if spec == 89u8 { pushPad4(out, self.year); }
+            else if spec == 109u8 { pushPad2(out, self.month); }
+            else if spec == 100u8 { pushPad2(out, self.day); }
+            else if spec == 72u8 { pushPad2(out, self.hour); }
+            else if spec == 77u8 { pushPad2(out, self.minute); }
+            else if spec == 83u8 { pushPad2(out, self.second); }
+            else if spec == 37u8 { out.push('%'); }
+            else {
+                out.push('%');
+                out.push(char.fromU32(cast!(u32)(spec)).orPanic("ascii"));
+            }
+            i += 2usize;
+        } else {
+            out.push(char.fromU32(cast!(u32)(bs[i])).orPanic("ascii"));
+            i += 1usize;
+        }
+    }
+}
+
+// Formats `self` using `strftime`-like specifiers: `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, and `%%`.
+pub func formatPattern(self: DateTime, pattern: in str) -> String {
+    var out = String.withCap(pattern.len() + 16usize);
+    formatPatternBytes(self, pattern.bytes(), out);
+    return out;
+}
+
+func parseRfc3339Bytes(s: in str, bs: in [u8]) -> Result!(DateTime, parse.Error) {
+    // Minimal RFC 3339: YYYY-MM-DDTHH:MM:SSZ (20 bytes) or with +HH:MM / -HH:MM offset
+    if bs.len() < 20usize { return Err(parse.Error.InvalidSyntax); }
+    if bs[4usize] != 45u8 || bs[7usize] != 45u8 || (bs[10usize] != 84u8 && bs[10usize] != 116u8) ||
+       bs[13usize] != 58u8 || bs[16usize] != 58u8 {
+        return Err(parse.Error.InvalidSyntax);
+    }
+    let year = parse.toI32(s[0usize..4usize])?;
+    let month = parse.toU32(s[5usize..7usize])?;
+    let day = parse.toU32(s[8usize..10usize])?;
+    let hour = parse.toU32(s[11usize..13usize])?;
+    let minute = parse.toU32(s[14usize..16usize])?;
+    let second = parse.toU32(s[17usize..19usize])?;
+    if month < 1u32 || month > 12u32 || hour > 23u32 || minute > 59u32 || second > 60u32 {
+        return Err(parse.Error.InvalidSyntax);
+    }
+    let max_d = cast!(u32)(daysInMonth(year, cast!(u8)(month)));
+    if day < 1u32 || day > max_d { return Err(parse.Error.InvalidSyntax); }
+
+    var pos: usize = 19usize;
+    if pos < bs.len() && bs[pos] == 46u8 {
+        pos += 1usize;
+        let frac_start = pos;
+        while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 { pos += 1usize; }
+        if pos == frac_start { return Err(parse.Error.InvalidSyntax); }
+    }
+    var dt = DateTime {
+        year: year,
+        month: cast!(u8)(month),
+        day: cast!(u8)(day),
+        hour: cast!(u8)(hour),
+        minute: cast!(u8)(minute),
+        second: cast!(u8)(second),
+    };
+    if pos >= bs.len() { return Err(parse.Error.InvalidSyntax); }
+    if (bs[pos] == 90u8 || bs[pos] == 122u8) && pos + 1usize == bs.len() {
+        return Ok(dt);
+    }
+    if (bs[pos] == 43u8 || bs[pos] == 45u8) && pos + 6usize == bs.len() && bs[pos + 3usize] == 58u8 {
+        let oh = parse.toI64(s[pos + 1usize..pos + 3usize])?;
+        let om = parse.toI64(s[pos + 4usize..pos + 6usize])?;
+        if oh < 0i64 || oh > 23i64 || om < 0i64 || om > 59i64 {
+            return Err(parse.Error.InvalidSyntax);
+        }
+        var off_secs = oh * 3600i64 + om * 60i64;
+        if bs[pos] == 45u8 { off_secs = -off_secs; }
+        let utc_secs = toUnixSecs(dt) - off_secs;
+        return Ok(fromUnixSecs(utc_secs));
+    }
+    return Err(parse.Error.InvalidSyntax);
+}
+
+// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) and normalizes it to UTC.
+// Returns `Err(parse.Error.InvalidSyntax)` for malformed strings, out-of-range fields, or invalid calendar days.
+pub func parseRfc3339(s: in str) -> Result!(DateTime, parse.Error) {
+    return parseRfc3339Bytes(s, s.bytes());
+}

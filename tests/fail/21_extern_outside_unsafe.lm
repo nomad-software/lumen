@@ -1,0 +1,7 @@
+// EXPECT_ERROR: unsafe
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+}
+func main() {
+    let _ = strlen(c"hi".ptr());
+}

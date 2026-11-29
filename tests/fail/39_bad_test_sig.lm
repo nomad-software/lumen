@@ -1,0 +1,9 @@
+// EXPECT_ERROR: @test function must be non-generic, take no parameters, and return void
+@test
+func badTest(x: i32) -> i32 {
+    return x;
+}
+
+func main() -> i32 {
+    return 0;
+}

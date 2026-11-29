@@ -1,0 +1,162 @@
+// RFC 4180 Comma-Separated Values (CSV) streaming reader and writer.
+
+// Errors returned while parsing CSV records.
+pub enum Error {
+    UnterminatedQuote, // A quoted field reached end-of-input without a closing `"` delimiter.
+    UnexpectedQuote,   // A `"` appeared inside an unquoted field or non-delimiter bytes followed a closing `"`.
+}
+
+// Streaming RFC 4180 CSV parser with a configurable single-byte field delimiter.
+pub struct Reader {
+    data: List!(u8),
+    pos: usize,
+    delim: u8,
+}
+
+func copyBytes(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Creates a new CSV `Reader` over `s` using `,` as the default delimiter.
+pub func readerNew(s: in str) -> Reader {
+    return Reader { data: copyBytes(s.bytes()), pos: 0usize, delim: 44u8 }; // ','
+}
+
+// Sets the single-byte field delimiter (for example `';'` or `'\t'`) used by `self`.
+pub func setDelimiter(self: inout Reader, delim: u8) {
+    self.delim = delim;
+}
+
+// Parses and returns the next CSV record, or `Ok(None)` at end of input.
+// Handles LF and CRLF line endings, quoted fields with embedded delimiters/newlines, and `""` escapes.
+// Returns `Error.UnterminatedQuote` or `Error.UnexpectedQuote` on malformed syntax.
+pub func tryNextRecord(self: inout Reader) -> Result!(Option!(List!(String)), Error) {
+    if self.pos >= self.data.len() { return Ok(None); }
+    var fields = List.new!(String)();
+    while true {
+        var field = List.new!(u8)();
+        if self.pos < self.data.len() && self.data[self.pos] == 34u8 { // quoted field
+            self.pos += 1usize;
+            var closed = false;
+            while self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                if b == 34u8 {
+                    if self.pos + 1usize < self.data.len() && self.data[self.pos + 1usize] == 34u8 {
+                        field.push(34u8);
+                        self.pos += 2usize;
+                    } else {
+                        self.pos += 1usize;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    field.push(b);
+                    self.pos += 1usize;
+                }
+            }
+            if !closed { return Err(Error.UnterminatedQuote); }
+        } else {
+            while self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                if b == self.delim || b == 10u8 || b == 13u8 { break; }
+                if b == 34u8 { return Err(Error.UnexpectedQuote); }
+                field.push(b);
+                self.pos += 1usize;
+            }
+        }
+        fields.push(String.fromUtf8(field).orPanic("csv utf8"));
+        if self.pos >= self.data.len() { break; }
+        let sep = self.data[self.pos];
+        if sep == self.delim {
+            self.pos += 1usize;
+            continue;
+        }
+        if sep == 13u8 {
+            self.pos += 1usize;
+            if self.pos < self.data.len() && self.data[self.pos] == 10u8 { self.pos += 1usize; }
+            break;
+        }
+        if sep == 10u8 {
+            self.pos += 1usize;
+            break;
+        }
+        return Err(Error.UnexpectedQuote);
+    }
+    return Ok(Some(fields));
+}
+
+// Parses and returns the next CSV record, collapsing both EOF and parse errors to `None`.
+pub func nextRecord(self: inout Reader) -> Option!(List!(String)) {
+    return match self.tryNextRecord() {
+        Ok(opt) => opt,
+        Err(_) => None,
+    };
+}
+
+// Reads all remaining records from `self` into a list of rows, propagating any parse error.
+pub func parseAll(self: inout Reader) -> Result!(List!(List!(String)), Error) {
+    var out = List.new!(List!(String))();
+    while true {
+        match self.tryNextRecord()? {
+            Some(row) => { out.push(row); }
+            None => { break; }
+        }
+    }
+    return Ok(out);
+}
+
+// In-memory RFC 4180 CSV encoder.
+pub struct Writer {
+    buf: String,
+    delim: char,
+}
+
+// Creates a new CSV `Writer` using `,` as the field delimiter.
+pub func writerNew() -> Writer {
+    return Writer { buf: String.new(), delim: ',' };
+}
+
+func needsQuoting(bs: in [u8], delim: u8) -> bool {
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == delim || b == 34u8 || b == 10u8 || b == 13u8 { return true; }
+    }
+    return false;
+}
+
+func writeFieldBytes(dst: inout String, bs: in [u8], delim: u8) {
+    if !needsQuoting(bs, delim) {
+        dst.pushStr(String.fromUtf8(bs).orPanic("csv field"));
+        return;
+    }
+    var out = List.withCap!(u8)(bs.len() + 2usize);
+    out.push(34u8);
+    for i in 0usize..bs.len() {
+        if bs[i] == 34u8 {
+            out.push(34u8);
+            out.push(34u8);
+        } else {
+            out.push(bs[i]);
+        }
+    }
+    out.push(34u8);
+    dst.pushStr(String.fromUtf8(out).orPanic("csv field"));
+}
+
+// Appends a single CSV record terminated by `\n`, quoting and escaping fields containing
+// delimiters, double quotes, CR, or LF as required by RFC 4180.
+pub func writeRecord(self: inout Writer, fields: in [String]) {
+    let db = cast!(u8)(cast!(u32)(self.delim));
+    for i in 0usize..fields.len() {
+        if i > 0usize { self.buf.push(self.delim); }
+        writeFieldBytes(self.buf, fields[i].bytes(), db);
+    }
+    self.buf.push('\n');
+}
+
+// Returns a copy of the accumulated CSV text written to `self`.
+pub func toString(self: in Writer) -> String {
+    return String.from(self.buf);
+}

@@ -1,0 +1,9 @@
+// EXPECT_ERROR: Send
+struct SyncBox!(T) { val: T }
+unsafe impl!(T: Send) Send for SyncBox!(T);
+func main() {
+    let b = SyncBox!(Rc!(i32)) { val: Rc.new(1) };
+    scope {
+        spawn { let _ = b; }
+    }
+}

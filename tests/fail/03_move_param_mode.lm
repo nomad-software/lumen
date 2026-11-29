@@ -1,0 +1,5 @@
+// EXPECT_ERROR: explicit mode
+func bad(s: String) {
+    let _ = s;
+}
+func main() {}

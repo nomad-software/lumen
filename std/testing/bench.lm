@@ -1,0 +1,589 @@
+// Microbenchmark harness with warmup, adaptive calibration, quantiles, throughput, and allocation tracking.
+
+import std.alloc;
+import std.alloc.{allocator, stats};
+import std.fmt;
+import std.io;
+import std.os;
+import std.parse;
+import std.runtime;
+import std.time;
+import std.time.{elapsed};
+
+extern "C" {
+    func lm_rt_black_box(p: *const u8);
+}
+
+// Prevents the C compiler from dead-code-eliminating or constant-folding `val` during a benchmark.
+pub func blackBox!(T)(val: in T) {
+    unsafe {
+        let p = __addrOf!(T)(val);
+        lm_rt_black_box(cast!(*const u8)(p));
+    }
+}
+
+// Summary statistics collected from executing a microbenchmark.
+pub struct BenchResult {
+    // Benchmark display name.
+    pub name: String,
+    // Number of timed sample batches collected.
+    pub samples: usize,
+    // Number of benchmark iterations executed per sample batch.
+    pub iters_per_sample: usize,
+    // Fastest sample time in nanoseconds per operation.
+    pub min_ns: u64,
+    // Median (50th percentile) time in nanoseconds per operation.
+    pub p50_ns: u64,
+    // 95th percentile time in nanoseconds per operation.
+    pub p95_ns: u64,
+    // 99th percentile time in nanoseconds per operation.
+    pub p99_ns: u64,
+    // Slowest sample time in nanoseconds per operation.
+    pub max_ns: u64,
+    // Arithmetic mean time across all iterations in nanoseconds per operation.
+    pub mean_ns: f64,
+    // Configured payload bytes processed per operation (0 if throughput reporting is disabled).
+    pub bytes_per_op: u64,
+    // Average heap allocations per operation (populated by `runTracked` / `measureTracked`).
+    pub allocs_per_op: f64,
+    // Average heap bytes allocated per operation (populated by `runTracked` / `measureTracked`).
+    pub alloc_bytes_per_op: f64,
+}
+
+// Returns the total number of timed iterations executed (`samples * iters_per_sample`).
+pub func totalIters(self: in BenchResult) -> usize {
+    return self.samples * self.iters_per_sample;
+}
+
+func strEqBytes(a: in [u8], b: in [u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+func strStartsWithBytes(s: in [u8], pre: in [u8]) -> bool {
+    if s.len() < pre.len() { return false; }
+    for i in 0usize..pre.len() {
+        if s[i] != pre[i] { return false; }
+    }
+    return true;
+}
+
+func fmtFixed2(v: f64) -> String {
+    if !(v > 0.0) {
+        return String.from("0.00");
+    }
+    if v >= 1000000000000.0 {
+        return fmt.f64Str(v);
+    }
+    let scaled = cast!(u64)(v * 100.0 + 0.5);
+    let whole = scaled / 100u64;
+    let frac = scaled % 100u64;
+    if frac < 10u64 {
+        return fmt.sprintf("%u.0%u", whole, frac);
+    }
+    return fmt.sprintf("%u.%u", whole, frac);
+}
+
+func fmtMetricRate(v: f64) -> String {
+    if !(v > 0.0) {
+        return String.from("0.00");
+    }
+    if v < 1.0 {
+        let scaled = cast!(u64)(v * 1000.0 + 0.5);
+        let whole = scaled / 1000u64;
+        let frac = scaled % 1000u64;
+        if frac < 10u64 {
+            return fmt.sprintf("%u.00%u", whole, frac);
+        }
+        if frac < 100u64 {
+            return fmt.sprintf("%u.0%u", whole, frac);
+        }
+        return fmt.sprintf("%u.%u", whole, frac);
+    }
+    return fmtFixed2(v);
+}
+
+// Formats the benchmark statistics into a single-line human-readable summary, including throughput and allocation metrics when present.
+pub func format(self: in BenchResult) -> String {
+    var out = fmt.sprintf("%s: mean=%f ns/op p50=%u ns p95=%u ns p99=%u ns min=%u ns max=%u ns",
+                          self.name, self.mean_ns, self.p50_ns, self.p95_ns, self.p99_ns,
+                          self.min_ns, self.max_ns);
+    if self.bytes_per_op > 0u64 && self.mean_ns > 0.0 {
+        let mb_s = (cast!(f64)(self.bytes_per_op) / self.mean_ns) * 1000.0;
+        let t = fmt.sprintf(" throughput=%f MB/s", mb_s);
+        out.pushStr(t);
+    }
+    if self.allocs_per_op > 0.0 {
+        let a = fmt.sprintf(" allocs=%f/op bytes=%f/op", self.allocs_per_op, self.alloc_bytes_per_op);
+        out.pushStr(a);
+    }
+    return out;
+}
+
+// Formats the benchmark statistics as a compact single-line Lumen benchmark summary
+// showing iteration count, mean ns/op, latency quantiles, optional throughput, and optional allocation stats.
+pub func formatLine(self: in BenchResult) -> String {
+    let iters = self.totalIters();
+    let mean_s = fmtMetricRate(self.mean_ns);
+    var out = fmt.sprintf("  BENCH %s  %u iters  %s ns/op  p50=%uns p95=%uns p99=%uns",
+                          self.name, iters, mean_s, self.p50_ns, self.p95_ns, self.p99_ns);
+    if self.bytes_per_op > 0u64 && self.mean_ns > 0.0 {
+        let mb_s = (cast!(f64)(self.bytes_per_op) / self.mean_ns) * 1000.0;
+        let mb_str = fmtFixed2(mb_s);
+        let t = fmt.sprintf("  %s MB/s", mb_str);
+        out.pushStr(t);
+    }
+    if self.allocs_per_op > 0.0 || self.alloc_bytes_per_op > 0.0 {
+        let b_s = fmtFixed2(self.alloc_bytes_per_op);
+        let a_s = fmtFixed2(self.allocs_per_op);
+        let a = fmt.sprintf("  %s B/op  %s allocs/op", b_s, a_s);
+        out.pushStr(a);
+    }
+    return out;
+}
+
+func appendSanitizedBenchName(nb: in [u8], out: inout String) {
+    var buf = List.withCap!(u8)(nb.len());
+    for i in 0usize..nb.len() {
+        let ch = nb[i];
+        // Go benchfmt names must not contain ASCII whitespace
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            buf.push(95u8);
+        } else {
+            buf.push(ch);
+        }
+    }
+    match String.fromUtf8(buf[0usize..buf.len()]) {
+        Ok(s) => { out.pushStr(s); }
+        Err(_) => { out.pushStr("bench"); }
+    }
+}
+
+// Formats the benchmark statistics in Go `benchfmt` format (`Benchmark<name>-<cpus>\t<iters>\t<ns/op>...`),
+// directly consumable by statistical comparison tools such as `benchstat`.
+pub func formatGo(self: in BenchResult) -> String {
+    var bname = String.new();
+    if !strStartsWithBytes(self.name.bytes(), "Benchmark".bytes()) {
+        bname.pushStr("Benchmark");
+    }
+    appendSanitizedBenchName(self.name.bytes(), bname);
+    var cpus = runtime.cpuCount();
+    if cpus == 0usize { cpus = 1usize; }
+    let iters = self.totalIters();
+    let mean_s = fmtMetricRate(self.mean_ns);
+    var out = fmt.sprintf("%s-%u\t%u\t%s ns/op", bname, cpus, iters, mean_s);
+    if self.bytes_per_op > 0u64 && self.mean_ns > 0.0 {
+        let mb_s = (cast!(f64)(self.bytes_per_op) / self.mean_ns) * 1000.0;
+        let mb_str = fmtFixed2(mb_s);
+        let t = fmt.sprintf("\t%s MB/s", mb_str);
+        out.pushStr(t);
+    }
+    if self.allocs_per_op > 0.0 || self.alloc_bytes_per_op > 0.0 {
+        let b_s = fmtFixed2(self.alloc_bytes_per_op);
+        let a_s = fmtFixed2(self.allocs_per_op);
+        let a = fmt.sprintf("\t%s B/op\t%s allocs/op", b_s, a_s);
+        out.pushStr(a);
+    }
+    return out;
+}
+
+// Configurable benchmark runner controlling warmup iterations, sample count, batch size,
+// adaptive target duration, and throughput bytes.
+pub struct Runner {
+    // Number of unmeasured warmup invocations executed before sampling (fixed mode).
+    pub warmup_iters: usize,
+    // Number of sample batches to collect (or target sample count in adaptive mode).
+    pub samples: usize,
+    // Number of iterations run inside each sample batch (fixed mode).
+    pub iters_per_sample: usize,
+    // Optional payload size in bytes per operation for throughput calculations.
+    pub bytes_per_op: u64,
+    // Adaptive target duration in milliseconds (0 disables adaptive calibration and uses fixed sampling).
+    pub target_ms: u64,
+}
+
+// Creates a `Runner` with default fixed-sampling settings (10 warmup iters, 25 samples, 100 iters/sample, 0 bytes/op).
+pub func runnerNew() -> Runner {
+    return Runner {
+        warmup_iters: 10usize,
+        samples: 25usize,
+        iters_per_sample: 100usize,
+        bytes_per_op: 0u64,
+        target_ms: 0u64,
+    };
+}
+
+// Creates an adaptive `Runner` that auto-calibrates iteration counts to run for approximately `target_ms` milliseconds
+// (defaults to 500 ms if `target_ms == 0`).
+pub func runnerAdaptive(target_ms: u64) -> Runner {
+    var ms = target_ms;
+    if ms == 0u64 { ms = 500u64; }
+    return Runner {
+        warmup_iters: 1usize,
+        samples: 25usize,
+        iters_per_sample: 1usize,
+        bytes_per_op: 0u64,
+        target_ms: ms,
+    };
+}
+
+// Creates an adaptive `Runner` configured from `LUMEN_BENCH_TIME_MS` (default 500 ms).
+pub func runnerFromEnv() -> Runner {
+    var ms: u64 = 500u64;
+    match os.getenv("LUMEN_BENCH_TIME_MS") {
+        Some(s) => {
+            match parse.toU64(s) {
+                Ok(v) => {
+                    if v > 0u64 { ms = v; }
+                }
+                Err(_) => {}
+            }
+        }
+        None => {}
+    }
+    return runnerAdaptive(ms);
+}
+
+// Configures `bytes_per_op` so benchmark output reports throughput in MB/s.
+pub func withBytesPerOp(self: inout Runner, bytes: u64) {
+    self.bytes_per_op = bytes;
+}
+
+// Overrides warmup iteration count, sample count (if > 0), and iterations per sample (if > 0),
+// and switches the runner to fixed-sampling mode (`target_ms = 0`).
+pub func withSampling(self: inout Runner, warmup: usize, samples: usize, iters_per_sample: usize) {
+    self.warmup_iters = warmup;
+    if samples > 0usize { self.samples = samples; }
+    if iters_per_sample > 0usize { self.iters_per_sample = iters_per_sample; }
+    self.target_ms = 0u64;
+}
+
+// Configures adaptive target duration in milliseconds (`0` reverts to fixed sampling).
+pub func withTargetMs(self: inout Runner, target_ms: u64) {
+    self.target_ms = target_ms;
+}
+
+func sortU64(xs: inout List!(u64)) {
+    let n = xs.len();
+    var i: usize = 1usize;
+    while i < n {
+        let key = xs[i];
+        var j = i;
+        while j > 0usize && xs[j - 1usize] > key {
+            xs[j] = xs[j - 1usize];
+            j -= 1usize;
+        }
+        xs[j] = key;
+        i += 1usize;
+    }
+}
+
+func quantile(sorted: in List!(u64), pct: usize) -> u64 {
+    if sorted.len() == 0usize { return 0u64; }
+    let idx = ((sorted.len() - 1usize) * pct) / 100usize;
+    return sorted[idx];
+}
+
+func computeResultFromRaw(name: in str, raw_dts: inout List!(u64), iters_per_sample: usize,
+                          bytes_per_op: u64, allocs_per_op: f64, alloc_bytes_per_op: f64) -> BenchResult {
+    let iters_u64 = cast!(u64)(iters_per_sample);
+    var per_op = List.withCap!(u64)(raw_dts.len());
+    var total_dt: u64 = 0u64;
+    var max_dt: u64 = 0u64;
+    for i in 0usize..raw_dts.len() {
+        let dt = raw_dts[i];
+        total_dt += dt;
+        if dt > max_dt { max_dt = dt; }
+        per_op.push(dt / iters_u64);
+    }
+    sortU64(per_op);
+
+    var mean = 0.0;
+    let total_ops = raw_dts.len() * iters_per_sample;
+    if total_ops > 0usize {
+        mean = cast!(f64)(total_dt) / cast!(f64)(total_ops);
+    }
+
+    var min_v: u64 = 0u64;
+    var max_v: u64 = 0u64;
+    if per_op.len() > 0usize {
+        min_v = per_op[0usize];
+        // Round max_v up so mean_ns <= max_ns always holds even for sub-nanosecond ops
+        max_v = (max_dt + iters_u64 - 1u64) / iters_u64;
+    }
+
+    return BenchResult {
+        name: String.from(name),
+        samples: per_op.len(),
+        iters_per_sample: iters_per_sample,
+        min_ns: min_v,
+        p50_ns: quantile(per_op, 50usize),
+        p95_ns: quantile(per_op, 95usize),
+        p99_ns: quantile(per_op, 99usize),
+        max_ns: max_v,
+        mean_ns: mean,
+        bytes_per_op: bytes_per_op,
+        allocs_per_op: allocs_per_op,
+        alloc_bytes_per_op: alloc_bytes_per_op,
+    };
+}
+
+func chooseAdaptivePlan(probe_iters: usize, probe_ns: u64, target_ms: u64,
+                        desired_samples: usize, out_samples: inout usize, out_iters: inout usize) {
+    let target_ns = target_ms * 1000000u64;
+    var samples = desired_samples;
+    if samples == 0usize { samples = 25usize; }
+
+    var ns_per_op = 0.0;
+    if probe_iters > 0usize {
+        ns_per_op = cast!(f64)(probe_ns) / cast!(f64)(probe_iters);
+    }
+    if ns_per_op < 0.1 {
+        ns_per_op = 0.1;
+    }
+
+    let total_est_f = cast!(f64)(target_ns) / ns_per_op;
+    var total_est: usize = 1usize;
+    if total_est_f >= 1.0 {
+        if total_est_f > 250000000.0 {
+            total_est = 250000000usize;
+        } else {
+            total_est = cast!(usize)(total_est_f);
+        }
+    }
+
+    if total_est < samples {
+        if total_est == 0usize {
+            out_samples = 1usize;
+        } else {
+            out_samples = total_est;
+        }
+        out_iters = 1usize;
+        return;
+    }
+
+    out_samples = samples;
+    out_iters = total_est / samples;
+    if out_iters == 0usize { out_iters = 1usize; }
+    if out_iters > 10000000usize { out_iters = 10000000usize; }
+}
+
+func calibrateRun(target_ms: u64, desired_samples: usize, f: inout func(),
+                  out_samples: inout usize, out_iters: inout usize) {
+    // One unmeasured warmup invocation
+    f();
+
+    var probe_limit_ns = (target_ms * 1000000u64) / 10u64;
+    if probe_limit_ns < 1000000u64 { probe_limit_ns = 1000000u64; }
+    if probe_limit_ns > 50000000u64 { probe_limit_ns = 50000000u64; }
+
+    var batch: usize = 1usize;
+    var elapsed_ns: u64 = 0u64;
+    while true {
+        let t0 = time.now();
+        for _ in 0usize..batch {
+            f();
+        }
+        elapsed_ns = t0.elapsed().nanos;
+        if elapsed_ns >= probe_limit_ns || batch >= 1000000usize {
+            break;
+        }
+        if elapsed_ns < 100000u64 {
+            batch = batch * 10usize;
+        } else {
+            batch = batch * 2usize;
+        }
+    }
+
+    chooseAdaptivePlan(batch, elapsed_ns, target_ms, desired_samples, out_samples, out_iters);
+}
+
+func calibrateRunTracked(target_ms: u64, desired_samples: usize, f: inout func(in Allocator),
+                         out_samples: inout usize, out_iters: inout usize) {
+    let g = Allocator.global();
+    f(g);
+
+    var probe_limit_ns = (target_ms * 1000000u64) / 10u64;
+    if probe_limit_ns < 1000000u64 { probe_limit_ns = 1000000u64; }
+    if probe_limit_ns > 50000000u64 { probe_limit_ns = 50000000u64; }
+
+    var batch: usize = 1usize;
+    var elapsed_ns: u64 = 0u64;
+    while true {
+        let t0 = time.now();
+        for _ in 0usize..batch {
+            f(g);
+        }
+        elapsed_ns = t0.elapsed().nanos;
+        if elapsed_ns >= probe_limit_ns || batch >= 1000000usize {
+            break;
+        }
+        if elapsed_ns < 100000u64 {
+            batch = batch * 10usize;
+        } else {
+            batch = batch * 2usize;
+        }
+    }
+
+    chooseAdaptivePlan(batch, elapsed_ns, target_ms, desired_samples, out_samples, out_iters);
+}
+
+// Executes `f` using the runner's fixed or adaptive sampling parameters and returns timing statistics.
+pub func run(self: in Runner, name: in str, f: inout func()) -> BenchResult {
+    var num_samples = self.samples;
+    var iters = self.iters_per_sample;
+    if self.target_ms > 0u64 {
+        calibrateRun(self.target_ms, self.samples, f, num_samples, iters);
+    } else {
+        for _ in 0usize..self.warmup_iters {
+            f();
+        }
+    }
+    var raw_dts = List.withCap!(u64)(num_samples);
+    for _ in 0usize..num_samples {
+        let t0 = time.now();
+        for _ in 0usize..iters {
+            f();
+        }
+        raw_dts.push(t0.elapsed().nanos);
+    }
+    return computeResultFromRaw(name, raw_dts, iters, self.bytes_per_op, 0.0, 0.0);
+}
+
+// Executes `f` with a `TrackingAllocator` to measure both timing statistics and per-operation allocation counts/bytes.
+pub func runTracked(self: in Runner, name: in str, f: inout func(in Allocator)) -> BenchResult {
+    var num_samples = self.samples;
+    var iters = self.iters_per_sample;
+    if self.target_ms > 0u64 {
+        calibrateRunTracked(self.target_ms, self.samples, f, num_samples, iters);
+    } else {
+        let g = Allocator.global();
+        for _ in 0usize..self.warmup_iters {
+            f(g);
+        }
+    }
+    let tr = alloc.trackingGlobal();
+    let ta = tr.allocator();
+    var raw_dts = List.withCap!(u64)(num_samples);
+    for _ in 0usize..num_samples {
+        let t0 = time.now();
+        for _ in 0usize..iters {
+            f(ta);
+        }
+        raw_dts.push(t0.elapsed().nanos);
+    }
+    let st = tr.stats();
+    let total_ops = cast!(f64)(num_samples * iters);
+    var apo = 0.0;
+    var abpo = 0.0;
+    if total_ops > 0.0 {
+        apo = cast!(f64)(st.alloc_count) / total_ops;
+        abpo = cast!(f64)(st.bytes_allocated) / total_ops;
+    }
+    return computeResultFromRaw(name, raw_dts, iters, self.bytes_per_op, apo, abpo);
+}
+
+func envBenchCount() -> usize {
+    var cnt: usize = 1usize;
+    match os.getenv("LUMEN_BENCH_COUNT") {
+        Some(s) => {
+            match parse.toU64(s) {
+                Ok(v) => {
+                    if v > 0u64 { cnt = cast!(usize)(v); }
+                }
+                Err(_) => {}
+            }
+        }
+        None => {}
+    }
+    return cnt;
+}
+
+func envIsGoFormat() -> bool {
+    match os.getenv("LUMEN_BENCH_FORMAT") {
+        Some(s) => {
+            return strEqBytes(s.bytes(), "go".bytes());
+        }
+        None => { return false; }
+    }
+}
+
+func qualifyBenchName(name: in str) -> String {
+    match os.getenv("LUMEN_BENCH_PREFIX") {
+        Some(pre) => {
+            if pre.len() == 0usize {
+                return String.from(name);
+            }
+            if name.len() == 0usize {
+                return pre;
+            }
+            return fmt.sprintf("%s/%s", pre, name);
+        }
+        None => {
+            return String.from(name);
+        }
+    }
+}
+
+// Prints a `BenchResult` to stdout using the active format (`LUMEN_BENCH_FORMAT=go` or default Lumen line format).
+pub func report(res: in BenchResult) {
+    if envIsGoFormat() {
+        let line = res.formatGo();
+        io.printf("%s\n", line);
+    } else {
+        let line = res.formatLine();
+        io.printf("%s\n", line);
+    }
+}
+
+// Runs `f` adaptively (honoring `LUMEN_BENCH_TIME_MS`, `LUMEN_BENCH_COUNT`, `LUMEN_BENCH_FORMAT`, and `LUMEN_BENCH_PREFIX`)
+// and prints each measurement to stdout.
+pub func measure(name: in str, f: inout func()) {
+    let qname = qualifyBenchName(name);
+    let r = runnerFromEnv();
+    let count = envBenchCount();
+    for _ in 0usize..count {
+        let res = r.run(qname, f);
+        report(res);
+    }
+}
+
+// Runs `f` adaptively with throughput reporting (`bytes_per_op` -> MB/s) and prints each measurement to stdout.
+pub func measureBytes(name: in str, bytes_per_op: u64, f: inout func()) {
+    let qname = qualifyBenchName(name);
+    var r = runnerFromEnv();
+    r.withBytesPerOp(bytes_per_op);
+    let count = envBenchCount();
+    for _ in 0usize..count {
+        let res = r.run(qname, f);
+        report(res);
+    }
+}
+
+// Runs `f` adaptively with a `TrackingAllocator` to measure timing plus `B/op` and `allocs/op`,
+// printing each measurement to stdout.
+pub func measureTracked(name: in str, f: inout func(in Allocator)) {
+    let qname = qualifyBenchName(name);
+    let r = runnerFromEnv();
+    let count = envBenchCount();
+    for _ in 0usize..count {
+        let res = r.runTracked(qname, f);
+        report(res);
+    }
+}
+
+// Runs `f` adaptively with both throughput (`MB/s`) and allocation (`B/op`, `allocs/op`) reporting,
+// printing each measurement to stdout.
+pub func measureTrackedBytes(name: in str, bytes_per_op: u64, f: inout func(in Allocator)) {
+    let qname = qualifyBenchName(name);
+    var r = runnerFromEnv();
+    r.withBytesPerOp(bytes_per_op);
+    let count = envBenchCount();
+    for _ in 0usize..count {
+        let res = r.runTracked(qname, f);
+        report(res);
+    }
+}

@@ -1,0 +1,131 @@
+// Exhaustive unit tests for std.encoding.base64.
+
+import std.testing.assert;
+
+func isBufTooSmall(e: Error) -> bool {
+    return match e { BufferTooSmall => true, _ => false };
+}
+func isInvalidLength(e: Error) -> bool {
+    return match e { InvalidLength => true, _ => false };
+}
+func isInvalidByte(e: Error) -> bool {
+    return match e { InvalidByte => true, _ => false };
+}
+func isInvalidPadding(e: Error) -> bool {
+    return match e { InvalidPadding => true, _ => false };
+}
+
+@test
+func testRfc4648StdVectors() {
+    // RFC 4648 Section 10 test vectors
+    assert.eqStr(encodeStd("".bytes()), "", "empty");
+    assert.eqStr(encodeStd("f".bytes()), "Zg==", "f");
+    assert.eqStr(encodeStd("fo".bytes()), "Zm8=", "fo");
+    assert.eqStr(encodeStd("foo".bytes()), "Zm9v", "foo");
+    assert.eqStr(encodeStd("foob".bytes()), "Zm9vYg==", "foob");
+    assert.eqStr(encodeStd("fooba".bytes()), "Zm9vYmE=", "fooba");
+    assert.eqStr(encodeStd("foobar".bytes()), "Zm9vYmFy", "foobar");
+
+    assert.eqBytes(assert.isOk(decodeStd(""), "dec empty"), "".bytes(), "dec empty");
+    assert.eqBytes(assert.isOk(decodeStd("Zg=="), "dec f"), "f".bytes(), "dec f");
+    assert.eqBytes(assert.isOk(decodeStd("Zm8="), "dec fo"), "fo".bytes(), "dec fo");
+    assert.eqBytes(assert.isOk(decodeStd("Zm9v"), "dec foo"), "foo".bytes(), "dec foo");
+    assert.eqBytes(assert.isOk(decodeStd("Zm9vYg=="), "dec foob"), "foob".bytes(), "dec foob");
+    assert.eqBytes(assert.isOk(decodeStd("Zm9vYmE="), "dec fooba"), "fooba".bytes(), "dec fooba");
+    assert.eqBytes(assert.isOk(decodeStd("Zm9vYmFy"), "dec foobar"), "foobar".bytes(), "dec foobar");
+}
+
+@test
+func testUrlAndRawUrlAlphabets() {
+    // Bytes that produce '+' (62) and '/' (63) in standard vs '-' and '_' in URL-safe
+    let special: [3]u8 = [0xFBu8, 0xFFu8, 0xBFu8];
+    assert.eqStr(encodeStd(special), "+/+/", "std +/");
+    assert.eqStr(encodeUrl(special), "-_-_", "url -_");
+    assert.eqStr(encodeRawUrl(special), "-_-_", "raw url -_");
+
+    assert.eqBytes(assert.isOk(decodeStd("+/+/"), "dec std +/"), special, "dec std");
+    assert.eqBytes(assert.isOk(decodeUrl("-_-_"), "dec url -_"), special, "dec url");
+    assert.eqBytes(assert.isOk(decodeRawUrl("-_-_"), "dec raw -_"), special, "dec raw");
+
+    // Padding boundaries (1, 2, 3, 4, 5 bytes) for URL and RawURL
+    assert.eqStr(encodeUrl("f".bytes()), "Zg==", "url 1");
+    assert.eqStr(encodeUrl("fo".bytes()), "Zm8=", "url 2");
+    assert.eqStr(encodeRawUrl("".bytes()), "", "raw 0");
+    assert.eqStr(encodeRawUrl("f".bytes()), "Zg", "raw 1");
+    assert.eqStr(encodeRawUrl("fo".bytes()), "Zm8", "raw 2");
+    assert.eqStr(encodeRawUrl("foo".bytes()), "Zm9v", "raw 3");
+    assert.eqStr(encodeRawUrl("foob".bytes()), "Zm9vYg", "raw 4");
+    assert.eqStr(encodeRawUrl("fooba".bytes()), "Zm9vYmE", "raw 5");
+
+    assert.eqBytes(assert.isOk(decodeRawUrl(""), "dec raw 0"), "".bytes(), "raw 0 rt");
+    assert.eqBytes(assert.isOk(decodeRawUrl("Zg"), "dec raw 1"), "f".bytes(), "raw 1 rt");
+    assert.eqBytes(assert.isOk(decodeRawUrl("Zm8"), "dec raw 2"), "fo".bytes(), "raw 2 rt");
+    assert.eqBytes(assert.isOk(decodeRawUrl("Zm9vYg"), "dec raw 4"), "foob".bytes(), "raw 4 rt");
+    assert.eqBytes(assert.isOk(decodeRawUrl("Zm9vYmE"), "dec raw 5"), "fooba".bytes(), "raw 5 rt");
+}
+
+@test
+func testIntoVariants() {
+    let src: [5]u8 = [0x00u8, 0x10u8, 0x83u8, 0xFBu8, 0xFFu8];
+    var enc: [8]u8 = [0u8; 8];
+    var dec: [5]u8 = [0u8; 5];
+
+    let n1 = assert.isOk(encodeStdInto(src, enc), "encStdInto");
+    assert.eqUsize(n1, 8usize, "std len");
+    let d1 = assert.isOk(decodeStdInto(enc[0usize..n1], dec), "decStdInto");
+    assert.eqUsize(d1, 5usize, "std dec len");
+    assert.eqBytes(dec, src, "std into rt");
+
+    let n2 = assert.isOk(encodeUrlInto(src, enc), "encUrlInto");
+    assert.eqUsize(n2, 8usize, "url len");
+    let d2 = assert.isOk(decodeUrlInto(enc[0usize..n2], dec), "decUrlInto");
+    assert.eqUsize(d2, 5usize, "url dec len");
+    assert.eqBytes(dec, src, "url into rt");
+
+    let n3 = assert.isOk(encodeRawUrlInto(src, enc), "encRawUrlInto");
+    assert.eqUsize(n3, 7usize, "raw url len");
+    let d3 = assert.isOk(decodeRawUrlInto(enc[0usize..n3], dec), "decRawUrlInto");
+    assert.eqUsize(d3, 5usize, "raw url dec len");
+    assert.eqBytes(dec, src, "raw url into rt");
+}
+
+@test
+func testAllBytesRoundTrip() {
+    var all = List.withCap!(u8)(256usize);
+    for i in 0usize..256usize { all.push(cast!(u8)(i)); }
+    assert.eqBytes(assert.isOk(decodeStd(encodeStd(all)), "std 256"), all, "std 256 rt");
+    assert.eqBytes(assert.isOk(decodeUrl(encodeUrl(all)), "url 256"), all, "url 256 rt");
+    assert.eqBytes(assert.isOk(decodeRawUrl(encodeRawUrl(all)), "raw 256"), all, "raw 256 rt");
+}
+
+@test
+func testErrors() {
+    // InvalidLength
+    assert.isTrue(isInvalidLength(assert.isErr(decodeStd("Zg"), "std unpadded")), "std unpadded");
+    assert.isTrue(isInvalidLength(assert.isErr(decodeStd("A"), "std len 1")), "std len 1");
+    assert.isTrue(isInvalidLength(assert.isErr(decodeUrl("Zm8"), "url len 3")), "url len 3");
+    assert.isTrue(isInvalidLength(assert.isErr(decodeRawUrl("A"), "raw len 1")), "raw len 1");
+    assert.isTrue(isInvalidLength(assert.isErr(decodeRawUrl("AAAAA"), "raw len 5")), "raw len 5");
+
+    // InvalidByte (alphabet mismatch and non-base64 chars)
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("-_-_"), "url chars in std")), "url in std");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeUrl("+/+/"), "std chars in url")), "std in url");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("Zm9!"), "bang in std")), "bang");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("A==="), "3 pads")), "3 pads");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeStd("===="), "4 pads")), "4 pads");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeRawUrl("A!"), "bad rem2")), "bad rem2");
+    assert.isTrue(isInvalidByte(assert.isErr(decodeRawUrl("AA!"), "bad rem3")), "bad rem3");
+
+    // InvalidPadding (non-zero trailing bits or padding in raw mode)
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeRawUrl("Zg=="), "pad in raw")), "pad in raw");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeStd("AB=="), "nonzero rem2 bits")), "nonzero rem2");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeStd("AAB="), "nonzero rem3 bits")), "nonzero rem3");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeRawUrl("AB"), "raw nonzero rem2")), "raw nonzero rem2");
+    assert.isTrue(isInvalidPadding(assert.isErr(decodeRawUrl("AAB"), "raw nonzero rem3")), "raw nonzero rem3");
+
+    // BufferTooSmall
+    var tiny: [2]u8 = [0u8; 2];
+    assert.isTrue(isBufTooSmall(assert.isErr(encodeStdInto("fo".bytes(), tiny), "enc std small")), "enc std small");
+    assert.isTrue(isBufTooSmall(assert.isErr(encodeRawUrlInto("fo".bytes(), tiny), "enc raw small")), "enc raw small");
+    assert.isTrue(isBufTooSmall(assert.isErr(decodeStdInto("Zm9v".bytes(), tiny), "dec std small")), "dec std small");
+}

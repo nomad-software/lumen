@@ -1,0 +1,325 @@
+// Exhaustive unit tests for std.iter.
+
+import std.testing.assert;
+
+func assertListI64(got: in [i64], exp: in [i64], msg: in str) {
+    assert.eqUsize(got.len(), exp.len(), msg);
+    for i in 0usize..got.len() {
+        assert.eqI64(got[i], exp[i], msg);
+    }
+}
+
+func ltFive(x: in i64) -> bool { return x < 5i64; }
+func ltThree(x: in i64) -> bool { return x < 3i64; }
+func alwaysTrue(_x: in i64) -> bool { return true; }
+func alwaysFalse(_x: in i64) -> bool { return false; }
+
+// Generic interface helpers to verify PullIter / ExactSizeIter / DoubleEndedIter conformances
+func pullAll!(T, I: PullIter!(T))(it: own I) -> List!(T) {
+    return collectList!(T, I)(it);
+}
+
+func exactLen!(T, I: ExactSizeIter!(T))(it: in I) -> usize {
+    return it.len();
+}
+
+func pullBackOne!(T, I: DoubleEndedIter!(T))(it: inout I) -> Option!(T) {
+    return it.nextBack();
+}
+
+@test
+func testRangeAndRangeStep() {
+    // Empty ranges
+    assert.eqUsize(range(5i64, 5i64).len(), 0usize, "range(5,5) len");
+    assert.eqUsize(range(5i64, 2i64).len(), 0usize, "range(5,2) len");
+    assert.eqUsize(collectList!(i64, RangeIter)(range(5i64, 5i64)).len(), 0usize, "range(5,5) empty");
+    assert.eqUsize(collectList!(i64, RangeIter)(range(5i64, 2i64)).len(), 0usize, "range(5,2) empty");
+
+    // Basic forward range and ExactSizeIter
+    var r = range(2i64, 6i64);
+    assert.eqUsize(exactLen!(i64, RangeIter)(r), 4usize, "range(2,6) len");
+    assert.eqI64(assert.isSome!(i64)(r.next(), "r0"), 2i64, "r0");
+    assert.eqUsize(r.len(), 3usize, "len after 1 next");
+    assert.eqI64(assert.isSome!(i64)(pullBackOne!(i64, RangeIter)(r), "rback"), 5i64, "nextBack 5");
+    assert.eqUsize(r.len(), 2usize, "len after nextBack");
+    assert.eqI64(assert.isSome!(i64)(r.next(), "r1"), 3i64, "r1");
+    assert.eqI64(assert.isSome!(i64)(r.nextBack(), "rback2"), 4i64, "nextBack 4");
+    assert.eqUsize(r.len(), 0usize, "len exhausted");
+    assert.isNone!(i64)(r.next(), "exhausted next");
+    assert.isNone!(i64)(r.nextBack(), "exhausted nextBack");
+
+    // Positive step non-divisible
+    var rs = rangeStep(0i64, 10i64, 3i64);
+    assert.eqUsize(rs.len(), 4usize, "rangeStep(0,10,3) len = 4");
+    assertListI64(collectList!(i64, RangeIter)(rs), [0i64, 3i64, 6i64, 9i64], "rangeStep pos forward");
+
+    // Positive step from back
+    var rsb = rangeStep(0i64, 10i64, 3i64);
+    let rev_pos = collectList!(i64, ReverseIter!(i64, RangeIter))(reverse!(i64, RangeIter)(rsb));
+    assertListI64(rev_pos, [9i64, 6i64, 3i64, 0i64], "rangeStep pos reverse");
+
+    // Negative step forward and reverse
+    var rneg = rangeStep(10i64, 0i64, -3i64);
+    assert.eqUsize(rneg.len(), 4usize, "rangeStep(10,0,-3) len = 4");
+    assertListI64(collectList!(i64, RangeIter)(rneg), [10i64, 7i64, 4i64, 1i64], "rangeStep neg forward");
+
+    var rnegb = rangeStep(10i64, 0i64, -3i64);
+    let rev_neg = collectList!(i64, ReverseIter!(i64, RangeIter))(reverse!(i64, RangeIter)(rnegb));
+    assertListI64(rev_neg, [1i64, 4i64, 7i64, 10i64], "rangeStep neg reverse");
+
+    // Empty negative step range
+    let rneg_empty = rangeStep(0i64, 5i64, -2i64);
+    assert.eqUsize(rneg_empty.len(), 0usize, "rangeStep neg empty len");
+    assert.eqUsize(collectList!(i64, RangeIter)(rneg_empty).len(), 0usize, "rangeStep neg empty");
+}
+
+@test
+func testRangeStepZeroPanics() {
+    assert.panics(func() {
+        let _ = rangeStep(0i64, 10i64, 0i64);
+    }, "rangeStep with step == 0 must panic");
+}
+
+@test
+func testRepeatRepeatNOnceEmpty() {
+    // Infinite repeat with take
+    let reps = collectList!(i64, TakeIter!(i64, RepeatIter!(i64)))(
+        take!(i64, RepeatIter!(i64))(repeat!(i64)(7i64), 4usize)
+    );
+    assertListI64(reps, [7i64, 7i64, 7i64, 7i64], "repeat take 4");
+
+    // Repeat with non-Copy String
+    let srep = collectList!(String, TakeIter!(String, RepeatIter!(String)))(
+        take!(String, RepeatIter!(String))(repeat!(String)(String.from("hi")), 2usize)
+    );
+    assert.eqUsize(srep.len(), 2usize, "repeat String len");
+    assert.eqStr(srep[0usize], "hi", "srep[0]");
+    assert.eqStr(srep[1usize], "hi", "srep[1]");
+
+    // repeatN
+    var rn0 = repeatN!(i64)(5i64, 0usize);
+    assert.eqUsize(exactLen!(i64, RepeatNIter!(i64))(rn0), 0usize, "repeatN 0 len");
+    assert.isNone!(i64)(rn0.next(), "repeatN 0 next");
+
+    var rn = repeatN!(i64)(9i64, 3usize);
+    assert.eqUsize(rn.len(), 3usize, "repeatN 3 len");
+    assert.eqI64(assert.isSome!(i64)(rn.next(), "rn0"), 9i64, "rn0");
+    assert.eqUsize(rn.len(), 2usize, "repeatN rem 2");
+    assertListI64(pullAll!(i64, RepeatNIter!(i64))(rn), [9i64, 9i64], "repeatN rest");
+
+    // once (forward and back)
+    var o1 = once!(i64)(42i64);
+    assert.eqUsize(exactLen!(i64, OnceIter!(i64))(o1), 1usize, "once len 1");
+    assert.eqI64(assert.isSome!(i64)(o1.next(), "once next"), 42i64, "once val");
+    assert.eqUsize(o1.len(), 0usize, "once len 0");
+    assert.isNone!(i64)(o1.next(), "once exhausted");
+
+    var o2 = once!(String)(String.from("solo"));
+    assert.eqStr(assert.isSome!(String)(pullBackOne!(String, OnceIter!(String))(o2), "once nextBack"), "solo", "once nextBack val");
+    assert.isNone!(String)(o2.nextBack(), "once nextBack exhausted");
+
+    // empty
+    var e = empty!(i64)();
+    assert.eqUsize(exactLen!(i64, EmptyIter!(i64))(e), 0usize, "empty len");
+    assert.isNone!(i64)(e.next(), "empty next");
+    assert.isNone!(i64)(e.nextBack(), "empty nextBack");
+}
+
+@test
+func testListIntoIter() {
+    let empty_l = List.new!(i64)();
+    var eit = empty_l.intoIter();
+    assert.eqUsize(exactLen!(i64, ListIntoIter!(i64))(eit), 0usize, "empty list iter len");
+    assert.isNone!(i64)(eit.next(), "empty list next");
+    assert.isNone!(i64)(eit.nextBack(), "empty list nextBack");
+
+    // Double-ended consumption on move type (String)
+    var ss = List.new!(String)();
+    ss.push(String.from("a"));
+    ss.push(String.from("b"));
+    ss.push(String.from("c"));
+    ss.push(String.from("d"));
+    var it = ss.intoIter();
+    assert.eqUsize(it.len(), 4usize, "list iter len 4");
+    assert.eqStr(assert.isSome!(String)(it.next(), "f0"), "a", "front a");
+    assert.eqStr(assert.isSome!(String)(it.nextBack(), "b0"), "d", "back d");
+    assert.eqUsize(it.len(), 2usize, "list iter len 2");
+    assert.eqStr(assert.isSome!(String)(it.nextBack(), "b1"), "c", "back c");
+    assert.eqStr(assert.isSome!(String)(it.next(), "f1"), "b", "front b");
+    assert.eqUsize(it.len(), 0usize, "list iter len 0");
+    assert.isNone!(String)(it.next(), "list iter done next");
+    assert.isNone!(String)(it.nextBack(), "list iter done back");
+}
+
+@test
+func testStrBytesAndStrChars() {
+    // Empty string
+    var eb = strBytes("");
+    assert.eqUsize(exactLen!(u8, StrBytesIter)(eb), 0usize, "empty bytes len");
+    assert.isNone!(u8)(eb.next(), "empty bytes next");
+    assert.isNone!(u8)(eb.nextBack(), "empty bytes back");
+
+    var ec = strChars("");
+    assert.isNone!(char)(ec.next(), "empty chars next");
+    assert.isNone!(char)(ec.nextBack(), "empty chars back");
+
+    // StrBytesIter forward + backward
+    var sb = strBytes("ABCD");
+    assert.eqUsize(sb.len(), 4usize, "ABCD len");
+    assert.isTrue(assert.isSome!(u8)(sb.next(), "A") == 65u8, "byte A");
+    assert.isTrue(assert.isSome!(u8)(sb.nextBack(), "D") == 68u8, "byte D");
+    assert.eqUsize(sb.len(), 2usize, "rem 2");
+    assert.isTrue(assert.isSome!(u8)(sb.next(), "B") == 66u8, "byte B");
+    assert.isTrue(assert.isSome!(u8)(sb.nextBack(), "C") == 67u8, "byte C");
+    assert.isNone!(u8)(sb.next(), "bytes done");
+
+    // StrCharsIter with multi-byte UTF-8 (ASCII + accented + CJK + 4-byte emoji)
+    let text = "Aé日🚀";
+    let fwd = collectString!(StrCharsIter)(strChars(text));
+    assert.eqStr(fwd, "Aé日🚀", "strChars forward round-trip");
+
+    let rev = collectString!(ReverseIter!(char, StrCharsIter))(
+        reverse!(char, StrCharsIter)(strChars(text))
+    );
+    assert.eqStr(rev, "🚀日éA", "strChars reverse multi-byte UTF-8");
+
+    // Interleaved next / nextBack on multi-byte UTF-8
+    var sc = strChars(text);
+    let c0 = assert.isSome!(char)(sc.next(), "c0");
+    let c3 = assert.isSome!(char)(sc.nextBack(), "c3");
+    let c1 = assert.isSome!(char)(sc.next(), "c1");
+    let c2 = assert.isSome!(char)(sc.nextBack(), "c2");
+    assert.isNone!(char)(sc.next(), "sc exhausted next");
+    assert.isNone!(char)(sc.nextBack(), "sc exhausted back");
+    var rebuilt = String.new();
+    rebuilt.push(c0);
+    rebuilt.push(c1);
+    rebuilt.push(c2);
+    rebuilt.push(c3);
+    assert.eqStr(rebuilt, "Aé日🚀", "interleaved multi-byte decode matches");
+}
+
+@test
+func testTakeTakeWhileSkipSkipWhile() {
+    // take: 0, < len, == len, > len
+    assert.eqUsize(collectList!(i64, TakeIter!(i64, RangeIter))(take!(i64, RangeIter)(range(0i64, 5i64), 0usize)).len(), 0usize, "take 0");
+    assertListI64(collectList!(i64, TakeIter!(i64, RangeIter))(take!(i64, RangeIter)(range(0i64, 5i64), 3usize)), [0i64, 1i64, 2i64], "take 3");
+    assertListI64(collectList!(i64, TakeIter!(i64, RangeIter))(take!(i64, RangeIter)(range(0i64, 3i64), 10usize)), [0i64, 1i64, 2i64], "take > len");
+
+    // takeWhile: stops permanently once predicate fails
+    var tw = takeWhile!(i64, RangeIter)(range(1i64, 10i64), ltFive);
+    assertListI64(collectList!(i64, TakeWhileIter!(i64, RangeIter))(tw), [1i64, 2i64, 3i64, 4i64], "takeWhile < 5");
+    assert.eqUsize(collectList!(i64, TakeWhileIter!(i64, RangeIter))(takeWhile!(i64, RangeIter)(range(1i64, 5i64), alwaysFalse)).len(), 0usize, "takeWhile none");
+    assertListI64(collectList!(i64, TakeWhileIter!(i64, RangeIter))(takeWhile!(i64, RangeIter)(range(1i64, 4i64), alwaysTrue)), [1i64, 2i64, 3i64], "takeWhile all");
+
+    // skip: 0, < len, >= len
+    assertListI64(collectList!(i64, SkipIter!(i64, RangeIter))(skip!(i64, RangeIter)(range(1i64, 4i64), 0usize)), [1i64, 2i64, 3i64], "skip 0");
+    assertListI64(collectList!(i64, SkipIter!(i64, RangeIter))(skip!(i64, RangeIter)(range(1i64, 6i64), 2usize)), [3i64, 4i64, 5i64], "skip 2");
+    assert.eqUsize(collectList!(i64, SkipIter!(i64, RangeIter))(skip!(i64, RangeIter)(range(1i64, 4i64), 10usize)).len(), 0usize, "skip > len");
+
+    // skipWhile: skips leading matching items only, then yields everything (including later items matching pred!)
+    var mixed = List.new!(i64)();
+    mixed.push(1i64); mixed.push(2i64); mixed.push(5i64); mixed.push(1i64); mixed.push(2i64);
+    let sw = collectList!(i64, SkipWhileIter!(i64, ListIntoIter!(i64)))(
+        skipWhile!(i64, ListIntoIter!(i64))(mixed.intoIter(), ltThree)
+    );
+    assertListI64(sw, [5i64, 1i64, 2i64], "skipWhile stops skipping after first false");
+    assert.eqUsize(collectList!(i64, SkipWhileIter!(i64, RangeIter))(skipWhile!(i64, RangeIter)(range(0i64, 4i64), alwaysTrue)).len(), 0usize, "skipWhile all");
+}
+
+@test
+func testStepByAndStepZeroPanics() {
+    assert.eqUsize(collectList!(i64, StepByIter!(i64, EmptyIter!(i64)))(stepBy!(i64, EmptyIter!(i64))(empty!(i64)(), 2usize)).len(), 0usize, "stepBy empty");
+    assertListI64(collectList!(i64, StepByIter!(i64, RangeIter))(stepBy!(i64, RangeIter)(range(0i64, 5i64), 1usize)), [0i64, 1i64, 2i64, 3i64, 4i64], "stepBy 1");
+    assertListI64(collectList!(i64, StepByIter!(i64, RangeIter))(stepBy!(i64, RangeIter)(range(0i64, 10i64), 3usize)), [0i64, 3i64, 6i64, 9i64], "stepBy 3");
+    assertListI64(collectList!(i64, StepByIter!(i64, RangeIter))(stepBy!(i64, RangeIter)(range(0i64, 3i64), 10usize)), [0i64], "stepBy > len yields first");
+
+    assert.panics(func() {
+        let _ = stepBy!(i64, RangeIter)(range(0i64, 5i64), 0usize);
+    }, "stepBy with step == 0 must panic");
+}
+
+@test
+func testReverseChainZipEnumerateInterleaveCycle() {
+    // Double-ended reverse: nextBack on ReverseIter yields from front of original!
+    var rev_r = reverse!(i64, RangeIter)(range(1i64, 5i64));
+    assert.eqI64(assert.isSome!(i64)(rev_r.next(), "rev next"), 4i64, "rev next = 4");
+    assert.eqI64(assert.isSome!(i64)(rev_r.nextBack(), "rev nextBack"), 1i64, "rev nextBack = 1");
+    assert.eqI64(assert.isSome!(i64)(rev_r.next(), "rev next 2"), 3i64, "rev next = 3");
+    assert.eqI64(assert.isSome!(i64)(rev_r.nextBack(), "rev nextBack 2"), 2i64, "rev nextBack = 2");
+    assert.isNone!(i64)(rev_r.next(), "rev done");
+
+    // chain (including empty first / empty second)
+    let ch = collectList!(i64, ChainIter!(i64, RangeIter, RangeIter))(
+        chain!(i64, RangeIter, RangeIter)(range(1i64, 4i64), range(10i64, 13i64))
+    );
+    assertListI64(ch, [1i64, 2i64, 3i64, 10i64, 11i64, 12i64], "chain two ranges");
+
+    let ch_e1 = collectList!(i64, ChainIter!(i64, EmptyIter!(i64), RangeIter))(
+        chain!(i64, EmptyIter!(i64), RangeIter)(empty!(i64)(), range(5i64, 7i64))
+    );
+    assertListI64(ch_e1, [5i64, 6i64], "chain empty + range");
+
+    let ch_e2 = collectList!(i64, ChainIter!(i64, RangeIter, EmptyIter!(i64)))(
+        chain!(i64, RangeIter, EmptyIter!(i64))(range(5i64, 7i64), empty!(i64)())
+    );
+    assertListI64(ch_e2, [5i64, 6i64], "chain range + empty");
+
+    // zip (stops at shorter)
+    let zipped = collectList!((i64, char), ZipIter!(i64, char, RangeIter, StrCharsIter))(
+        zip!(i64, char, RangeIter, StrCharsIter)(range(10i64, 20i64), strChars("ab"))
+    );
+    assert.eqUsize(zipped.len(), 2usize, "zip stops at shorter");
+    let (z0a, z0b) = zipped[0usize];
+    let (z1a, z1b) = zipped[1usize];
+    assert.eqI64(z0a, 10i64, "zip 0 a");
+    assert.isTrue(z0b == 'a', "zip 0 b");
+    assert.eqI64(z1a, 11i64, "zip 1 a");
+    assert.isTrue(z1b == 'b', "zip 1 b");
+
+    // enumerate
+    let en = collectList!((usize, i64), EnumerateIter!(i64, RangeIter))(
+        enumerate!(i64, RangeIter)(range(100i64, 103i64))
+    );
+    assert.eqUsize(en.len(), 3usize, "enumerate len");
+    let (i0, v0) = en[0usize];
+    let (i2, v2) = en[2usize];
+    assert.eqUsize(i0, 0usize, "enum idx 0");
+    assert.eqI64(v0, 100i64, "enum val 0");
+    assert.eqUsize(i2, 2usize, "enum idx 2");
+    assert.eqI64(v2, 102i64, "enum val 2");
+
+    // interleave (unequal lengths)
+    let il = collectList!(i64, InterleaveIter!(i64, RangeIter, RangeIter))(
+        interleave!(i64, RangeIter, RangeIter)(range(1i64, 3i64), range(10i64, 15i64))
+    );
+    assertListI64(il, [1i64, 10i64, 2i64, 11i64, 12i64, 13i64, 14i64], "interleave shorter a");
+
+    let il2 = collectList!(i64, InterleaveIter!(i64, RangeIter, RangeIter))(
+        interleave!(i64, RangeIter, RangeIter)(range(1i64, 5i64), range(10i64, 11i64))
+    );
+    assertListI64(il2, [1i64, 10i64, 2i64, 3i64, 4i64], "interleave shorter b");
+
+    // cycle: empty stays empty, non-empty repeats infinitely with take
+    var cyc_empty = cycle!(i64, EmptyIter!(i64))(empty!(i64)());
+    assert.isNone!(i64)(cyc_empty.next(), "cycle empty returns None");
+
+    let cyc = collectList!(i64, TakeIter!(i64, CycleIter!(i64)))(
+        take!(i64, CycleIter!(i64))(cycle!(i64, RangeIter)(range(1i64, 4i64)), 8usize)
+    );
+    assertListI64(cyc, [1i64, 2i64, 3i64, 1i64, 2i64, 3i64, 1i64, 2i64], "cycle 1..4 take 8");
+}
+
+@test
+func testConsumersAndUfcsChaining() {
+    assert.eqUsize(count!(i64, EmptyIter!(i64))(empty!(i64)()), 0usize, "count empty");
+    assert.eqUsize(count!(i64, RangeIter)(range(0i64, 17i64)), 17usize, "count range");
+
+    // UFCS chain: range(0..20) -> skip(2) -> stepBy(3) -> take(4) -> count
+    // 2, 5, 8, 11 -> 4 items
+    let s1 = range(0i64, 20i64).skip!(i64, RangeIter)(2usize);
+    let s2 = s1.stepBy!(i64, SkipIter!(i64, RangeIter))(3usize);
+    let s3 = s2.take!(i64, StepByIter!(i64, SkipIter!(i64, RangeIter)))(4usize);
+    let res = s3.collectList!(i64, TakeIter!(i64, StepByIter!(i64, SkipIter!(i64, RangeIter))))();
+    assertListI64(res, [2i64, 5i64, 8i64, 11i64], "UFCS skip+stepBy+take+collectList");
+}

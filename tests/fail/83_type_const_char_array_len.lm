@@ -1,0 +1,6 @@
+// EXPECT_ERROR: integer
+const C: char = 'a';
+func main() {
+    let a: [C]i32 = [];
+    let _ = a;
+}

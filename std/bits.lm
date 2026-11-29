@@ -1,0 +1,306 @@
+// Bit manipulation, bitflags, and LSB-first bitstream reading and writing (freestanding).
+// Provides portable bit-counting, rotations, byte/bit reversals, power-of-two/alignment helpers,
+// extended-precision arithmetic, 64-bit bitflags, and slice-backed bit readers and writers.
+
+// Returns the number of leading zero bits in the binary representation of `x`.
+// Returns `64` when `x == 0`.
+pub func leadingZeros(x: u64) -> u32 {
+    if x == 0u64 { return 64u32; }
+    var v = x;
+    var n: u32 = 0u32;
+    if (v & 0xFFFFFFFF00000000u64) == 0u64 { n += 32u32; v = v << 32u64; }
+    if (v & 0xFFFF000000000000u64) == 0u64 { n += 16u32; v = v << 16u64; }
+    if (v & 0xFF00000000000000u64) == 0u64 { n += 8u32; v = v << 8u64; }
+    if (v & 0xF000000000000000u64) == 0u64 { n += 4u32; v = v << 4u64; }
+    if (v & 0xC000000000000000u64) == 0u64 { n += 2u32; v = v << 2u64; }
+    if (v & 0x8000000000000000u64) == 0u64 { n += 1u32; }
+    return n;
+}
+
+// Returns the number of trailing zero bits in the binary representation of `x`.
+// Returns `64` when `x == 0`.
+pub func trailingZeros(x: u64) -> u32 {
+    if x == 0u64 { return 64u32; }
+    var v = x;
+    var n: u32 = 0u32;
+    if (v & 0x00000000FFFFFFFFu64) == 0u64 { n += 32u32; v = v >> 32u64; }
+    if (v & 0x000000000000FFFFu64) == 0u64 { n += 16u32; v = v >> 16u64; }
+    if (v & 0x00000000000000FFu64) == 0u64 { n += 8u32; v = v >> 8u64; }
+    if (v & 0x000000000000000Fu64) == 0u64 { n += 4u32; v = v >> 4u64; }
+    if (v & 0x0000000000000003u64) == 0u64 { n += 2u32; v = v >> 2u64; }
+    if (v & 0x0000000000000001u64) == 0u64 { n += 1u32; }
+    return n;
+}
+
+// Returns the number of set (`1`) bits (population count) in `x`.
+pub func countOnes(x: u64) -> u32 {
+    var v = x;
+    v = v -% ((v >> 1u64) & 0x5555555555555555u64);
+    v = (v & 0x3333333333333333u64) +% ((v >> 2u64) & 0x3333333333333333u64);
+    v = (v +% (v >> 4u64)) & 0x0F0F0F0F0F0F0F0Fu64;
+    return cast!(u32)((v *% 0x0101010101010101u64) >> 56u64);
+}
+
+// Returns the minimum number of bits required to represent `x` (`64 - leadingZeros(x)`).
+// Returns `0` when `x == 0`.
+pub func bitWidth(x: u64) -> u32 {
+    return 64u32 - leadingZeros(x);
+}
+
+// Rotates the bits of `x` to the left by `k mod 64` bit positions.
+pub func rotateLeft(x: u64, k: u32) -> u64 {
+    let s = cast!(u64)(k & 63u32);
+    if s == 0u64 { return x; }
+    return (x << s) | (x >> (64u64 - s));
+}
+
+// Rotates the bits of `x` to the right by `k mod 64` bit positions.
+pub func rotateRight(x: u64, k: u32) -> u64 {
+    let s = cast!(u64)(k & 63u32);
+    if s == 0u64 { return x; }
+    return (x >> s) | (x << (64u64 - s));
+}
+
+// Rotates the bits of a 32-bit unsigned integer `x` to the left by `k mod 32` positions.
+pub func rotateLeft32(x: u32, k: u32) -> u32 {
+    let s = k & 31u32;
+    if s == 0u32 { return x; }
+    return (x << s) | (x >> (32u32 - s));
+}
+
+// Rotates the bits of a 32-bit unsigned integer `x` to the right by `k mod 32` positions.
+pub func rotateRight32(x: u32, k: u32) -> u32 {
+    let s = k & 31u32;
+    if s == 0u32 { return x; }
+    return (x >> s) | (x << (32u32 - s));
+}
+
+// Reverses the byte order (endianness) of `x`.
+pub func reverseBytes(x: u64) -> u64 {
+    var v = ((x & 0x00FF00FF00FF00FFu64) << 8u64) | ((x >> 8u64) & 0x00FF00FF00FF00FFu64);
+    v = ((v & 0x0000FFFF0000FFFFu64) << 16u64) | ((v >> 16u64) & 0x0000FFFF0000FFFFu64);
+    return (v << 32u64) | (v >> 32u64);
+}
+
+// Reverses the byte order (endianness) of a 32-bit unsigned integer `x`.
+pub func reverseBytes32(x: u32) -> u32 {
+    let v = ((x & 0x00FF00FFu32) << 8u32) | ((x >> 8u32) & 0x00FF00FFu32);
+    return (v << 16u32) | (v >> 16u32);
+}
+
+// Reverses the order of all 64 bits in `x` (bit `i` moves to bit `63 - i`).
+pub func reverseBits(x: u64) -> u64 {
+    var v = ((x & 0x5555555555555555u64) << 1u64) | ((x >> 1u64) & 0x5555555555555555u64);
+    v = ((v & 0x3333333333333333u64) << 2u64) | ((v >> 2u64) & 0x3333333333333333u64);
+    v = ((v & 0x0F0F0F0F0F0F0F0Fu64) << 4u64) | ((v >> 4u64) & 0x0F0F0F0F0F0F0F0Fu64);
+    return reverseBytes(v);
+}
+
+// Returns `true` if `x` is an exact power of two (`x > 0` and has exactly one set bit).
+pub func isPow2(x: usize) -> bool {
+    return x != 0usize && (x & (x - 1usize)) == 0usize;
+}
+
+// Returns the smallest power of two greater than or equal to `x`.
+// Returns `1` for `x <= 1`, and wraps to `0` if `x` exceeds the largest `usize` power of two.
+pub func nextPow2(x: usize) -> usize {
+    if x <= 1usize { return 1usize; }
+    var v = x - 1usize;
+    v = v | (v >> 1usize);
+    v = v | (v >> 2usize);
+    v = v | (v >> 4usize);
+    v = v | (v >> 8usize);
+    v = v | (v >> 16usize);
+    v = v | (v >> 32usize);
+    return v +% 1usize;
+}
+
+// Rounds `x` up to the next multiple of `align`.
+// `align` must be a power of two (if `align <= 1`, returns `x`). Uses wrapping addition on overflow.
+pub func alignUp(x: usize, align: usize) -> usize {
+    if align <= 1usize { return x; }
+    let mask = align - 1usize;
+    return (x +% mask) & (~mask);
+}
+
+// Rounds `x` down to the previous multiple of `align`.
+// `align` must be a power of two (if `align <= 1`, returns `x`).
+pub func alignDown(x: usize, align: usize) -> usize {
+    if align <= 1usize { return x; }
+    return x & (~(align - 1usize));
+}
+
+// Computes `(a + b + carry)` modulo 2^64, returning `(sum, carry_out)`.
+pub func addCarry(a: u64, b: u64, carry: bool) -> (u64, bool) {
+    let s1 = a +% b;
+    let c1 = s1 < a;
+    var cin: u64 = 0u64;
+    if carry { cin = 1u64; }
+    let s2 = s1 +% cin;
+    let c2 = s2 < s1;
+    return (s2, c1 || c2);
+}
+
+// Computes `(a - b - borrow)` modulo 2^64, returning `(diff, borrow_out)`.
+pub func subBorrow(a: u64, b: u64, borrow: bool) -> (u64, bool) {
+    let d1 = a -% b;
+    let b1 = a < b;
+    var bin: u64 = 0u64;
+    if borrow { bin = 1u64; }
+    let d2 = d1 -% bin;
+    let b2 = d1 < bin;
+    return (d2, b1 || b2);
+}
+
+// Computes the full 128-bit unsigned product `a * b`, returning `(low_64, high_64)`.
+pub func mulWide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & 0xFFFFFFFFu64;
+    let a_hi = a >> 32u64;
+    let b_lo = b & 0xFFFFFFFFu64;
+    let b_hi = b >> 32u64;
+
+    let p0 = a_lo *% b_lo;
+    let p1 = a_lo *% b_hi;
+    let p2 = a_hi *% b_lo;
+    let p3 = a_hi *% b_hi;
+
+    let mid = (p0 >> 32u64) +% (p1 & 0xFFFFFFFFu64) +% (p2 & 0xFFFFFFFFu64);
+    let lo = (p0 & 0xFFFFFFFFu64) | (mid << 32u64);
+    let hi = p3 +% (p1 >> 32u64) +% (p2 >> 32u64) +% (mid >> 32u64);
+    return (lo, hi);
+}
+
+// Dense 64-bit bitflags value type (`Copy`).
+pub struct Flags {
+    // Raw 64-bit bitmask storing active flag bits.
+    pub bits: u64,
+}
+
+// Returns an empty `Flags` value with no bits set.
+pub func flagsEmpty() -> Flags {
+    return Flags { bits: 0u64 };
+}
+
+// Constructs a `Flags` value from the raw bitmask `bits`.
+pub func flagsFromBits(bits: u64) -> Flags {
+    return Flags { bits: bits };
+}
+
+// Returns `true` if all bits set in `mask` are also set in `self`.
+pub func has(self: Flags, mask: u64) -> bool {
+    return (self.bits & mask) == mask;
+}
+
+// Sets all bits present in `mask`.
+pub func set(self: inout Flags, mask: u64) {
+    self.bits = self.bits | mask;
+}
+
+// Clears all bits present in `mask`.
+pub func clear(self: inout Flags, mask: u64) {
+    self.bits = self.bits & (~mask);
+}
+
+// Flips (XORs) all bits present in `mask`.
+pub func toggle(self: inout Flags, mask: u64) {
+    self.bits = self.bits ^ mask;
+}
+
+// Returns a new `Flags` containing the bitwise OR (union) of `self` and `other`.
+pub func unionWith(self: Flags, other: Flags) -> Flags {
+    return Flags { bits: self.bits | other.bits };
+}
+
+// Returns a new `Flags` containing the bitwise AND (intersection) of `self` and `other`.
+pub func intersectWith(self: Flags, other: Flags) -> Flags {
+    return Flags { bits: self.bits & other.bits };
+}
+
+// LSB-first bitstream reader over a byte slice supplied per operation.
+pub struct Reader {
+    // Index of the next unread byte in the source slice.
+    pub byte_pos: usize,
+    // Buffered unread bits aligned to bit 0 (LSB-first).
+    pub bit_buf: u64,
+    // Number of valid unread bits currently held in `bit_buf`.
+    pub bit_count: u32,
+}
+
+// Creates a new `Reader` positioned at the start of a bitstream.
+pub func readerNew() -> Reader {
+    return Reader { byte_pos: 0usize, bit_buf: 0u64, bit_count: 0u32 };
+}
+
+// Reads `n` bits (LSB-first) from `data`, refilling from `self.byte_pos` as needed.
+// Returns `Some(0)` when `n == 0`. Returns `None` if `n > 56` or if `data` has insufficient bytes.
+pub func readBits(self: inout Reader, data: in [u8], n: u32) -> Option!(u64) {
+    if n == 0u32 { return Some(0u64); }
+    if n > 56u32 { return None; }
+    while self.bit_count < n {
+        if self.byte_pos >= data.len() { return None; }
+        let b = cast!(u64)(data[self.byte_pos]);
+        self.byte_pos += 1usize;
+        self.bit_buf = self.bit_buf | (b << cast!(u64)(self.bit_count));
+        self.bit_count += 8u32;
+    }
+    let mask = (1u64 << cast!(u64)(n)) - 1u64;
+    let out = self.bit_buf & mask;
+    self.bit_buf = self.bit_buf >> cast!(u64)(n);
+    self.bit_count -= n;
+    return Some(out);
+}
+
+// Discards up to 7 buffered bits so that the reader advances to the next byte boundary.
+pub func alignToByte(self: inout Reader) {
+    let rem = self.bit_count & 7u32;
+    if rem != 0u32 {
+        self.bit_buf = self.bit_buf >> cast!(u64)(rem);
+        self.bit_count -= rem;
+    }
+}
+
+// LSB-first bitstream writer targeting a caller-provided byte slice.
+pub struct Writer {
+    // Number of complete bytes written to the destination slice so far.
+    pub byte_pos: usize,
+    // Pending unwritten bits aligned to bit 0 (LSB-first).
+    pub bit_buf: u64,
+    // Number of pending unwritten bits currently held in `bit_buf`.
+    pub bit_count: u32,
+}
+
+// Creates a new `Writer` positioned at offset `0`.
+pub func writerNew() -> Writer {
+    return Writer { byte_pos: 0usize, bit_buf: 0u64, bit_count: 0u32 };
+}
+
+// Appends the lowest `n` bits of `val` (LSB-first) and flushes complete bytes into `dst`.
+// Returns `true` on success (including `n == 0`), or `false` if `n > 56` or `dst` runs out of space.
+pub func writeBits(self: inout Writer, dst: inout [u8], val: u64, n: u32) -> bool {
+    if n == 0u32 { return true; }
+    if n > 56u32 { return false; }
+    let mask = (1u64 << cast!(u64)(n)) - 1u64;
+    self.bit_buf = self.bit_buf | ((val & mask) << cast!(u64)(self.bit_count));
+    self.bit_count += n;
+    while self.bit_count >= 8u32 {
+        if self.byte_pos >= dst.len() { return false; }
+        dst[self.byte_pos] = cast!(u8)(self.bit_buf & 0xFFu64);
+        self.byte_pos += 1usize;
+        self.bit_buf = self.bit_buf >> 8u64;
+        self.bit_count -= 8u32;
+    }
+    return true;
+}
+
+// Pads any remaining partial byte with zero bits and flushes it into `dst`.
+// Returns `false` if a pending byte needs to be written and `dst` has no remaining capacity.
+pub func alignWriterToByte(self: inout Writer, dst: inout [u8]) -> bool {
+    if self.bit_count > 0u32 {
+        if self.byte_pos >= dst.len() { return false; }
+        dst[self.byte_pos] = cast!(u8)(self.bit_buf & 0xFFu64);
+        self.byte_pos += 1usize;
+        self.bit_buf = 0u64;
+        self.bit_count = 0u32;
+    }
+    return true;
+}

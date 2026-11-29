@@ -1,0 +1,3 @@
+pub struct Res {
+    pub x: i32,
+}

@@ -1,0 +1,29 @@
+// Benchmark: utf8_validate
+// Validates 200 MB of mixed ASCII + multi-byte UTF-8 text (20 passes x 10 MB)
+// using `std.utf8.isValid`.
+
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+import std.utf8;
+
+func main() {
+    var data = List.withCap!(u8)(10000000usize);
+    let chunk = "Hello, world! Systems programming with UTF-8: café, naïve, 日本語, 🚀!\n";
+    let clen = chunk.bytes().len();
+    while data.len() + clen <= 10000000usize {
+        for i in 0usize..clen {
+            data.push(chunk.bytes()[i]);
+        }
+    }
+
+    var ok_count: u64 = 0u64;
+    let t0 = time.now();
+    for _ in 0..20 {
+        if utf8.isValid(data) {
+            ok_count += 1u64;
+        }
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH utf8_validate %f %u\n", elapsed_ms, ok_count);
+}

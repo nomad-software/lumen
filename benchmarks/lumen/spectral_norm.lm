@@ -1,0 +1,62 @@
+// Benchmark: spectral_norm
+// Spectral norm approximation (N = 2000, 10 power iterations).
+
+import std.io;
+import std.math;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func evalA(i: usize, j: usize) -> f64 {
+    let ij = i + j;
+    return 1.0 / cast!(f64)(ij * (ij + 1usize) / 2usize + i + 1usize);
+}
+
+func multAv(n: usize, v: in[f64], out: inout[f64]) {
+    for i in 0usize..n {
+        var s = 0.0;
+        for j in 0usize..n {
+            s += evalA(i, j) * v[j];
+        }
+        out[i] = s;
+    }
+}
+
+func multAtv(n: usize, v: in[f64], out: inout[f64]) {
+    for i in 0usize..n {
+        var s = 0.0;
+        for j in 0usize..n {
+            s += evalA(j, i) * v[j];
+        }
+        out[i] = s;
+    }
+}
+
+func main() {
+    let n: usize = 2000usize;
+    var u = List.withCap!(f64)(n);
+    var v = List.withCap!(f64)(n);
+    var tmp = List.withCap!(f64)(n);
+    for _ in 0usize..n {
+        u.push(1.0);
+        v.push(0.0);
+        tmp.push(0.0);
+    }
+
+    let t0 = time.now();
+    for _ in 0..10 {
+        multAv(n, u, tmp);
+        multAtv(n, tmp, v);
+        multAv(n, v, tmp);
+        multAtv(n, tmp, u);
+    }
+    var vBv = 0.0;
+    var vv = 0.0;
+    for i in 0usize..n {
+        vBv += u[i]* v[i];
+        vv += v[i]* v[i];
+    }
+    let res = math.sqrtF64(vBv / vv);
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    let chk = cast!(u64)(res * 1000000000.0);
+    io.printf("BENCH spectral_norm %f %u\n", elapsed_ms, chk);
+}

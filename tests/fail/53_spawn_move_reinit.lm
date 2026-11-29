@@ -1,0 +1,11 @@
+// EXPECT_ERROR: moved
+func main() {
+    var s = String.from("hello");
+    scope {
+        spawn {
+            dispose(s);
+            s = String.from("new");
+        }
+    }
+    let _ = s.len();
+}

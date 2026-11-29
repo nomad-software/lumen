@@ -1,0 +1,8 @@
+// EXPECT_ERROR: data race
+func main() {
+    var x: i32 = 0;
+    scope {
+        spawn { x += 1; }
+        spawn { x += 2; }
+    }
+}

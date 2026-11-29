@@ -1,0 +1,191 @@
+// Explicit wrapping (modular) and saturating (clamping) integer wrappers (freestanding).
+// Provides `Wrapping!(T)` and `Saturating!(T)` value types with arithmetic methods
+// for `i64`, `u64`, `i32`, and `u32`.
+
+// Integer wrapper whose arithmetic operations wrap modulo 2^N on overflow.
+pub struct Wrapping!(T) {
+    // Underlying wrapped integer value.
+    pub val: T,
+}
+
+// Integer wrapper whose arithmetic operations clamp to the type's `[MIN, MAX]` bounds on overflow.
+pub struct Saturating!(T) {
+    // Underlying saturating integer value.
+    pub val: T,
+}
+
+// Wraps `v` in a `Wrapping!(T)` value.
+pub func wrapping!(T)(v: own T) -> Wrapping!(T) {
+    return Wrapping!(T) { val: v };
+}
+
+// Wraps `v` in a `Saturating!(T)` value.
+pub func saturating!(T)(v: own T) -> Saturating!(T) {
+    return Saturating!(T) { val: v };
+}
+
+// Performs wrapping (two's-complement modular) addition on two `Wrapping!(i64)` values.
+pub func add(self: Wrapping!(i64), other: Wrapping!(i64)) -> Wrapping!(i64) {
+    return Wrapping!(i64) { val: self.val +% other.val };
+}
+
+// Performs wrapping (two's-complement modular) subtraction on two `Wrapping!(i64)` values.
+pub func sub(self: Wrapping!(i64), other: Wrapping!(i64)) -> Wrapping!(i64) {
+    return Wrapping!(i64) { val: self.val -% other.val };
+}
+
+// Performs wrapping (two's-complement modular) multiplication on two `Wrapping!(i64)` values.
+pub func mul(self: Wrapping!(i64), other: Wrapping!(i64)) -> Wrapping!(i64) {
+    return Wrapping!(i64) { val: self.val *% other.val };
+}
+
+// Performs wrapping addition modulo 2^64 on two `Wrapping!(u64)` values.
+pub func add(self: Wrapping!(u64), other: Wrapping!(u64)) -> Wrapping!(u64) {
+    return Wrapping!(u64) { val: self.val +% other.val };
+}
+
+// Performs wrapping subtraction modulo 2^64 on two `Wrapping!(u64)` values.
+pub func sub(self: Wrapping!(u64), other: Wrapping!(u64)) -> Wrapping!(u64) {
+    return Wrapping!(u64) { val: self.val -% other.val };
+}
+
+// Performs wrapping multiplication modulo 2^64 on two `Wrapping!(u64)` values.
+pub func mul(self: Wrapping!(u64), other: Wrapping!(u64)) -> Wrapping!(u64) {
+    return Wrapping!(u64) { val: self.val *% other.val };
+}
+
+// Performs wrapping (two's-complement modular) addition on two `Wrapping!(i32)` values.
+pub func add(self: Wrapping!(i32), other: Wrapping!(i32)) -> Wrapping!(i32) {
+    return Wrapping!(i32) { val: self.val +% other.val };
+}
+
+// Performs wrapping (two's-complement modular) subtraction on two `Wrapping!(i32)` values.
+pub func sub(self: Wrapping!(i32), other: Wrapping!(i32)) -> Wrapping!(i32) {
+    return Wrapping!(i32) { val: self.val -% other.val };
+}
+
+// Performs wrapping (two's-complement modular) multiplication on two `Wrapping!(i32)` values.
+pub func mul(self: Wrapping!(i32), other: Wrapping!(i32)) -> Wrapping!(i32) {
+    return Wrapping!(i32) { val: self.val *% other.val };
+}
+
+// Performs wrapping addition modulo 2^32 on two `Wrapping!(u32)` values.
+pub func add(self: Wrapping!(u32), other: Wrapping!(u32)) -> Wrapping!(u32) {
+    return Wrapping!(u32) { val: self.val +% other.val };
+}
+
+// Performs wrapping subtraction modulo 2^32 on two `Wrapping!(u32)` values.
+pub func sub(self: Wrapping!(u32), other: Wrapping!(u32)) -> Wrapping!(u32) {
+    return Wrapping!(u32) { val: self.val -% other.val };
+}
+
+// Performs wrapping multiplication modulo 2^32 on two `Wrapping!(u32)` values.
+pub func mul(self: Wrapping!(u32), other: Wrapping!(u32)) -> Wrapping!(u32) {
+    return Wrapping!(u32) { val: self.val *% other.val };
+}
+
+// Saturating bounds constants.
+const I64_MAX: i64 = 9223372036854775807i64;
+const I64_MIN: i64 = -9223372036854775807i64 - 1i64;
+const U64_MAX: u64 = 18446744073709551615u64;
+const I32_MAX: i32 = 2147483647i32;
+const I32_MIN: i32 = -2147483647i32 - 1i32;
+const U32_MAX: u32 = 4294967295u32;
+
+// Performs saturating addition on two `Saturating!(i64)` values, clamping to `[I64_MIN, I64_MAX]`.
+pub func add(self: Saturating!(i64), other: Saturating!(i64)) -> Saturating!(i64) {
+    let a = self.val;
+    let b = other.val;
+    if b > 0i64 && a > I64_MAX - b { return Saturating!(i64) { val: I64_MAX }; }
+    if b < 0i64 && a < I64_MIN - b { return Saturating!(i64) { val: I64_MIN }; }
+    return Saturating!(i64) { val: a +% b };
+}
+
+// Performs saturating subtraction on two `Saturating!(i64)` values, clamping to `[I64_MIN, I64_MAX]`.
+pub func sub(self: Saturating!(i64), other: Saturating!(i64)) -> Saturating!(i64) {
+    let a = self.val;
+    let b = other.val;
+    if b < 0i64 && a > I64_MAX + b { return Saturating!(i64) { val: I64_MAX }; }
+    if b > 0i64 && a < I64_MIN + b { return Saturating!(i64) { val: I64_MIN }; }
+    return Saturating!(i64) { val: a -% b };
+}
+
+// Performs saturating multiplication on two `Saturating!(i64)` values, clamping to `[I64_MIN, I64_MAX]`.
+pub func mul(self: Saturating!(i64), other: Saturating!(i64)) -> Saturating!(i64) {
+    let a = self.val;
+    let b = other.val;
+    if a == 0i64 || b == 0i64 { return Saturating!(i64) { val: 0i64 }; }
+    if a > 0i64 {
+        if b > 0i64 && a > I64_MAX / b { return Saturating!(i64) { val: I64_MAX }; }
+        if b < 0i64 && b < I64_MIN / a { return Saturating!(i64) { val: I64_MIN }; }
+    } else {
+        if b > 0i64 && a < I64_MIN / b { return Saturating!(i64) { val: I64_MIN }; }
+        if b < 0i64 && a < I64_MAX / b { return Saturating!(i64) { val: I64_MAX }; }
+    }
+    return Saturating!(i64) { val: a *% b };
+}
+
+// Performs saturating addition on two `Saturating!(u64)` values, clamping at `U64_MAX`.
+pub func add(self: Saturating!(u64), other: Saturating!(u64)) -> Saturating!(u64) {
+    let s = self.val +% other.val;
+    if s < self.val { return Saturating!(u64) { val: U64_MAX }; }
+    return Saturating!(u64) { val: s };
+}
+
+// Performs saturating subtraction on two `Saturating!(u64)` values, clamping at `0`.
+pub func sub(self: Saturating!(u64), other: Saturating!(u64)) -> Saturating!(u64) {
+    if other.val > self.val { return Saturating!(u64) { val: 0u64 }; }
+    return Saturating!(u64) { val: self.val - other.val };
+}
+
+// Performs saturating multiplication on two `Saturating!(u64)` values, clamping at `U64_MAX`.
+pub func mul(self: Saturating!(u64), other: Saturating!(u64)) -> Saturating!(u64) {
+    if self.val != 0u64 && other.val > U64_MAX / self.val {
+        return Saturating!(u64) { val: U64_MAX };
+    }
+    return Saturating!(u64) { val: self.val *% other.val };
+}
+
+// Performs saturating addition on two `Saturating!(i32)` values, clamping to `[I32_MIN, I32_MAX]`.
+pub func add(self: Saturating!(i32), other: Saturating!(i32)) -> Saturating!(i32) {
+    let v = cast!(i64)(self.val) + cast!(i64)(other.val);
+    if v > cast!(i64)(I32_MAX) { return Saturating!(i32) { val: I32_MAX }; }
+    if v < cast!(i64)(I32_MIN) { return Saturating!(i32) { val: I32_MIN }; }
+    return Saturating!(i32) { val: cast!(i32)(v) };
+}
+
+// Performs saturating subtraction on two `Saturating!(i32)` values, clamping to `[I32_MIN, I32_MAX]`.
+pub func sub(self: Saturating!(i32), other: Saturating!(i32)) -> Saturating!(i32) {
+    let v = cast!(i64)(self.val) - cast!(i64)(other.val);
+    if v > cast!(i64)(I32_MAX) { return Saturating!(i32) { val: I32_MAX }; }
+    if v < cast!(i64)(I32_MIN) { return Saturating!(i32) { val: I32_MIN }; }
+    return Saturating!(i32) { val: cast!(i32)(v) };
+}
+
+// Performs saturating multiplication on two `Saturating!(i32)` values, clamping to `[I32_MIN, I32_MAX]`.
+pub func mul(self: Saturating!(i32), other: Saturating!(i32)) -> Saturating!(i32) {
+    let v = cast!(i64)(self.val) * cast!(i64)(other.val);
+    if v > cast!(i64)(I32_MAX) { return Saturating!(i32) { val: I32_MAX }; }
+    if v < cast!(i64)(I32_MIN) { return Saturating!(i32) { val: I32_MIN }; }
+    return Saturating!(i32) { val: cast!(i32)(v) };
+}
+
+// Performs saturating addition on two `Saturating!(u32)` values, clamping at `U32_MAX`.
+pub func add(self: Saturating!(u32), other: Saturating!(u32)) -> Saturating!(u32) {
+    let v = cast!(u64)(self.val) + cast!(u64)(other.val);
+    if v > cast!(u64)(U32_MAX) { return Saturating!(u32) { val: U32_MAX }; }
+    return Saturating!(u32) { val: cast!(u32)(v) };
+}
+
+// Performs saturating subtraction on two `Saturating!(u32)` values, clamping at `0`.
+pub func sub(self: Saturating!(u32), other: Saturating!(u32)) -> Saturating!(u32) {
+    if other.val > self.val { return Saturating!(u32) { val: 0u32 }; }
+    return Saturating!(u32) { val: self.val - other.val };
+}
+
+// Performs saturating multiplication on two `Saturating!(u32)` values, clamping at `U32_MAX`.
+pub func mul(self: Saturating!(u32), other: Saturating!(u32)) -> Saturating!(u32) {
+    let v = cast!(u64)(self.val) * cast!(u64)(other.val);
+    if v > cast!(u64)(U32_MAX) { return Saturating!(u32) { val: U32_MAX }; }
+    return Saturating!(u32) { val: cast!(u32)(v) };
+}

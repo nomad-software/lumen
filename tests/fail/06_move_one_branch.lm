@@ -1,0 +1,11 @@
+// EXPECT_ERROR: moved
+func consume(s: own String) {
+    let _ = s;
+}
+func main() {
+    let s = String.from("hi");
+    if true {
+        consume(s);
+    }
+    consume(s);
+}

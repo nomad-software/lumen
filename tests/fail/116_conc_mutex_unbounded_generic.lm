@@ -1,0 +1,3 @@
+// EXPECT_ERROR: Send
+func f!(T)(m: in Mutex!(T)) { let _ = m; }
+func main() {}

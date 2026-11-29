@@ -1,0 +1,214 @@
+// Exhaustive unit tests for std.net.http.
+
+import std.context;
+import std.context.{cancel};
+import std.fmt;
+import std.net;
+import std.net.{localPort};
+import std.testing.assert;
+
+func userHandler(req: in Request, w: inout ResponseWriter) {
+    let id = req.param("id").unwrapOr(String.from("none"));
+    w.setStatus(200u16);
+    w.setHeader("Content-Type", "text/plain");
+    w.writeStr("user:");
+    w.writeStr(id);
+}
+
+func echoPostHandler(req: in Request, w: inout ResponseWriter) {
+    w.setStatus(201u16);
+    w.setHeader("X-Method", req.method);
+    w.writeBytes(req.body);
+}
+
+func putHandler(_req: in Request, w: inout ResponseWriter) {
+    w.setStatus(204u16);
+}
+
+func deleteHandler(_req: in Request, w: inout ResponseWriter) {
+    w.setStatus(200u16);
+    w.writeStr("deleted");
+}
+
+@test
+func testHeadersAndStatusText() {
+    var h = headersNew();
+    assert.eqUsize(h.len(), 0usize, "empty headers");
+    assert.isNone!(String)(h.get("Host"), "missing header");
+
+    h.set("Content-Type", "text/plain");
+    assert.eqStr(h.get("content-type").orPanic("case-insensitive get"), "text/plain", "get ci");
+    h.set("CONTENT-TYPE", "application/json");
+    assert.eqUsize(h.len(), 1usize, "set replaces existing");
+    assert.eqStr(h.get("Content-Type").orPanic("replaced"), "application/json", "replaced val");
+
+    h.add("X-Tag", "one");
+    h.add("X-Tag", "two");
+    assert.eqUsize(h.len(), 3usize, "add appends duplicate");
+    assert.eqStr(h.get("x-tag").orPanic("first x-tag"), "one", "get returns first");
+
+    assert.eqStr(statusText(101u16), "Switching Protocols", "101");
+    assert.eqStr(statusText(200u16), "OK", "200");
+    assert.eqStr(statusText(201u16), "Created", "201");
+    assert.eqStr(statusText(204u16), "No Content", "204");
+    assert.eqStr(statusText(301u16), "Moved Permanently", "301");
+    assert.eqStr(statusText(302u16), "Found", "302");
+    assert.eqStr(statusText(304u16), "Not Modified", "304");
+    assert.eqStr(statusText(400u16), "Bad Request", "400");
+    assert.eqStr(statusText(401u16), "Unauthorized", "401");
+    assert.eqStr(statusText(403u16), "Forbidden", "403");
+    assert.eqStr(statusText(404u16), "Not Found", "404");
+    assert.eqStr(statusText(405u16), "Method Not Allowed", "405");
+    assert.eqStr(statusText(413u16), "Payload Too Large", "413");
+    assert.eqStr(statusText(500u16), "Internal Server Error", "500");
+    assert.eqStr(statusText(502u16), "Bad Gateway", "502");
+    assert.eqStr(statusText(503u16), "Service Unavailable", "503");
+    assert.eqStr(statusText(418u16), "Unknown", "unknown status");
+}
+
+@test
+func testDecodeChunkedAndParseRequestResponse() {
+    let chunked = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    let decoded = assert.isOk!(List!(u8), Error)(decodeChunked(chunked.bytes()), "decodeChunked");
+    assert.eqStr(String.fromUtf8(decoded).orPanic("utf8"), "Wikipedia", "chunked payload");
+
+    assert.isTrue(decodeChunked("ZZ\r\nabc\r\n".bytes()).isErr(), "invalid hex chunk size");
+    assert.isTrue(decodeChunked("5\r\nab".bytes()).isErr(), "truncated chunk");
+    assert.isTrue(decodeChunked("no-crlf".bytes()).isErr(), "missing crlf");
+
+    let raw_req = "POST /items?sort=asc HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    let req = assert.isOk!(Request, Error)(parseRequest(raw_req.bytes()), "parseRequest");
+    assert.eqStr(req.method, "POST", "req method");
+    assert.eqStr(req.path, "/items", "req path");
+    assert.eqStr(req.query, "sort=asc", "req query");
+    assert.eqStr(req.version, "HTTP/1.1", "req version");
+    assert.eqStr(req.headers.get("host").orPanic("host"), "example.com", "req host");
+    assert.eqStr(String.fromUtf8(req.body).orPanic("utf8"), "hello", "req chunked body");
+
+    assert.isTrue(parseRequest("GET / HTTP/1.1".bytes()).isErr(), "missing header terminator");
+    assert.isTrue(parseRequest("BADLINE\r\n\r\n".bytes()).isErr(), "malformed request line");
+
+    let raw_resp = "HTTP/1.1 201 Created\r\nX-Id: 9\r\n\r\ncreated";
+    let resp = assert.isOk!(Response, Error)(parseResponse(raw_resp.bytes()), "parseResponse");
+    assert.eqUsize(cast!(usize)(resp.status), 201usize, "resp status");
+    assert.eqStr(resp.headers.get("x-id").orPanic("x-id"), "9", "resp header");
+    assert.eqStr(String.fromUtf8(resp.body).orPanic("utf8"), "created", "resp body");
+
+    assert.isTrue(parseResponse("HTTP/1.1 NaN OK\r\n\r\n".bytes()).isErr(), "non-numeric status");
+    assert.isTrue(parseResponse("NOSEP".bytes()).isErr(), "malformed response");
+}
+
+@test
+func testRouterAndResponseWriter() {
+    var router = routerNew();
+    router.get("/users/:id", userHandler);
+    router.post("/echo", echoPostHandler);
+    router.put("/item", putHandler);
+    router.delete("/item", deleteHandler);
+
+    var req1 = Request {
+        method: String.from("GET"),
+        path: String.from("/users/42"),
+        query: String.new(),
+        version: String.from("HTTP/1.1"),
+        headers: headersNew(),
+        body: List.new!(u8)(),
+        params: List.new!(Param)(),
+    };
+    var w1 = responseWriterNew();
+    router.serve(req1, w1);
+    let r1 = w1.intoResponse();
+    assert.eqUsize(cast!(usize)(r1.status), 200usize, "GET /users/42 status");
+    assert.eqStr(String.fromUtf8(r1.body).orPanic("utf8"), "user:42", "GET /users/42 body");
+    assert.eqStr(r1.headers.get("content-type").orPanic("ct"), "text/plain", "ct header");
+    assert.isNone!(String)(req1.param("missing"), "missing param");
+
+    // 404 on unmatched path or method
+    var req404 = Request {
+        method: String.from("GET"),
+        path: String.from("/nope"),
+        query: String.new(),
+        version: String.from("HTTP/1.1"),
+        headers: headersNew(),
+        body: List.new!(u8)(),
+        params: List.new!(Param)(),
+    };
+    var w404 = responseWriterNew();
+    router.serve(req404, w404);
+    assert.eqUsize(cast!(usize)(w404.status), 404usize, "404 status");
+
+    // PUT & DELETE routes
+    var req_put = Request {
+        method: String.from("PUT"),
+        path: String.from("/item"),
+        query: String.new(),
+        version: String.from("HTTP/1.1"),
+        headers: headersNew(),
+        body: List.new!(u8)(),
+        params: List.new!(Param)(),
+    };
+    var w_put = responseWriterNew();
+    router.serve(req_put, w_put);
+    assert.eqUsize(cast!(usize)(w_put.status), 204usize, "PUT 204");
+
+    var req_del = Request {
+        method: String.from("DELETE"),
+        path: String.from("/item"),
+        query: String.new(),
+        version: String.from("HTTP/1.1"),
+        headers: headersNew(),
+        body: List.new!(u8)(),
+        params: List.new!(Param)(),
+    };
+    var w_del = responseWriterNew();
+    router.serve(req_del, w_del);
+    assert.eqStr(String.fromUtf8(w_del.body).orPanic("utf8"), "deleted", "DELETE body");
+}
+
+@test
+func testClientServerLoopbackAndContextShutdown() {
+    var router = routerNew();
+    router.get("/users/:id", userHandler);
+    router.post("/echo", echoPostHandler);
+
+    var listener = net.tcpBind("127.0.0.1", 0u16).orPanic("bind");
+    let port = listener.localPort();
+    let srv = serverNew();
+    let cli = clientNew();
+    let (ctx, guard_init) = context.withCancel();
+    var guard = guard_init;
+
+    let get_url = fmt.sprintf("http://127.0.0.1:%u/users/99", cast!(u64)(port));
+    let post_url = fmt.sprintf("http://127.0.0.1:%u/echo", cast!(u64)(port));
+    var get_body = String.new();
+    var post_body = String.new();
+    var post_status: u16 = 0u16;
+
+    scope {
+        spawn {
+            let _ = srv.serveWithContext(listener, router, ctx);
+        }
+        spawn {
+            let empty = List.new!(u8)();
+            let r1 = cli.doRequest("GET", get_url, empty).orPanic("GET");
+            get_body = String.fromUtf8(r1.body).orPanic("utf8");
+
+            let r2 = cli.doRequest("POST", post_url, "payload-123".bytes()).orPanic("POST");
+            post_status = r2.status;
+            post_body = String.fromUtf8(r2.body).orPanic("utf8");
+
+            guard.cancel();
+        }
+    }
+
+    assert.eqStr(get_body, "user:99", "loopback GET /users/99");
+    assert.eqUsize(cast!(usize)(post_status), 201usize, "loopback POST status");
+    assert.eqStr(post_body, "payload-123", "loopback POST echo");
+
+    // Client invalid URL error
+    let empty_b = List.new!(u8)();
+    match cli.doRequest("GET", "http://127.0.0.1:notaport/", empty_b) {
+        Err(Error.InvalidUrl(_)) => {}
+        _ => { assert.fail("expected InvalidUrl for bad port"); }
+    }
+}

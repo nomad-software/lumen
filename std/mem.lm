@@ -1,0 +1,181 @@
+// Cloning, memory layout queries, value swapping, uninitialized storage, and interior mutability (freestanding).
+// Provides the `Clone` interface, size/alignment intrinsics, `forget`/`replace`/`swap`,
+// `MaybeUninit!(T)`, and `UnsafeCell!(T)`.
+
+// Interface for types that can be explicitly duplicated.
+pub interface Clone {
+    // Returns a duplicate copy of `self`.
+    func clone(self: in Self) -> Self;
+}
+
+// Returns the size in bytes of type `T`.
+pub func sizeOf!(T)() -> usize {
+    return __sizeOf!(T)();
+}
+
+// Returns the minimum alignment in bytes required by type `T`.
+pub func alignOf!(T)() -> usize {
+    return __alignOf!(T)();
+}
+
+// Consumes `val` without running its destructor, leaking any owned resources.
+pub func forget!(T)(val: own T) {
+    __forget!(T)(val);
+}
+
+// Moves `val` into `dst` and returns the previous value stored at `dst`.
+pub func replace!(T)(dst: inout T, val: own T) -> T {
+    unsafe {
+        let p = __addrOfMut!(T)(dst);
+        let old = __ptrRead!(T)(p);
+        __ptrWrite!(T)(p, val);
+        return old;
+    }
+}
+
+// Swaps the values stored in `a` and `b` in place. No-op if both references alias the same address.
+pub func swap!(T)(a: inout T, b: inout T) {
+    unsafe {
+        let pa = __addrOfMut!(T)(a);
+        let pb = __addrOfMut!(T)(b);
+        if pa == pb { return; }
+        let tmp = __ptrRead!(T)(pa);
+        let vb = __ptrRead!(T)(pb);
+        __ptrWrite!(T)(pa, vb);
+        __ptrWrite!(T)(pb, tmp);
+    }
+}
+
+// Wrapper holding a possibly uninitialized value of type `T`.
+pub struct MaybeUninit!(T) {
+    slot: Option!(T),
+}
+
+// Creates a new `MaybeUninit!(T)` in the uninitialized state.
+pub func uninit!(T)() -> MaybeUninit!(T) {
+    let empty: Option!(T) = None;
+    return MaybeUninit!(T) { slot: empty };
+}
+
+// Creates a new `MaybeUninit!(T)` already initialized with `val`.
+pub func maybeUninitNew!(T)(val: own T) -> MaybeUninit!(T) {
+    return MaybeUninit!(T) { slot: Some(val) };
+}
+
+// Initializes (or overwrites) the storage of `self` with `val`.
+pub func write!(T)(self: inout MaybeUninit!(T), val: own T) {
+    self.slot = Some(val);
+}
+
+// Returns a mutable raw pointer to the payload slot of `self`.
+// If `self` is currently uninitialized, prepares an uninitialized slot so the caller may write a valid `T`
+// through the returned pointer before calling `assumeInit`.
+pub func asMutPtr!(T)(self: inout MaybeUninit!(T)) -> *inout T {
+    if self.slot.isNone() {
+        self.slot = Some(unsafe(__uninit!(T)()));
+    }
+    unsafe {
+        let p = __addrOfMut!(Option!(T))(self.slot);
+        // Option!(T) layout in C is { int tag; union { struct { T f0; } v0; } u; }.
+        // Aligning past sizeof(int) yields the exact address of u.v0.f0.
+        let a = __alignOf!(T)();
+        var off = __sizeOf!(i32)();
+        if a > 1usize {
+            off = (off + a - 1usize) & (~(a - 1usize));
+        }
+        let base = cast!(*inout u8)(p);
+        return cast!(*inout T)(base.offset(cast!(isize)(off)));
+    }
+}
+
+// Consumes `self` and extracts the initialized value of type `T`.
+// Panics if `self` has never been initialized via `maybeUninitNew`, `write`, or `asMutPtr`.
+pub func assumeInit!(T)(self: own MaybeUninit!(T)) -> T {
+    let MaybeUninit { slot } = self;
+    return slot.orPanic("MaybeUninit.assumeInit called on uninitialized value");
+}
+
+// Core primitive for interior mutability, allowing raw mutable pointer access through a shared reference.
+pub struct UnsafeCell!(T) {
+    value: T,
+}
+
+// Constructs a new `UnsafeCell!(T)` wrapping `val`.
+pub func unsafeCellNew!(T)(val: own T) -> UnsafeCell!(T) {
+    return UnsafeCell!(T) { value: val };
+}
+
+// Returns a mutable raw pointer to the wrapped value. Callers must uphold aliasing invariants.
+pub func get!(T)(self: in UnsafeCell!(T)) -> *inout T {
+    unsafe {
+        let p = __addrOf!(T)(self.value);
+        return cast!(*inout T)(p);
+    }
+}
+
+// Consumes `self` and returns the wrapped value.
+pub func intoInner!(T)(self: own UnsafeCell!(T)) -> T {
+    let UnsafeCell { value } = self;
+    return value;
+}
+
+// Returns a copy of a `bool`.
+pub func clone(self: in bool) -> bool { return self; }
+
+// Returns a copy of a `char`.
+pub func clone(self: in char) -> char { return self; }
+
+// Returns a copy of an `i8`.
+pub func clone(self: in i8) -> i8 { return self; }
+
+// Returns a copy of an `i16`.
+pub func clone(self: in i16) -> i16 { return self; }
+
+// Returns a copy of an `i32`.
+pub func clone(self: in i32) -> i32 { return self; }
+
+// Returns a copy of an `i64`.
+pub func clone(self: in i64) -> i64 { return self; }
+
+// Returns a copy of an `isize`.
+pub func clone(self: in isize) -> isize { return self; }
+
+// Returns a copy of a `u8`.
+pub func clone(self: in u8) -> u8 { return self; }
+
+// Returns a copy of a `u16`.
+pub func clone(self: in u16) -> u16 { return self; }
+
+// Returns a copy of a `u32`.
+pub func clone(self: in u32) -> u32 { return self; }
+
+// Returns a copy of a `u64`.
+pub func clone(self: in u64) -> u64 { return self; }
+
+// Returns a copy of a `usize`.
+pub func clone(self: in usize) -> usize { return self; }
+
+// Returns a copy of an `f32`.
+pub func clone(self: in f32) -> f32 { return self; }
+
+// Returns a copy of an `f64`.
+pub func clone(self: in f64) -> f64 { return self; }
+
+// Allocates and returns a deep copy of a `String`.
+pub func clone(self: in String) -> String { return String.from(self); }
+
+impl Clone for bool;
+impl Clone for char;
+impl Clone for i8;
+impl Clone for i16;
+impl Clone for i32;
+impl Clone for i64;
+impl Clone for isize;
+impl Clone for u8;
+impl Clone for u16;
+impl Clone for u32;
+impl Clone for u64;
+impl Clone for usize;
+impl Clone for f32;
+impl Clone for f64;
+impl Clone for String;

@@ -1,0 +1,102 @@
+// Exhaustive unit tests for std.encoding.hex.
+
+import std.testing.assert;
+
+func isBufTooSmall(e: Error) -> bool {
+    return match e {
+        BufferTooSmall => true,
+        _ => false,
+    };
+}
+
+func isOddLength(e: Error) -> bool {
+    return match e {
+        OddLength => true,
+        _ => false,
+    };
+}
+
+func isInvalidByte(e: Error) -> bool {
+    return match e {
+        InvalidByte => true,
+        _ => false,
+    };
+}
+
+@test
+func testRfc4648Vectors() {
+    // RFC 4648 Section 10 BASE16 test vectors (lowercase output)
+    assert.eqStr(encode("".bytes()), "", "empty");
+    assert.eqStr(encode("f".bytes()), "66", "f");
+    assert.eqStr(encode("fo".bytes()), "666f", "fo");
+    assert.eqStr(encode("foo".bytes()), "666f6f", "foo");
+    assert.eqStr(encode("foob".bytes()), "666f6f62", "foob");
+    assert.eqStr(encode("fooba".bytes()), "666f6f6261", "fooba");
+    assert.eqStr(encode("foobar".bytes()), "666f6f626172", "foobar");
+
+    assert.eqBytes(assert.isOk(decode(""), "dec empty"), "".bytes(), "dec empty");
+    assert.eqBytes(assert.isOk(decode("66"), "dec f"), "f".bytes(), "dec f");
+    assert.eqBytes(assert.isOk(decode("666F"), "dec fo upper"), "fo".bytes(), "dec fo");
+    assert.eqBytes(assert.isOk(decode("666f6F"), "dec foo mixed"), "foo".bytes(), "dec foo");
+    assert.eqBytes(assert.isOk(decode("666F6F626172"), "dec foobar upper"), "foobar".bytes(), "dec foobar");
+}
+
+@test
+func testAllByteValuesRoundTrip() {
+    var all = List.withCap!(u8)(256usize);
+    for i in 0usize..256usize {
+        all.push(cast!(u8)(i));
+    }
+    let enc = encode(all);
+    assert.eqUsize(enc.len(), 512usize, "all bytes hex len");
+    assert.startsWith(enc, "000102030405060708090a0b0c0d0e0f", "hex prefix");
+    assert.endsWith(enc, "f8f9fafbfcfdfeff", "hex suffix");
+    let dec = assert.isOk(decode(enc), "dec all");
+    assert.eqBytes(dec, all, "all 256 bytes rt");
+}
+
+@test
+func testEncodeDecodeInto() {
+    let raw: [4]u8 = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8];
+    var enc_buf: [8]u8 = [0u8; 8];
+    let wn = assert.isOk(encodeInto(raw, enc_buf), "encodeInto");
+    assert.eqUsize(wn, 8usize, "encodeInto len");
+    assert.eqBytes(enc_buf, "deadbeef".bytes(), "encodeInto bytes");
+
+    var dec_buf: [4]u8 = [0u8; 4];
+    let dn = assert.isOk(decodeInto("DeAdBeEf".bytes(), dec_buf), "decodeInto mixed");
+    assert.eqUsize(dn, 4usize, "decodeInto len");
+    assert.eqBytes(dec_buf, raw, "decodeInto bytes");
+
+    // Empty slices
+    let empty_src: [0]u8 = [];
+    var empty_dst: [0]u8 = [];
+    assert.eqUsize(assert.isOk(encodeInto(empty_src, empty_dst), "enc empty into"), 0usize, "enc 0");
+    assert.eqUsize(assert.isOk(decodeInto(empty_src, empty_dst), "dec empty into"), 0usize, "dec 0");
+}
+
+@test
+func testErrors() {
+    // Odd length
+    assert.isTrue(isOddLength(assert.isErr(decode("a"), "odd 1")), "odd 1");
+    assert.isTrue(isOddLength(assert.isErr(decode("abc"), "odd 3")), "odd 3");
+    var dst: [4]u8 = [0u8; 4];
+    assert.isTrue(isOddLength(assert.isErr(decodeInto("abc".bytes(), dst), "odd into")), "odd into");
+
+    // Invalid bytes (hi and lo nibbles, boundary ASCII around '0'-'9', 'A'-'F', 'a'-'f')
+    assert.isTrue(isInvalidByte(assert.isErr(decode("0g"), "bad lo g")), "0g");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("g0"), "bad hi g")), "g0");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("0G"), "bad lo G")), "0G");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("/0"), "before 0")), "/0");
+    assert.isTrue(isInvalidByte(assert.isErr(decode(":0"), "after 9")), ":0");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("@0"), "before A")), "@0");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("`0"), "before a")), "`0");
+    assert.isTrue(isInvalidByte(assert.isErr(decode("  "), "spaces")), "spaces");
+
+    // BufferTooSmall
+    var small_enc: [7]u8 = [0u8; 7];
+    let raw: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    assert.isTrue(isBufTooSmall(assert.isErr(encodeInto(raw, small_enc), "enc small")), "enc small");
+    var small_dec: [1]u8 = [0u8; 1];
+    assert.isTrue(isBufTooSmall(assert.isErr(decodeInto("aabb".bytes(), small_dec), "dec small")), "dec small");
+}

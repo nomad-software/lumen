@@ -1,0 +1,4 @@
+// EXPECT_ERROR: layout
+@layout(C)
+enum E { A }
+func main() {}

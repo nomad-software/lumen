@@ -1,0 +1,5 @@
+// EXPECT_ERROR: Send
+func f!(T)() {
+    let _ = channel!(T)();
+}
+func main() {}

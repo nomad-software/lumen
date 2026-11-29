@@ -1,0 +1,16 @@
+// Single-file module `stats` (imported as `import stats;` from `main.lm`).
+
+pub func sum(xs: in[f64]) -> f64 {
+    var acc = 0.0;
+    for i in 0usize..xs.len() {
+        acc += xs[i];
+    }
+    return acc;
+}
+
+pub func mean(xs: in[f64]) -> f64 {
+    if xs.len() == 0usize {
+        return 0.0;
+    }
+    return sum(xs) / cast!(f64)(xs.len());
+}

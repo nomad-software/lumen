@@ -1,0 +1,6 @@
+func main() {
+    var arena = Arena.new();
+    let s = String.fromIn(arena.allocator(), "still live");
+    arena.reset();
+    let _ = s.len();
+}

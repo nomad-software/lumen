@@ -1,0 +1,636 @@
+// Timeout-safe HTTP/1.1 client, server, and :param router.
+
+import std.ascii;
+import std.bytes;
+import std.strings;
+import std.parse;
+import std.fmt;
+import std.net;
+import std.net.{TcpStream, TcpListener, read, writeAll, setTimeoutMs, accept, close};
+import std.net.url;
+import std.context;
+import std.context.{Context, isCancelled};
+
+// Errors returned by HTTP/1.1 parsing, client requests, and server handling.
+pub enum Error {
+    // Request line or header block was malformed.
+    MalformedRequest,
+    // Status line, headers, or chunked body was malformed.
+    MalformedResponse,
+    // Request header block exceeded the configured maximum byte limit.
+    HeaderTooLarge,
+    // Request or response body exceeded the configured maximum byte limit.
+    BodyTooLarge,
+    // Underlying socket I/O error with message.
+    IoError(String),
+    // Request URL could not be parsed or had an invalid port.
+    InvalidUrl(String),
+}
+
+// A single HTTP header key-value pair.
+pub struct Header {
+    // Header field name.
+    pub name: String,
+    // Header field value.
+    pub value: String,
+}
+
+// Ordered collection of HTTP headers with case-insensitive lookup.
+pub struct Headers {
+    items: List!(Header),
+}
+
+// Creates an empty `Headers` collection.
+pub func headersNew() -> Headers {
+    return Headers { items: List.new!(Header)() };
+}
+
+// Replaces the first header matching `name` (case-insensitively), or appends a new header.
+pub func set(self: inout Headers, name: in str, value: in str) {
+    let target = String.from(name);
+    for i in 0usize..self.items.len() {
+        var hit = false;
+        self.items.withRef(i, func(h: in Header) {
+            if ascii.equalIgnoreCase(h.name, target) { hit = true; }
+        });
+        if hit {
+            let _ = self.items.replace(i, Header { name: String.from(name), value: String.from(value) });
+            return;
+        }
+    }
+    self.items.push(Header { name: String.from(name), value: String.from(value) });
+}
+
+// Appends a header entry without replacing existing entries with the same name.
+pub func add(self: inout Headers, name: in str, value: in str) {
+    self.items.push(Header { name: String.from(name), value: String.from(value) });
+}
+
+// Returns the value of the first header matching `name` (case-insensitively), or `None`.
+pub func get(self: in Headers, name: in str) -> Option!(String) {
+    let target = String.from(name);
+    for i in 0usize..self.items.len() {
+        var out: Option!(String) = None;
+        self.items.withRef(i, func(h: in Header) {
+            if ascii.equalIgnoreCase(h.name, target) { out = Some(String.from(h.value)); }
+        });
+        if out.isSome() { return out; }
+    }
+    return None;
+}
+
+// Returns the number of header entries stored.
+pub func len(self: in Headers) -> usize { return self.items.len(); }
+
+// A single route parameter captured from a `:name` path segment.
+pub struct Param {
+    // Parameter name (without the leading `:`).
+    pub key: String,
+    // Matched path segment value.
+    pub value: String,
+}
+
+// Parsed or synthetic HTTP/1.1 request.
+pub struct Request {
+    // HTTP method (e.g., `"GET"`, `"POST"`).
+    pub method: String,
+    // Request target path without query string.
+    pub path: String,
+    // Raw query string without leading `?`, or empty.
+    pub query: String,
+    // HTTP protocol version string (e.g., `"HTTP/1.1"`).
+    pub version: String,
+    // Request headers.
+    pub headers: Headers,
+    // Raw request body bytes.
+    pub body: List!(u8),
+    // Route parameters populated by `Router.serve`.
+    pub params: List!(Param),
+}
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+// Looks up a captured route parameter by `key`, or returns `None`.
+pub func param(self: in Request, key: in str) -> Option!(String) {
+    let target = String.from(key);
+    for i in 0usize..self.params.len() {
+        var out: Option!(String) = None;
+        self.params.withRef(i, func(p: in Param) {
+            if strEq(p.key, target) { out = Some(String.from(p.value)); }
+        });
+        if out.isSome() { return out; }
+    }
+    return None;
+}
+
+// HTTP/1.1 response containing status code, headers, and body bytes.
+pub struct Response {
+    // Numeric HTTP status code (e.g., `200`, `404`).
+    pub status: u16,
+    // Response headers.
+    pub headers: Headers,
+    // Response body bytes.
+    pub body: List!(u8),
+}
+
+// Mutable builder passed to HTTP route handlers to construct a `Response`.
+pub struct ResponseWriter {
+    // Current HTTP status code (defaults to `200`).
+    pub status: u16,
+    // Response headers to send.
+    pub headers: Headers,
+    // Accumulated response body bytes.
+    pub body: List!(u8),
+}
+
+// Creates a new `ResponseWriter` defaulting to status `200` and an empty body.
+pub func responseWriterNew() -> ResponseWriter {
+    return ResponseWriter { status: 200u16, headers: headersNew(), body: List.new!(u8)() };
+}
+
+// Sets the HTTP status code on the response.
+pub func setStatus(self: inout ResponseWriter, code: u16) {
+    self.status = code;
+}
+
+// Sets (or replaces) a response header by case-insensitive `name`.
+pub func setHeader(self: inout ResponseWriter, name: in str, value: in str) {
+    self.headers.set(name, value);
+}
+
+// Appends raw bytes to the response body.
+pub func writeBytes(self: inout ResponseWriter, data: in [u8]) {
+    for i in 0usize..data.len() { self.body.push(data[i]); }
+}
+
+// Appends a UTF-8 string slice to the response body.
+pub func writeStr(self: inout ResponseWriter, s: in str) {
+    self.writeBytes(s.bytes());
+}
+
+// Consumes this writer and produces a `Response`.
+pub func intoResponse(self: own ResponseWriter) -> Response {
+    let ResponseWriter { status, headers, body } = self;
+    return Response { status: status, headers: headers, body: body };
+}
+
+// Returns the standard HTTP reason phrase for common status codes, or `"Unknown"`.
+pub func statusText(code: u16) -> str {
+    if code == 101u16 { return "Switching Protocols"; }
+    if code == 200u16 { return "OK"; }
+    if code == 201u16 { return "Created"; }
+    if code == 204u16 { return "No Content"; }
+    if code == 301u16 { return "Moved Permanently"; }
+    if code == 302u16 { return "Found"; }
+    if code == 304u16 { return "Not Modified"; }
+    if code == 400u16 { return "Bad Request"; }
+    if code == 401u16 { return "Unauthorized"; }
+    if code == 403u16 { return "Forbidden"; }
+    if code == 404u16 { return "Not Found"; }
+    if code == 405u16 { return "Method Not Allowed"; }
+    if code == 413u16 { return "Payload Too Large"; }
+    if code == 500u16 { return "Internal Server Error"; }
+    if code == 502u16 { return "Bad Gateway"; }
+    if code == 503u16 { return "Service Unavailable"; }
+    return "Unknown";
+}
+
+func parseHexUsize(bs: in [u8]) -> Option!(usize) {
+    var acc: usize = 0usize;
+    var any = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 59u8 || b == 32u8 { break; } // chunk extension
+        var d: usize = 0usize;
+        if b >= 48u8 && b <= 57u8 { d = cast!(usize)(b - 48u8); }
+        else if b >= 97u8 && b <= 102u8 { d = cast!(usize)(b - 87u8); }
+        else if b >= 65u8 && b <= 70u8 { d = cast!(usize)(b - 55u8); }
+        else { return None; }
+        acc = acc * 16usize + d;
+        any = true;
+    }
+    if !any { return None; }
+    return Some(acc);
+}
+
+// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload into contiguous bytes.
+pub func decodeChunked(src: in [u8]) -> Result!(List!(u8), Error) {
+    var out = List.new!(u8)();
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        var crlf: usize = src.len();
+        match bytes.find(src[pos..src.len()], "\r\n".bytes()) {
+            Some(rel) => { crlf = pos + rel; }
+            None => { return Err(Error.MalformedResponse); }
+        }
+        var sz: usize = 0usize;
+        match parseHexUsize(src[pos..crlf]) {
+            Some(v) => { sz = v; }
+            None => { return Err(Error.MalformedResponse); }
+        }
+        pos = crlf + 2usize;
+        if sz == 0usize { return Ok(out); }
+        if pos + sz + 2usize > src.len() { return Err(Error.MalformedResponse); }
+        for i in 0usize..sz { out.push(src[pos + i]); }
+        pos += sz + 2usize;
+    }
+    return Err(Error.MalformedResponse);
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("http utf8");
+}
+
+// Parses raw HTTP/1.1 wire bytes into a `Request` (decoding chunked bodies when signaled).
+pub func parseRequest(raw: in [u8]) -> Result!(Request, Error) {
+    var hdr_end: usize = 0usize;
+    var body_start: usize = 0usize;
+    match bytes.find(raw, "\r\n\r\n".bytes()) {
+        Some(idx) => { hdr_end = idx; body_start = idx + 4usize; }
+        None => { return Err(Error.MalformedRequest); }
+    }
+    if hdr_end > 65536usize { return Err(Error.HeaderTooLarge); }
+    let hdr_str = String.fromUtf8(raw[0usize..hdr_end]).orPanic("req hdr");
+    let lines = strings.splitLines(hdr_str);
+    if lines.len() == 0usize { return Err(Error.MalformedRequest); }
+    let req_parts = strings.split(lines[0usize], " ");
+    if req_parts.len() < 3usize { return Err(Error.MalformedRequest); }
+    let method = String.from(req_parts[0usize]);
+    let target = String.from(req_parts[1usize]);
+    let version = String.from(req_parts[2usize]);
+
+    var path = String.from(target);
+    var query = String.new();
+    let _ = strings.splitOnce(target, "?", func(a: in str, b: in str) {
+        path = String.from(a);
+        query = String.from(b);
+    });
+
+    var hdrs = headersNew();
+    for i in 1usize..lines.len() {
+        var hk = String.new();
+        var hv = String.new();
+        let ok = strings.splitOnce(lines[i], ":", func(a: in str, b: in str) {
+            hk = strings.trim(a);
+            hv = strings.trim(b);
+        });
+        if ok && hk.len() > 0usize { hdrs.add(hk, hv); }
+    }
+
+    var body = List.new!(u8)();
+    let raw_body_len = raw.len() - body_start;
+    match hdrs.get("Transfer-Encoding") {
+        Some(te) => {
+            if strings.contains(strings.toAsciiLower(te), "chunked") {
+                body = decodeChunked(raw[body_start..raw.len()])?;
+            } else {
+                for i in 0usize..raw_body_len { body.push(raw[body_start + i]); }
+            }
+        }
+        None => {
+            for i in 0usize..raw_body_len { body.push(raw[body_start + i]); }
+        }
+    }
+    return Ok(Request {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: hdrs,
+        body: body,
+        params: List.new!(Param)(),
+    });
+}
+
+// Parses raw HTTP/1.1 wire bytes into a `Response` (decoding chunked bodies when signaled).
+pub func parseResponse(raw: in [u8]) -> Result!(Response, Error) {
+    var hdr_end: usize = 0usize;
+    var body_start: usize = 0usize;
+    match bytes.find(raw, "\r\n\r\n".bytes()) {
+        Some(idx) => { hdr_end = idx; body_start = idx + 4usize; }
+        None => { return Err(Error.MalformedResponse); }
+    }
+    let hdr_str = String.fromUtf8(raw[0usize..hdr_end]).orPanic("resp hdr");
+    let lines = strings.splitLines(hdr_str);
+    if lines.len() == 0usize { return Err(Error.MalformedResponse); }
+    let st_parts = strings.split(lines[0usize], " ");
+    if st_parts.len() < 2usize { return Err(Error.MalformedResponse); }
+    var status: u16 = 0u16;
+    match parse.toU32(st_parts[1usize]) {
+        Ok(v) => { status = cast!(u16)(v); }
+        Err(_) => { return Err(Error.MalformedResponse); }
+    }
+
+    var hdrs = headersNew();
+    for i in 1usize..lines.len() {
+        var hk = String.new();
+        var hv = String.new();
+        let ok = strings.splitOnce(lines[i], ":", func(a: in str, b: in str) {
+            hk = strings.trim(a);
+            hv = strings.trim(b);
+        });
+        if ok && hk.len() > 0usize { hdrs.add(hk, hv); }
+    }
+
+    var body = List.new!(u8)();
+    match hdrs.get("Transfer-Encoding") {
+        Some(te) => {
+            if strings.contains(strings.toAsciiLower(te), "chunked") {
+                body = decodeChunked(raw[body_start..raw.len()])?;
+            } else {
+                for i in body_start..raw.len() { body.push(raw[i]); }
+            }
+        }
+        None => {
+            for i in body_start..raw.len() { body.push(raw[i]); }
+        }
+    }
+    return Ok(Response { status: status, headers: hdrs, body: body });
+}
+
+// =========================================================================
+// Router (supports exact paths and :param path segments)
+// =========================================================================
+
+struct Route {
+    method: String,
+    pattern: String,
+    handler: func(in Request, inout ResponseWriter),
+}
+
+// HTTP method and path router supporting exact segments and `:param` captures.
+pub struct Router {
+    routes: List!(Route),
+}
+
+// Creates an empty HTTP `Router`.
+pub func routerNew() -> Router {
+    return Router { routes: List.new!(Route)() };
+}
+
+// Registers handler `h` for HTTP `method` and `pattern` (e.g., `"/users/:id"`).
+pub func handle(self: inout Router, method: in str, pattern: in str, h: func(in Request, inout ResponseWriter)) {
+    self.routes.push(Route { method: String.from(method), pattern: String.from(pattern), handler: h });
+}
+
+// Registers a `GET` route handler for `pattern`.
+pub func get(self: inout Router, pattern: in str, h: func(in Request, inout ResponseWriter)) {
+    self.handle("GET", pattern, h);
+}
+
+// Registers a `POST` route handler for `pattern`.
+pub func post(self: inout Router, pattern: in str, h: func(in Request, inout ResponseWriter)) {
+    self.handle("POST", pattern, h);
+}
+
+// Registers a `PUT` route handler for `pattern`.
+pub func put(self: inout Router, pattern: in str, h: func(in Request, inout ResponseWriter)) {
+    self.handle("PUT", pattern, h);
+}
+
+// Registers a `DELETE` route handler for `pattern`.
+pub func delete(self: inout Router, pattern: in str, h: func(in Request, inout ResponseWriter)) {
+    self.handle("DELETE", pattern, h);
+}
+
+func matchRoute(pattern: in str, path: in str, out_params: inout List!(Param)) -> bool {
+    out_params.clear();
+    let psegs = strings.split(pattern, "/");
+    let tsegs = strings.split(path, "/");
+    if psegs.len() != tsegs.len() { return false; }
+    for i in 0usize..psegs.len() {
+        if strings.startsWith(psegs[i], ":") && psegs[i].len() > 1usize {
+            let key = sliceStr(psegs[i].bytes(), 1usize, psegs[i].len());
+            out_params.push(Param { key: key, value: String.from(tsegs[i]) });
+        } else if !strEq(psegs[i], tsegs[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Dispatches `req` to the first matching route (populating `req.params`), or writes `404 Not Found`.
+pub func serve(self: in Router, req: inout Request, w: inout ResponseWriter) {
+    for i in 0usize..self.routes.len() {
+        var matched = false;
+        var h_fn: Option!(func(in Request, inout ResponseWriter)) = None;
+        var params = List.new!(Param)();
+        self.routes.withRef(i, func(r: in Route) {
+            if ascii.equalIgnoreCase(r.method, req.method) && matchRoute(r.pattern, req.path, params) {
+                matched = true;
+                h_fn = Some(r.handler);
+            }
+        });
+        if matched {
+            req.params = params;
+            match h_fn {
+                Some(f) => { f(req, w); }
+                None => {}
+            }
+            return;
+        }
+    }
+    w.setStatus(404u16);
+    w.writeStr("Not Found");
+}
+
+// =========================================================================
+// Client & Server (timeout-safe)
+// =========================================================================
+
+// Timeout- and size-bounded HTTP/1.1 client configuration.
+pub struct Client {
+    // Socket read/write timeout in milliseconds.
+    pub timeout_ms: u64,
+    // Maximum allowed raw response size in bytes before returning `Error.BodyTooLarge`.
+    pub max_response_bytes: usize,
+}
+
+// Creates an HTTP `Client` with a 10s timeout and 16 MiB response cap.
+pub func clientNew() -> Client {
+    return Client { timeout_ms: 10000u64, max_response_bytes: 16777216usize };
+}
+
+func doRequestOn(self: in Client, conn: inout TcpStream, u: in url.Url, method: in str, body: in [u8]) -> Result!(Response, Error) {
+    let _ = conn.setTimeoutMs(self.timeout_ms);
+    var req = String.from(method);
+    req.push(' ');
+    if u.path.len() == 0usize { req.push('/'); } else { req.pushStr(u.path); }
+    if u.query.len() > 0usize { req.push('?'); req.pushStr(u.query); }
+    req.pushStr(" HTTP/1.1\r\nHost: ");
+    req.pushStr(u.host);
+    req.pushStr("\r\nContent-Length: ");
+    req.pushStr(fmt.u64Str(cast!(u64)(body.len())));
+    req.pushStr("\r\nConnection: close\r\n\r\n");
+    match conn.writeAll(req.bytes()) {
+        Ok(_) => {}
+        Err(e) => { return Err(Error.IoError(e)); }
+    }
+    if body.len() > 0usize {
+        match conn.writeAll(body) {
+            Ok(_) => {}
+            Err(e) => { return Err(Error.IoError(e)); }
+        }
+    }
+    var raw = List.new!(u8)();
+    var chunk: [4096]u8 = [0u8; 4096];
+    while true {
+        match conn.read(chunk) {
+            Ok(n) => {
+                if n == 0usize { break; }
+                if raw.len() + n > self.max_response_bytes { return Err(Error.BodyTooLarge); }
+                for i in 0usize..n { raw.push(chunk[i]); }
+            }
+            Err(e) => { return Err(Error.IoError(e)); }
+        }
+    }
+    return parseResponse(raw);
+}
+
+// Sends an HTTP/1.1 request with `method`, `url_str`, and `body`, returning the parsed `Response`.
+pub func doRequest(self: in Client, method: in str, url_str: in str, body: in [u8]) -> Result!(Response, Error) {
+    var u = url.Url {
+        scheme: String.new(), host: String.new(), port: String.new(),
+        path: String.new(), query: String.new(), fragment: String.new(),
+    };
+    match url.parse(url_str) {
+        Ok(parsed) => { u = parsed; }
+        Err(e) => { return Err(Error.InvalidUrl(e)); }
+    }
+    var port: u16 = 80u16;
+    if u.port.len() > 0usize {
+        match parse.toU32(u.port) {
+            Ok(p) => { port = cast!(u16)(p); }
+            Err(_) => { return Err(Error.InvalidUrl(String.from("invalid port"))); }
+        }
+    }
+    match net.tcpConnect(u.host, port) {
+        Ok(s) => {
+            var conn = s;
+            return doRequestOn(self, conn, u, method, body);
+        }
+        Err(e) => { return Err(Error.IoError(e)); }
+    }
+}
+
+// Timeout- and size-bounded HTTP/1.1 server configuration.
+pub struct Server {
+    // Per-connection read timeout in milliseconds.
+    pub read_timeout_ms: u64,
+    // Maximum allowed request header block size in bytes.
+    pub max_header_bytes: usize,
+    // Maximum allowed request body size in bytes.
+    pub max_body_bytes: usize,
+}
+
+// Creates an HTTP `Server` with a 5s read timeout, 64 KiB header cap, and 4 MiB body cap.
+pub func serverNew() -> Server {
+    return Server {
+        read_timeout_ms: 5000u64,
+        max_header_bytes: 65536usize,
+        max_body_bytes: 4194304usize,
+    };
+}
+
+func formatResponseWire(resp: in Response) -> List!(u8) {
+    var hdr = String.from("HTTP/1.1 ");
+    hdr.pushStr(fmt.u64Str(cast!(u64)(resp.status)));
+    hdr.push(' ');
+    hdr.pushStr(statusText(resp.status));
+    hdr.pushStr("\r\nContent-Length: ");
+    hdr.pushStr(fmt.u64Str(cast!(u64)(resp.body.len())));
+    hdr.pushStr("\r\nConnection: close\r\n");
+    for i in 0usize..resp.headers.items.len() {
+        resp.headers.items.withRef(i, func(h: in Header) {
+            if !ascii.equalIgnoreCase(h.name, "Content-Length") {
+                hdr.pushStr(h.name);
+                hdr.pushStr(": ");
+                hdr.pushStr(h.value);
+                hdr.pushStr("\r\n");
+            }
+        });
+    }
+    hdr.pushStr("\r\n");
+    var out = List.withCap!(u8)(hdr.len() + resp.body.len());
+    appendStrBytes(out, hdr.bytes());
+    for i in 0usize..resp.body.len() { out.push(resp.body[i]); }
+    return out;
+}
+
+func appendStrBytes(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() { dst.push(bs[i]); }
+}
+
+// Reads a single HTTP/1.1 request from `stream`, dispatches it through `router`, and writes the response.
+pub func serveOne(self: in Server, stream: inout TcpStream, router: in Router) -> Result!(void, Error) {
+    let _ = stream.setTimeoutMs(self.read_timeout_ms);
+    var raw = List.new!(u8)();
+    var chunk: [4096]u8 = [0u8; 4096];
+    var hdr_end_opt: Option!(usize) = None;
+    var expected_body: usize = 0usize;
+    while true {
+        match stream.read(chunk) {
+            Ok(n) => {
+                if n == 0usize { break; }
+                for i in 0usize..n { raw.push(chunk[i]); }
+                if hdr_end_opt.isNone() {
+                    if raw.len() > self.max_header_bytes { return Err(Error.HeaderTooLarge); }
+                    match bytes.find(raw, "\r\n\r\n".bytes()) {
+                        Some(idx) => {
+                            hdr_end_opt = Some(idx);
+                            // Check Content-Length
+                            match parseRequest(raw[0usize..(idx + 4usize)]) {
+                                Ok(r) => {
+                                    match r.headers.get("Content-Length") {
+                                        Some(cl) => {
+                                            match parse.toU64(cl) {
+                                                Ok(v) => { expected_body = cast!(usize)(v); }
+                                                Err(_) => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            if expected_body > self.max_body_bytes { return Err(Error.BodyTooLarge); }
+                        }
+                        None => {}
+                    }
+                }
+                match hdr_end_opt {
+                    Some(he) => {
+                        if raw.len() >= he + 4usize + expected_body { break; }
+                    }
+                    None => {}
+                }
+            }
+            Err(e) => { return Err(Error.IoError(e)); }
+        }
+    }
+    var req = parseRequest(raw)?;
+    var rw = responseWriterNew();
+    router.serve(req, rw);
+    let resp = rw.intoResponse();
+    let wire = formatResponseWire(resp);
+    match stream.writeAll(wire) {
+        Ok(_) => { return Ok(()); }
+        Err(e) => { return Err(Error.IoError(e)); }
+    }
+}
+
+// Accepts and serves connections on `listener` until `ctx` is cancelled.
+pub func serveWithContext(self: in Server, listener: inout TcpListener, router: in Router, ctx: in Context) -> Result!(void, Error) {
+    let _ = listener.setTimeoutMs(100u64);
+    while !ctx.isCancelled() {
+        match listener.accept() {
+            Ok(conn) => {
+                var c = conn;
+                let _ = self.serveOne(c, router);
+                c.close();
+            }
+            Err(_) => {}
+        }
+    }
+    return Ok(());
+}

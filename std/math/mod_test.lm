@@ -1,0 +1,220 @@
+// Unit tests for std.math (constants, IEEE-754 bits, special values, rounding, FMA, trig, hyperbolic, log/exp/pow).
+
+import std.testing.assert;
+
+@test
+func test_constants_and_bit_conversions() {
+    assert.approxEq(PI, 3.141592653589793, 1e-15, "PI");
+    assert.approxEq(TAU, 2.0 * PI, 1e-15, "TAU == 2*PI");
+    assert.approxEq(E, 2.718281828459045, 1e-15, "E");
+
+    assert.isTrue(toBits(0.0) == 0x0000000000000000u64, "toBits(+0.0)");
+    assert.isTrue(toBits(-0.0) == 0x8000000000000000u64, "toBits(-0.0)");
+    assert.isTrue(toBits(1.0) == 0x3FF0000000000000u64, "toBits(1.0)");
+    assert.isTrue(fromBits(0x3FF0000000000000u64) == 1.0, "fromBits(1.0)");
+    assert.isTrue(toBits(fromBits(0xC004000000000000u64)) == 0xC004000000000000u64, "f64 bits roundtrip");
+
+    assert.isTrue(toBits32(0.0f32) == 0x00000000u32, "toBits32(+0.0)");
+    assert.isTrue(toBits32(-0.0f32) == 0x80000000u32, "toBits32(-0.0)");
+    assert.isTrue(toBits32(1.0f32) == 0x3F800000u32, "toBits32(1.0)");
+    assert.isTrue(fromBits32(0x3F800000u32) == 1.0f32, "fromBits32(1.0)");
+    assert.isTrue(toBits32(fromBits32(0xC0200000u32)) == 0xC0200000u32, "f32 bits roundtrip (-2.5)");
+}
+
+@test
+func test_special_values_classification() {
+    let p_inf = inf();
+    let n_inf = negInf();
+    let q_nan = nan();
+
+    assert.isTrue(isInf(p_inf), "isInf(+Inf)");
+    assert.isTrue(isInf(n_inf), "isInf(-Inf)");
+    assert.isTrue(p_inf > 0.0, "+Inf > 0");
+    assert.isTrue(n_inf < 0.0, "-Inf < 0");
+    assert.isFalse(isInf(0.0), "0 not inf");
+    assert.isFalse(isInf(q_nan), "NaN not inf");
+
+    assert.isTrue(isNaN(q_nan), "isNaN(nan())");
+    assert.isFalse(isNaN(0.0), "0 not NaN");
+    assert.isFalse(isNaN(p_inf), "+Inf not NaN");
+    assert.isFalse(isNaN(n_inf), "-Inf not NaN");
+
+    assert.isTrue(isFinite(0.0), "0 finite");
+    assert.isTrue(isFinite(-0.0), "-0 finite");
+    assert.isTrue(isFinite(1e308), "1e308 finite");
+    assert.isFalse(isFinite(p_inf), "+Inf not finite");
+    assert.isFalse(isFinite(n_inf), "-Inf not finite");
+    assert.isFalse(isFinite(q_nan), "NaN not finite");
+}
+
+@test
+func test_abs_copysign_and_rounding() {
+    assert.isTrue(abs(-4.5) == 4.5, "abs(-4.5)");
+    assert.isTrue(abs(4.5) == 4.5, "abs(4.5)");
+    assert.isTrue(toBits(abs(-0.0)) == 0u64, "abs(-0.0) clears sign bit");
+    assert.isTrue(abs(negInf()) == inf(), "abs(-Inf) == +Inf");
+    assert.isTrue(isNaN(abs(nan())), "abs(NaN) is NaN");
+
+    assert.isTrue(copySign(3.5, -1.0) == -3.5, "copySign(3.5, -1)");
+    assert.isTrue(copySign(-3.5, 1.0) == 3.5, "copySign(-3.5, 1)");
+    assert.isTrue(toBits(copySign(0.0, -1.0)) == 0x8000000000000000u64, "copySign(0.0, -1) == -0.0");
+
+    assert.isTrue(floorF64(2.9) == 2.0, "floor(2.9)");
+    assert.isTrue(floorF64(-2.1) == -3.0, "floor(-2.1)");
+    assert.isTrue(ceilF64(2.1) == 3.0, "ceil(2.1)");
+    assert.isTrue(ceilF64(-2.9) == -2.0, "ceil(-2.9)");
+    assert.isTrue(truncF64(2.9) == 2.0, "trunc(2.9)");
+    assert.isTrue(truncF64(-2.9) == -2.0, "trunc(-2.9)");
+
+    // Halfway away from zero
+    assert.isTrue(roundF64(2.5) == 3.0, "round(2.5) == 3");
+    assert.isTrue(roundF64(3.5) == 4.0, "round(3.5) == 4");
+    assert.isTrue(roundF64(-2.5) == -3.0, "round(-2.5) == -3");
+    // Ties to even (default IEEE-754 rounding mode)
+    assert.isTrue(roundEven(2.5) == 2.0, "roundEven(2.5) == 2");
+    assert.isTrue(roundEven(3.5) == 4.0, "roundEven(3.5) == 4");
+    assert.isTrue(roundEven(-2.5) == -2.0, "roundEven(-2.5) == -2");
+    assert.isTrue(roundEven(-3.5) == -4.0, "roundEven(-3.5) == -4");
+}
+
+@test
+func test_remainder_fma_minmax_clamp_hypot_lerp() {
+    assert.approxEq(modF64(5.5, 2.0), 1.5, 1e-12, "fmod(5.5, 2)");
+    assert.approxEq(modF64(-5.5, 2.0), -1.5, 1e-12, "fmod(-5.5, 2)");
+    assert.isTrue(isNaN(modF64(5.0, 0.0)), "fmod(5, 0) is NaN");
+
+    assert.approxEq(remainderF64(5.5, 2.0), -0.5, 1e-12, "remainder(5.5, 2)");
+    assert.approxEq(remainderF64(5.0, 2.0), 1.0, 1e-12, "remainder(5, 2) ties to even (n=2)");
+    assert.approxEq(remainderF64(7.0, 2.0), -1.0, 1e-12, "remainder(7, 2) ties to even (n=4)");
+    assert.isTrue(isNaN(remainderF64(5.0, 0.0)), "remainder(5, 0) is NaN");
+
+    assert.isTrue(mulAdd(2.0, 3.0, 4.0) == 10.0, "mulAdd(2, 3, 4)");
+    assert.isTrue(mulAdd(-2.5, 4.0, 10.0) == 0.0, "mulAdd(-2.5, 4, 10)");
+
+    // minF64 / maxF64 including NaN behavior
+    assert.isTrue(minF64(2.0, 5.0) == 2.0, "min(2, 5)");
+    assert.isTrue(minF64(5.0, 2.0) == 2.0, "min(5, 2)");
+    assert.isTrue(minF64(nan(), 3.0) == 3.0, "min(NaN, 3) == 3");
+    assert.isTrue(minF64(3.0, nan()) == 3.0, "min(3, NaN) == 3");
+    assert.isTrue(isNaN(minF64(nan(), nan())), "min(NaN, NaN) is NaN");
+
+    assert.isTrue(maxF64(2.0, 5.0) == 5.0, "max(2, 5)");
+    assert.isTrue(maxF64(5.0, 2.0) == 5.0, "max(5, 2)");
+    assert.isTrue(maxF64(nan(), 3.0) == 3.0, "max(NaN, 3) == 3");
+    assert.isTrue(maxF64(3.0, nan()) == 3.0, "max(3, NaN) == 3");
+    assert.isTrue(isNaN(maxF64(nan(), nan())), "max(NaN, NaN) is NaN");
+
+    assert.isTrue(clampF64(-5.0, 0.0, 10.0) == 0.0, "clamp below");
+    assert.isTrue(clampF64(5.0, 0.0, 10.0) == 5.0, "clamp inside");
+    assert.isTrue(clampF64(15.0, 0.0, 10.0) == 10.0, "clamp above");
+
+    // hypot avoids intermediate overflow
+    assert.approxEq(hypotF64(3.0, 4.0), 5.0, 1e-12, "hypot(3, 4)");
+    assert.isTrue(isFinite(hypotF64(1e200, 1e200)), "hypot(1e200, 1e200) does not overflow");
+    assert.isTrue(isInf(hypotF64(inf(), nan())), "hypot(+Inf, NaN) == +Inf");
+
+    assert.isTrue(lerp(10.0, 20.0, 0.0) == 10.0, "lerp t=0");
+    assert.isTrue(lerp(10.0, 20.0, 0.5) == 15.0, "lerp t=0.5");
+    assert.isTrue(lerp(10.0, 20.0, 1.0) == 20.0, "lerp t=1");
+    assert.isTrue(lerp(10.0, 20.0, 2.0) == 30.0, "lerp extrapolation");
+}
+
+@test
+func test_is_close_and_next_up_down() {
+    assert.isTrue(isClose(1.0, 1.0, 0.0, 0.0), "exact equal");
+    assert.isTrue(isClose(1000.0, 1000.001, 1e-5, 0.0), "within rel_tol");
+    assert.isFalse(isClose(1000.0, 1001.0, 1e-5, 0.0), "outside rel_tol");
+    assert.isTrue(isClose(0.0, 1e-10, 0.0, 1e-9), "within abs_tol");
+    assert.isFalse(isClose(0.0, 1e-8, 0.0, 1e-9), "outside abs_tol");
+    assert.isTrue(isClose(inf(), inf(), 1e-9, 1e-9), "+Inf close to +Inf");
+    assert.isFalse(isClose(inf(), negInf(), 1e-9, 1e-9), "+Inf not close to -Inf");
+    assert.isFalse(isClose(inf(), 1.0, 1e-9, 1e-9), "+Inf not close to finite");
+    assert.isFalse(isClose(nan(), nan(), 1e-9, 1e-9), "NaN not close to NaN");
+
+    let u0 = nextUp(0.0);
+    assert.isTrue(toBits(u0) == 1u64, "nextUp(0.0) is min positive subnormal");
+    let d0 = nextDown(0.0);
+    assert.isTrue(toBits(d0) == 0x8000000000000001u64, "nextDown(0.0) is max negative subnormal");
+    assert.isTrue(nextDown(nextUp(1.0)) == 1.0, "nextDown(nextUp(1.0)) == 1.0");
+    assert.isTrue(nextUp(1.0) > 1.0, "nextUp(1.0) > 1.0");
+    assert.isTrue(nextDown(1.0) < 1.0, "nextDown(1.0) < 1.0");
+    assert.isTrue(nextUp(inf()) == inf(), "nextUp(+Inf) == +Inf");
+    assert.isTrue(nextDown(negInf()) == negInf(), "nextDown(-Inf) == -Inf");
+    assert.isTrue(isNaN(nextUp(nan())), "nextUp(NaN) is NaN");
+    assert.isTrue(isNaN(nextDown(nan())), "nextDown(NaN) is NaN");
+}
+
+@test
+func test_trig_and_hyperbolic() {
+    assert.approxEq(sinF64(0.0), 0.0, 1e-15, "sin(0)");
+    assert.approxEq(sinF64(PI / 6.0), 0.5, 1e-12, "sin(pi/6)");
+    assert.approxEq(sinF64(PI / 2.0), 1.0, 1e-15, "sin(pi/2)");
+    assert.approxEq(sinF64(PI), 0.0, 1e-12, "sin(pi)");
+
+    assert.approxEq(cosF64(0.0), 1.0, 1e-15, "cos(0)");
+    assert.approxEq(cosF64(PI / 3.0), 0.5, 1e-12, "cos(pi/3)");
+    assert.approxEq(cosF64(PI / 2.0), 0.0, 1e-12, "cos(pi/2)");
+    assert.approxEq(cosF64(PI), -1.0, 1e-15, "cos(pi)");
+
+    assert.approxEq(tanF64(0.0), 0.0, 1e-15, "tan(0)");
+    assert.approxEq(tanF64(PI / 4.0), 1.0, 1e-12, "tan(pi/4)");
+
+    assert.approxEq(asinF64(0.0), 0.0, 1e-15, "asin(0)");
+    assert.approxEq(asinF64(1.0), PI / 2.0, 1e-15, "asin(1)");
+    assert.approxEq(asinF64(-1.0), -PI / 2.0, 1e-15, "asin(-1)");
+    assert.isTrue(isNaN(asinF64(1.5)), "asin(1.5) is NaN");
+
+    assert.approxEq(acosF64(1.0), 0.0, 1e-15, "acos(1)");
+    assert.approxEq(acosF64(0.0), PI / 2.0, 1e-15, "acos(0)");
+    assert.approxEq(acosF64(-1.0), PI, 1e-15, "acos(-1)");
+    assert.isTrue(isNaN(acosF64(-1.5)), "acos(-1.5) is NaN");
+
+    assert.approxEq(atanF64(0.0), 0.0, 1e-15, "atan(0)");
+    assert.approxEq(atanF64(1.0), PI / 4.0, 1e-15, "atan(1)");
+    assert.approxEq(atan2F64(1.0, 1.0), PI / 4.0, 1e-15, "atan2 Q1");
+    assert.approxEq(atan2F64(1.0, -1.0), 3.0 * PI / 4.0, 1e-15, "atan2 Q2");
+    assert.approxEq(atan2F64(-1.0, -1.0), -3.0 * PI / 4.0, 1e-15, "atan2 Q3");
+    assert.approxEq(atan2F64(-1.0, 1.0), -PI / 4.0, 1e-15, "atan2 Q4");
+
+    // Hyperbolic functions and identity cosh^2(x) - sinh^2(x) == 1
+    assert.approxEq(sinhF64(0.0), 0.0, 1e-15, "sinh(0)");
+    assert.approxEq(coshF64(0.0), 1.0, 1e-15, "cosh(0)");
+    assert.approxEq(tanhF64(0.0), 0.0, 1e-15, "tanh(0)");
+    let s = sinhF64(1.5);
+    let c = coshF64(1.5);
+    assert.approxEq(c * c - s * s, 1.0, 1e-12, "cosh^2 - sinh^2 == 1");
+    assert.approxEq(tanhF64(1.5), s / c, 1e-12, "tanh == sinh / cosh");
+    assert.approxEq(tanhF64(100.0), 1.0, 1e-12, "tanh(100) -> 1");
+}
+
+@test
+func test_sqrt_exp_log_pow() {
+    assert.isTrue(sqrtF64(0.0) == 0.0, "sqrt(0)");
+    assert.isTrue(sqrtF64(9.0) == 3.0, "sqrt(9)");
+    assert.approxEq(sqrtF64(2.0), 1.4142135623730951, 1e-15, "sqrt(2)");
+    assert.isTrue(isNaN(sqrtF64(-1.0)), "sqrt(-1) is NaN");
+    assert.isTrue(sqrtF64(inf()) == inf(), "sqrt(+Inf) == +Inf");
+
+    assert.approxEq(expF64(0.0), 1.0, 1e-15, "exp(0)");
+    assert.approxEq(expF64(1.0), E, 1e-14, "exp(1) == E");
+    assert.approxEq(logF64(E), 1.0, 1e-14, "log(E) == 1");
+    assert.approxEq(logF64(expF64(3.25)), 3.25, 1e-12, "log(exp(x)) == x");
+    assert.isTrue(logF64(0.0) == negInf(), "log(0) == -Inf");
+    assert.isTrue(isNaN(logF64(-1.0)), "log(-1) is NaN");
+
+    assert.approxEq(log2F64(1.0), 0.0, 1e-15, "log2(1)");
+    assert.approxEq(log2F64(1024.0), 10.0, 1e-12, "log2(1024)");
+    assert.isTrue(log2F64(0.0) == negInf(), "log2(0) == -Inf");
+    assert.isTrue(isNaN(log2F64(-2.0)), "log2(-2) is NaN");
+
+    assert.approxEq(log10F64(1.0), 0.0, 1e-15, "log10(1)");
+    assert.approxEq(log10F64(1000.0), 3.0, 1e-12, "log10(1000)");
+    assert.isTrue(log10F64(0.0) == negInf(), "log10(0) == -Inf");
+    assert.isTrue(isNaN(log10F64(-10.0)), "log10(-10) is NaN");
+
+    assert.approxEq(powF64(2.0, 10.0), 1024.0, 1e-12, "2^10");
+    assert.approxEq(powF64(9.0, 0.5), 3.0, 1e-12, "9^0.5");
+    assert.isTrue(powF64(0.0, 0.0) == 1.0, "0^0 == 1");
+    assert.isTrue(powF64(-2.0, 3.0) == -8.0, "(-2)^3 == -8");
+    assert.isTrue(isNaN(powF64(-2.0, 0.5)), "(-2)^0.5 is NaN");
+}

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: C-ABI
+struct NotC { x: i32 }
+export "C" func bad(s: NotC) -> i32 { return s.x; }
+func main() {}

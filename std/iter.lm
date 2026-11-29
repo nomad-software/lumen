@@ -1,0 +1,688 @@
+// Pull-based owned iterators, generators, lazy adapters, and consumers.
+// Defines the `PullIter`, `ExactSizeIter`, and `DoubleEndedIter` interfaces along with
+// common sources, adapters, and collection consumers.
+
+import std.mem;
+import std.mem.{Clone};
+import std.utf8;
+
+// Core pull-based iterator interface yielding owned items of type `T`.
+pub interface PullIter!(T) {
+    // Advances the iterator and returns the next element, or `None` when exhausted.
+    func next(self: inout Self) -> Option!(T);
+}
+
+// Iterator interface for pull iterators that know their exact remaining length.
+pub interface ExactSizeIter!(T) {
+    // Advances the iterator and returns the next element, or `None` when exhausted.
+    func next(self: inout Self) -> Option!(T);
+    // Returns the exact number of elements remaining in the iterator.
+    func len(self: in Self) -> usize;
+}
+
+// Iterator interface for pull iterators that can yield elements from both ends.
+pub interface DoubleEndedIter!(T) {
+    // Advances from the front and returns the next element, or `None` when exhausted.
+    func next(self: inout Self) -> Option!(T);
+    // Advances from the back and returns the last remaining element, or `None` when exhausted.
+    func nextBack(self: inout Self) -> Option!(T);
+}
+
+// =========================================================================
+// Generators
+// =========================================================================
+
+// Double-ended exact-size iterator over a half-open integer arithmetic progression `[start, end)`.
+pub struct RangeIter {
+    cur: i64,
+    end: i64,
+    step: i64,
+}
+
+// Creates a `RangeIter` yielding `start, start + 1, ..., end - 1` (empty if `start >= end`).
+pub func range(start: i64, end: i64) -> RangeIter {
+    return RangeIter { cur: start, end: end, step: 1i64 };
+}
+
+// Creates a `RangeIter` from `start` toward `end` (exclusive) advancing by `step`.
+// Supports both positive and negative steps. Panics if `step == 0`.
+pub func rangeStep(start: i64, end: i64, step: i64) -> RangeIter {
+    if step == 0i64 { panic("iter.rangeStep: step must be non-zero"); }
+    return RangeIter { cur: start, end: end, step: step };
+}
+
+// Yields the next integer from the front of the range, or `None` if exhausted.
+pub func next(self: inout RangeIter) -> Option!(i64) {
+    if self.step > 0i64 {
+        if self.cur >= self.end { return None; }
+        let v = self.cur;
+        self.cur += self.step;
+        return Some(v);
+    } else {
+        if self.cur <= self.end { return None; }
+        let v = self.cur;
+        self.cur += self.step;
+        return Some(v);
+    }
+}
+
+// Returns the exact number of integers remaining in `self`.
+pub func len(self: in RangeIter) -> usize {
+    if self.step > 0i64 {
+        if self.cur >= self.end { return 0usize; }
+        let diff = cast!(u64)(self.end - self.cur);
+        let st = cast!(u64)(self.step);
+        return cast!(usize)((diff + st - 1u64) / st);
+    } else {
+        if self.cur <= self.end { return 0usize; }
+        let diff = cast!(u64)(self.cur - self.end);
+        let st = cast!(u64)(-self.step);
+        return cast!(usize)((diff + st - 1u64) / st);
+    }
+}
+
+// Yields the last remaining integer from the back of the range, or `None` if exhausted.
+pub func nextBack(self: inout RangeIter) -> Option!(i64) {
+    let rem = self.len();
+    if rem == 0usize { return None; }
+    let idx = cast!(i64)(rem - 1usize);
+    let v = self.cur + idx * self.step;
+    self.end = v;
+    return Some(v);
+}
+
+impl PullIter!(i64) for RangeIter;
+impl ExactSizeIter!(i64) for RangeIter;
+impl DoubleEndedIter!(i64) for RangeIter;
+
+// Infinite iterator that endlessly yields clones of a stored value.
+pub struct RepeatIter!(T: Clone) {
+    val: T,
+}
+
+// Creates an infinite `RepeatIter` yielding clones of `val` on every call to `next`.
+pub func repeat!(T: Clone)(val: own T) -> RepeatIter!(T) {
+    return RepeatIter!(T) { val: val };
+}
+
+// Returns `Some(val.clone())` without ever terminating.
+pub func next!(T: Clone)(self: inout RepeatIter!(T)) -> Option!(T) {
+    return Some(self.val.clone());
+}
+
+impl!(T: Clone) PullIter!(T) for RepeatIter!(T);
+
+// Finite exact-size iterator that yields clones of a value a fixed number of times.
+pub struct RepeatNIter!(T: Clone) {
+    val: T,
+    rem: usize,
+}
+
+// Creates a `RepeatNIter` yielding `n` clones of `val`.
+pub func repeatN!(T: Clone)(val: own T, n: usize) -> RepeatNIter!(T) {
+    return RepeatNIter!(T) { val: val, rem: n };
+}
+
+// Yields the next clone if repetitions remain, or `None` when exhausted.
+pub func next!(T: Clone)(self: inout RepeatNIter!(T)) -> Option!(T) {
+    if self.rem == 0usize { return None; }
+    self.rem -= 1usize;
+    return Some(self.val.clone());
+}
+
+// Returns the number of repetitions remaining.
+pub func len!(T: Clone)(self: in RepeatNIter!(T)) -> usize {
+    return self.rem;
+}
+
+impl!(T: Clone) PullIter!(T) for RepeatNIter!(T);
+impl!(T: Clone) ExactSizeIter!(T) for RepeatNIter!(T);
+
+// Double-ended exact-size iterator that yields a single owned value once.
+pub struct OnceIter!(T) {
+    item: Option!(T),
+}
+
+// Creates a `OnceIter` that yields `val` once and then returns `None`.
+pub func once!(T)(val: own T) -> OnceIter!(T) {
+    return OnceIter!(T) { item: Some(val) };
+}
+
+// Takes and returns the stored value on the first call, or `None` thereafter.
+pub func next!(T)(self: inout OnceIter!(T)) -> Option!(T) {
+    var empty_opt: Option!(T) = None;
+    return mem.replace!(Option!(T))(self.item, empty_opt);
+}
+
+// Returns `1` if the item has not yet been yielded, or `0` once consumed.
+pub func len!(T)(self: in OnceIter!(T)) -> usize {
+    if self.item.isSome() { return 1usize; }
+    return 0usize;
+}
+
+// Takes and returns the stored value from the back (equivalent to `next`).
+pub func nextBack!(T)(self: inout OnceIter!(T)) -> Option!(T) {
+    return self.next();
+}
+
+impl!(T) PullIter!(T) for OnceIter!(T);
+impl!(T) ExactSizeIter!(T) for OnceIter!(T);
+impl!(T) DoubleEndedIter!(T) for OnceIter!(T);
+
+// Double-ended exact-size iterator that immediately yields `None`.
+pub struct EmptyIter!(T) {
+    _unused: u8,
+}
+
+// Creates an `EmptyIter` that yields no elements.
+pub func empty!(T)() -> EmptyIter!(T) {
+    return EmptyIter!(T) { _unused: 0u8 };
+}
+
+// Always returns `None`.
+pub func next!(T)(self: inout EmptyIter!(T)) -> Option!(T) { return None; }
+// Always returns `0`.
+pub func len!(T)(self: in EmptyIter!(T)) -> usize { return 0usize; }
+// Always returns `None`.
+pub func nextBack!(T)(self: inout EmptyIter!(T)) -> Option!(T) { return None; }
+
+impl!(T) PullIter!(T) for EmptyIter!(T);
+impl!(T) ExactSizeIter!(T) for EmptyIter!(T);
+impl!(T) DoubleEndedIter!(T) for EmptyIter!(T);
+
+// =========================================================================
+// Owned Sources
+// =========================================================================
+
+// Owning double-ended exact-size iterator that moves elements out of a `List!(T)`.
+pub struct ListIntoIter!(T) {
+    items: List!(Option!(T)),
+    front: usize,
+    back: usize,
+}
+
+// Consumes `self` and returns a `ListIntoIter` yielding its elements by value in order.
+pub func intoIter!(T)(self: own List!(T)) -> ListIntoIter!(T) {
+    var src = self;
+    let n = src.len();
+    var slots = List.withCap!(Option!(T))(n);
+    // Move elements in order by reversing pops or taking
+    // Pop from end into temp then push in reverse for O(n)
+    var rev = List.withCap!(T)(n);
+    while src.len() > 0usize {
+        match src.pop() {
+            Some(v) => { rev.push(v); }
+            None => {}
+        }
+    }
+    while rev.len() > 0usize {
+        match rev.pop() {
+            Some(v) => { slots.push(Some(v)); }
+            None => {}
+        }
+    }
+    return ListIntoIter!(T) { items: slots, front: 0usize, back: n };
+}
+
+// Moves and returns the next element from the front, or `None` when empty.
+pub func next!(T)(self: inout ListIntoIter!(T)) -> Option!(T) {
+    if self.front >= self.back { return None; }
+    let idx = self.front;
+    self.front += 1usize;
+    return self.items.replace(idx, None);
+}
+
+// Moves and returns the next element from the back, or `None` when empty.
+pub func nextBack!(T)(self: inout ListIntoIter!(T)) -> Option!(T) {
+    if self.front >= self.back { return None; }
+    self.back -= 1usize;
+    return self.items.replace(self.back, None);
+}
+
+// Returns the number of elements not yet yielded.
+pub func len!(T)(self: in ListIntoIter!(T)) -> usize {
+    return self.back - self.front;
+}
+
+impl!(T) PullIter!(T) for ListIntoIter!(T);
+impl!(T) ExactSizeIter!(T) for ListIntoIter!(T);
+impl!(T) DoubleEndedIter!(T) for ListIntoIter!(T);
+
+// Owning double-ended exact-size iterator over the raw UTF-8 bytes of a string.
+pub struct StrBytesIter {
+    data: List!(u8),
+    front: usize,
+    back: usize,
+}
+
+func copyBytesToList(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() {
+        out.push(bs[i]);
+    }
+    return out;
+}
+
+// Copies the bytes of `s` into an owned `StrBytesIter`.
+pub func strBytes(s: in str) -> StrBytesIter {
+    let data = copyBytesToList(s.bytes());
+    let n = data.len();
+    return StrBytesIter { data: data, front: 0usize, back: n };
+}
+
+// Returns the next byte from the front, or `None` when exhausted.
+pub func next(self: inout StrBytesIter) -> Option!(u8) {
+    if self.front >= self.back { return None; }
+    let b = self.data[self.front];
+    self.front += 1usize;
+    return Some(b);
+}
+
+// Returns the next byte from the back, or `None` when exhausted.
+pub func nextBack(self: inout StrBytesIter) -> Option!(u8) {
+    if self.front >= self.back { return None; }
+    self.back -= 1usize;
+    return Some(self.data[self.back]);
+}
+
+// Returns the number of bytes remaining.
+pub func len(self: in StrBytesIter) -> usize {
+    return self.back - self.front;
+}
+
+impl PullIter!(u8) for StrBytesIter;
+impl ExactSizeIter!(u8) for StrBytesIter;
+impl DoubleEndedIter!(u8) for StrBytesIter;
+
+// Owning double-ended iterator over the decoded Unicode scalar values (`char`) of a UTF-8 string.
+pub struct StrCharsIter {
+    data: List!(u8),
+    pos: usize,
+    end: usize,
+}
+
+// Copies the UTF-8 bytes of `s` into an owned `StrCharsIter` yielding `char` values.
+pub func strChars(s: in str) -> StrCharsIter {
+    let data = copyBytesToList(s.bytes());
+    let n = data.len();
+    return StrCharsIter { data: data, pos: 0usize, end: n };
+}
+
+func decodeAt(bs: in [u8], pos: usize, end: usize) -> (char, usize) {
+    return utf8.decodeChar(bs[pos..end]);
+}
+
+func decodeLastAt(bs: in [u8], pos: usize, end: usize) -> (char, usize) {
+    return utf8.decodeLastChar(bs[pos..end]);
+}
+
+// Decodes and returns the next `char` from the front, or `None` when exhausted.
+pub func next(self: inout StrCharsIter) -> Option!(char) {
+    if self.pos >= self.end { return None; }
+    let (ch, n) = decodeAt(self.data, self.pos, self.end);
+    self.pos += n;
+    return Some(ch);
+}
+
+// Decodes and returns the next `char` from the back, or `None` when exhausted.
+pub func nextBack(self: inout StrCharsIter) -> Option!(char) {
+    if self.pos >= self.end { return None; }
+    let (ch, n) = decodeLastAt(self.data, self.pos, self.end);
+    self.end -= n;
+    return Some(ch);
+}
+
+impl PullIter!(char) for StrCharsIter;
+impl DoubleEndedIter!(char) for StrCharsIter;
+
+// =========================================================================
+// Lazy Adapters
+// =========================================================================
+
+// Lazy adapter that yields at most `n` elements from an inner iterator.
+pub struct TakeIter!(T, I: PullIter!(T)) {
+    inner: I,
+    rem: usize,
+}
+
+// Wraps `self` in a `TakeIter` yielding at most `n` elements.
+pub func take!(T, I: PullIter!(T))(self: own I, n: usize) -> TakeIter!(T, I) {
+    return TakeIter!(T, I) { inner: self, rem: n };
+}
+
+// Yields the next element while the remaining count is non-zero, or `None`.
+pub func next!(T, I: PullIter!(T))(self: inout TakeIter!(T, I)) -> Option!(T) {
+    if self.rem == 0usize { return None; }
+    self.rem -= 1usize;
+    return self.inner.next();
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for TakeIter!(T, I);
+
+// Lazy adapter that yields elements while a predicate holds, then stops permanently.
+pub struct TakeWhileIter!(T, I: PullIter!(T)) {
+    inner: I,
+    pred: func(in T) -> bool,
+    done: bool,
+}
+
+// Wraps `self` in a `TakeWhileIter` yielding elements until `pred` returns `false`.
+pub func takeWhile!(T, I: PullIter!(T))(self: own I, pred: func(in T) -> bool) -> TakeWhileIter!(T, I) {
+    return TakeWhileIter!(T, I) { inner: self, pred: pred, done: false };
+}
+
+// Pulls the next element if not finished and returns it if `pred` holds, otherwise terminates.
+pub func next!(T, I: PullIter!(T))(self: inout TakeWhileIter!(T, I)) -> Option!(T) {
+    if self.done { return None; }
+    match self.inner.next() {
+        Some(v) => {
+            if (self.pred)(v) {
+                return Some(v);
+            }
+            self.done = true;
+            return None;
+        }
+        None => {
+            self.done = true;
+            return None;
+        }
+    }
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for TakeWhileIter!(T, I);
+
+// Lazy adapter that discards the first `n` elements of an inner iterator.
+pub struct SkipIter!(T, I: PullIter!(T)) {
+    inner: I,
+    rem: usize,
+}
+
+// Wraps `self` in a `SkipIter` that skips `n` elements before yielding the rest.
+pub func skip!(T, I: PullIter!(T))(self: own I, n: usize) -> SkipIter!(T, I) {
+    return SkipIter!(T, I) { inner: self, rem: n };
+}
+
+// Discards any remaining skipped elements on the first call, then yields the next element.
+pub func next!(T, I: PullIter!(T))(self: inout SkipIter!(T, I)) -> Option!(T) {
+    while self.rem > 0usize {
+        self.rem -= 1usize;
+        if self.inner.next().isNone() {
+            self.rem = 0usize;
+            return None;
+        }
+    }
+    return self.inner.next();
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for SkipIter!(T, I);
+
+// Lazy adapter that discards leading elements satisfying a predicate, then yields all remaining items.
+pub struct SkipWhileIter!(T, I: PullIter!(T)) {
+    inner: I,
+    pred: func(in T) -> bool,
+    skipping: bool,
+}
+
+// Wraps `self` in a `SkipWhileIter` that skips elements while `pred` returns `true`.
+pub func skipWhile!(T, I: PullIter!(T))(self: own I, pred: func(in T) -> bool) -> SkipWhileIter!(T, I) {
+    return SkipWhileIter!(T, I) { inner: self, pred: pred, skipping: true };
+}
+
+// Skips leading elements matching `pred` until the first non-matching item, then yields all remaining items.
+pub func next!(T, I: PullIter!(T))(self: inout SkipWhileIter!(T, I)) -> Option!(T) {
+    if !self.skipping {
+        return self.inner.next();
+    }
+    while true {
+        match self.inner.next() {
+            Some(v) => {
+                if !(self.pred)(v) {
+                    self.skipping = false;
+                    return Some(v);
+                }
+            }
+            None => {
+                self.skipping = false;
+                return None;
+            }
+        }
+    }
+    return None;
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for SkipWhileIter!(T, I);
+
+// Lazy adapter that yields every `step`-th element starting from the first element.
+pub struct StepByIter!(T, I: PullIter!(T)) {
+    inner: I,
+    step: usize,
+    first: bool,
+}
+
+// Wraps `self` in a `StepByIter` advancing by `step` items each pull.
+// Panics if `step == 0`.
+pub func stepBy!(T, I: PullIter!(T))(self: own I, step: usize) -> StepByIter!(T, I) {
+    if step == 0usize { panic("iter.stepBy: step must be > 0"); }
+    return StepByIter!(T, I) { inner: self, step: step, first: true };
+}
+
+// Yields the first element on the initial call, then skips `step - 1` elements before each subsequent yield.
+pub func next!(T, I: PullIter!(T))(self: inout StepByIter!(T, I)) -> Option!(T) {
+    if self.first {
+        self.first = false;
+        return self.inner.next();
+    }
+    var i: usize = 1usize;
+    while i < self.step {
+        if self.inner.next().isNone() { return None; }
+        i += 1usize;
+    }
+    return self.inner.next();
+}
+
+impl!(T, I: PullIter!(T)) PullIter!(T) for StepByIter!(T, I);
+
+// Double-ended lazy adapter that reverses the direction of a `DoubleEndedIter`.
+pub struct ReverseIter!(T, I: DoubleEndedIter!(T)) {
+    inner: I,
+}
+
+// Wraps `self` in a `ReverseIter` whose `next` pulls from `self.nextBack` and vice versa.
+pub func reverse!(T, I: DoubleEndedIter!(T))(self: own I) -> ReverseIter!(T, I) {
+    return ReverseIter!(T, I) { inner: self };
+}
+
+// Yields the next element from the back of the inner iterator.
+pub func next!(T, I: DoubleEndedIter!(T))(self: inout ReverseIter!(T, I)) -> Option!(T) {
+    return self.inner.nextBack();
+}
+
+// Yields the next element from the front of the inner iterator.
+pub func nextBack!(T, I: DoubleEndedIter!(T))(self: inout ReverseIter!(T, I)) -> Option!(T) {
+    return self.inner.next();
+}
+
+impl!(T, I: DoubleEndedIter!(T)) PullIter!(T) for ReverseIter!(T, I);
+impl!(T, I: DoubleEndedIter!(T)) DoubleEndedIter!(T) for ReverseIter!(T, I);
+
+// Lazy adapter that yields all elements of `first` followed by all elements of `second`.
+pub struct ChainIter!(T, A: PullIter!(T), B: PullIter!(T)) {
+    first: A,
+    second: B,
+    first_done: bool,
+}
+
+// Concatenates `self` and `b` into a single `ChainIter`.
+pub func chain!(T, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> ChainIter!(T, A, B) {
+    return ChainIter!(T, A, B) { first: self, second: b, first_done: false };
+}
+
+// Pulls from the first iterator until exhausted, then pulls from the second.
+pub func next!(T, A: PullIter!(T), B: PullIter!(T))(self: inout ChainIter!(T, A, B)) -> Option!(T) {
+    if !self.first_done {
+        match self.first.next() {
+            Some(v) => { return Some(v); }
+            None => { self.first_done = true; }
+        }
+    }
+    return self.second.next();
+}
+
+impl!(T, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for ChainIter!(T, A, B);
+
+// Lazy adapter that pairs elements from two iterators into tuples `(A, B)`, stopping at the shorter one.
+pub struct ZipIter!(A, B, IA: PullIter!(A), IB: PullIter!(B)) {
+    a: IA,
+    b: IB,
+}
+
+// Zips `self` and `b` into a `ZipIter` yielding `(A, B)` pairs until either input ends.
+pub func zip!(A, B, IA: PullIter!(A), IB: PullIter!(B))(self: own IA, b: own IB) -> ZipIter!(A, B, IA, IB) {
+    return ZipIter!(A, B, IA, IB) { a: self, b: b };
+}
+
+// Pulls one item from each inner iterator and returns `Some((va, vb))`, or `None` if either is exhausted.
+pub func next!(A, B, IA: PullIter!(A), IB: PullIter!(B))(self: inout ZipIter!(A, B, IA, IB)) -> Option!((A, B)) {
+    match self.a.next() {
+        Some(va) => {
+            match self.b.next() {
+                Some(vb) => { return Some((va, vb)); }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+impl!(A, B, IA: PullIter!(A), IB: PullIter!(B)) PullIter!((A, B)) for ZipIter!(A, B, IA, IB);
+
+// Lazy adapter that pairs each element with its zero-based `usize` index.
+pub struct EnumerateIter!(T, I: PullIter!(T)) {
+    inner: I,
+    idx: usize,
+}
+
+// Wraps `self` in an `EnumerateIter` yielding `(0, v0), (1, v1), ...`.
+pub func enumerate!(T, I: PullIter!(T))(self: own I) -> EnumerateIter!(T, I) {
+    return EnumerateIter!(T, I) { inner: self, idx: 0usize };
+}
+
+// Returns the next `(index, item)` pair, or `None` when the inner iterator is exhausted.
+pub func next!(T, I: PullIter!(T))(self: inout EnumerateIter!(T, I)) -> Option!((usize, T)) {
+    match self.inner.next() {
+        Some(v) => {
+            let i = self.idx;
+            self.idx += 1usize;
+            return Some((i, v));
+        }
+        None => { return None; }
+    }
+}
+
+impl!(T, I: PullIter!(T)) PullIter!((usize, T)) for EnumerateIter!(T, I);
+
+// Lazy adapter that alternates elements from two iterators, draining the remainder of the longer one.
+pub struct InterleaveIter!(T, A: PullIter!(T), B: PullIter!(T)) {
+    a: A,
+    b: B,
+    turn_a: bool,
+}
+
+// Interleaves elements from `self` and `b`, starting with `self`.
+pub func interleave!(T, A: PullIter!(T), B: PullIter!(T))(self: own A, b: own B) -> InterleaveIter!(T, A, B) {
+    return InterleaveIter!(T, A, B) { a: self, b: b, turn_a: true };
+}
+
+// Alternates pulling from `a` and `b`; once one ends, yields remaining items from the other.
+pub func next!(T, A: PullIter!(T), B: PullIter!(T))(self: inout InterleaveIter!(T, A, B)) -> Option!(T) {
+    if self.turn_a {
+        self.turn_a = false;
+        match self.a.next() {
+            Some(v) => { return Some(v); }
+            None => { return self.b.next(); }
+        }
+    } else {
+        self.turn_a = true;
+        match self.b.next() {
+            Some(v) => { return Some(v); }
+            None => { return self.a.next(); }
+        }
+    }
+}
+
+impl!(T, A: PullIter!(T), B: PullIter!(T)) PullIter!(T) for InterleaveIter!(T, A, B);
+
+// Infinite (or empty) iterator that buffers a finite sequence and repeats clones of it endlessly.
+pub struct CycleIter!(T: Clone) {
+    buf: List!(T),
+    idx: usize,
+}
+
+// Eagerly collects `self` into an internal buffer and returns a `CycleIter` that repeats it forever.
+// If `self` is empty, the resulting iterator always yields `None`.
+pub func cycle!(T: Clone, I: PullIter!(T))(self: own I) -> CycleIter!(T) {
+    var src = self;
+    var buf = List.new!(T)();
+    while true {
+        match src.next() {
+            Some(v) => { buf.push(v); }
+            None => { break; }
+        }
+    }
+    return CycleIter!(T) { buf: buf, idx: 0usize };
+}
+
+// Returns a clone of the next buffered element, wrapping around to index `0`, or `None` if empty.
+pub func next!(T: Clone)(self: inout CycleIter!(T)) -> Option!(T) {
+    if self.buf.len() == 0usize { return None; }
+    var out: Option!(T) = None;
+    let i = self.idx;
+    self.buf.withRef(i, func(v: in T) { out = Some(v.clone()); });
+    self.idx = (self.idx + 1usize) % self.buf.len();
+    return out;
+}
+
+impl!(T: Clone) PullIter!(T) for CycleIter!(T);
+
+// =========================================================================
+// Consumers
+// =========================================================================
+
+// Consumes `self` and collects all yielded elements into a newly allocated `List!(T)`.
+pub func collectList!(T, I: PullIter!(T))(self: own I) -> List!(T) {
+    var src = self;
+    var out = List.new!(T)();
+    while true {
+        match src.next() {
+            Some(v) => { out.push(v); }
+            None => { break; }
+        }
+    }
+    return out;
+}
+
+// Consumes a `char` iterator and collects all yielded characters into an owned `String`.
+pub func collectString!(I: PullIter!(char))(self: own I) -> String {
+    var src = self;
+    var out = String.new();
+    while true {
+        match src.next() {
+            Some(c) => { out.push(c); }
+            None => { break; }
+        }
+    }
+    return out;
+}
+
+// Consumes `self` and returns the total number of elements yielded.
+pub func count!(T, I: PullIter!(T))(self: own I) -> usize {
+    var src = self;
+    var n: usize = 0usize;
+    while true {
+        match src.next() {
+            Some(_) => { n += 1usize; }
+            None => { break; }
+        }
+    }
+    return n;
+}

@@ -1,0 +1,129 @@
+// Unit tests for std.crypto.chacha20poly1305 (RFC 8439 §2.8.2 vector, round-trips, tampering, errors).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidKeyLen => 1,
+        Error.InvalidNonceLen => 2,
+        Error.BufferTooSmall => 3,
+        Error.AuthFailed => 4,
+    };
+}
+
+@test
+func test_chacha20poly1305_rfc8439_vector() {
+    // RFC 8439 Section 2.8.2
+    let key = assert.isOk(
+        hex.decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+        "key"
+    );
+    let nonce = assert.isOk(hex.decode("070000004041424344454647"), "nonce");
+    let aad = assert.isOk(hex.decode("50515253c0c1c2c3c4c5c6c7"), "aad");
+    let pt_s = String.from("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+
+    let expected_ct = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116";
+    let expected_tag = "1ae10b594f09e26a7e902ecbd0600691";
+
+    var sealed: [130]u8 = [0u8; 130]; // 114 + 16
+    let n = assert.isOk(sealInto(key, nonce, aad, pt_s.bytes(), sealed), "RFC 8439 sealInto");
+    assert.eqUsize(n, 130usize, "sealed length is pt.len() + 16");
+    assert.eqStr(hex.encode(sealed[0usize..114usize]), expected_ct, "RFC 8439 ciphertext");
+    assert.eqStr(hex.encode(sealed[114usize..130usize]), expected_tag, "RFC 8439 tag");
+
+    // Open back to original plaintext
+    var opened: [114]u8 = [0u8; 114];
+    let pt_len = assert.isOk(openInto(key, nonce, aad, sealed, opened), "RFC 8439 openInto");
+    assert.eqUsize(pt_len, 114usize, "opened length");
+    assert.eqBytes(opened, pt_s.bytes(), "opened plaintext matches original");
+}
+
+@test
+func test_chacha20poly1305_roundtrips() {
+    let key: [32]u8 = [0x42u8; 32];
+    let nonce: [12]u8 = [0x11u8; 12];
+    let empty: [0]u8 = [];
+
+    // Empty plaintext + empty AAD
+    var tag_only: [16]u8 = [0u8; 16];
+    let n0 = assert.isOk(sealInto(key, nonce, empty, empty, tag_only), "empty pt/aad seal");
+    assert.eqUsize(n0, 16usize, "empty pt produces 16-byte tag");
+    var pt0: [0]u8 = [];
+    let o0 = assert.isOk(openInto(key, nonce, empty, tag_only, pt0), "empty pt/aad open");
+    assert.eqUsize(o0, 0usize, "opened empty len 0");
+
+    // Empty plaintext + non-empty AAD
+    let aad_s = String.from("associated-header-data-for-auth");
+    var tag_aad: [16]u8 = [0u8; 16];
+    assert.eqUsize(assert.isOk(sealInto(key, nonce, aad_s.bytes(), empty, tag_aad), "empty pt + aad seal"), 16usize, "tag len");
+    assert.eqUsize(assert.isOk(openInto(key, nonce, aad_s.bytes(), tag_aad, pt0), "empty pt + aad open"), 0usize, "open len");
+
+    // Multi-block plaintext (200 bytes > 3 ChaCha20 blocks) + oversized dst
+    var pt200: [200]u8 = [0u8; 200];
+    for i in 0usize..200usize { pt200[i] = cast!(u8)((i * 13usize + 5usize) & 0xFFusize); }
+    var big_ct: [250]u8 = [0u8; 250];
+    let n200 = assert.isOk(sealInto(key, nonce, aad_s.bytes(), pt200, big_ct), "200-byte seal");
+    assert.eqUsize(n200, 216usize, "200 + 16");
+    var big_out: [250]u8 = [0u8; 250];
+    let o200 = assert.isOk(openInto(key, nonce, aad_s.bytes(), big_ct[0usize..216usize], big_out), "200-byte open");
+    assert.eqUsize(o200, 200usize, "opened 200");
+    assert.eqBytes(big_out[0usize..200usize], pt200, "200-byte roundtrip");
+}
+
+@test
+func test_chacha20poly1305_tampering_and_errors() {
+    let key: [32]u8 = [0x33u8; 32];
+    let nonce: [12]u8 = [0x77u8; 12];
+    let aad_s = String.from("header");
+    let pt_s = String.from("secret message payload");
+
+    var ct: [38]u8 = [0u8; 38]; // 22 + 16
+    let _ = assert.isOk(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), ct), "seal");
+    var out: [22]u8 = [0u8; 22];
+
+    // Flip bit in ciphertext -> AuthFailed
+    var bad_ct = ct;
+    bad_ct[5usize] = bad_ct[5usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), bad_ct, out), "ct tamper"))), 4i64, "ct tamper AuthFailed");
+
+    // Flip bit in tag -> AuthFailed
+    var bad_tag = ct;
+    bad_tag[37usize] = bad_tag[37usize] ^ 0x80u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), bad_tag, out), "tag tamper"))), 4i64, "tag tamper AuthFailed");
+
+    // Wrong AAD -> AuthFailed
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, "headeR".bytes(), ct, out), "aad tamper"))), 4i64, "aad tamper AuthFailed");
+
+    // Wrong key -> AuthFailed
+    var wrong_key = key;
+    wrong_key[0usize] = wrong_key[0usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(wrong_key, nonce, aad_s.bytes(), ct, out), "wrong key"))), 4i64, "wrong key AuthFailed");
+
+    // Wrong nonce -> AuthFailed
+    var wrong_nonce = nonce;
+    wrong_nonce[11usize] = wrong_nonce[11usize] ^ 0x01u8;
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, wrong_nonce, aad_s.bytes(), ct, out), "wrong nonce"))), 4i64, "wrong nonce AuthFailed");
+
+    // Ciphertext shorter than 16 bytes -> AuthFailed
+    let short15: [15]u8 = [0u8; 15];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), short15, out), "short ct"))), 4i64, "short ct AuthFailed");
+
+    // InvalidKeyLen
+    let k16: [16]u8 = [0u8; 16];
+    let k31: [31]u8 = [0u8; 31];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(k16, nonce, aad_s.bytes(), pt_s.bytes(), ct), "seal k16"))), 1i64, "seal InvalidKeyLen");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(k31, nonce, aad_s.bytes(), ct, out), "open k31"))), 1i64, "open InvalidKeyLen");
+
+    // InvalidNonceLen
+    let n8: [8]u8 = [0u8; 8];
+    let n13: [13]u8 = [0u8; 13];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, n8, aad_s.bytes(), pt_s.bytes(), ct), "seal n8"))), 2i64, "seal InvalidNonceLen");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, n13, aad_s.bytes(), ct, out), "open n13"))), 2i64, "open InvalidNonceLen");
+
+    // BufferTooSmall
+    var small_ct: [37]u8 = [0u8; 37];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), small_ct), "seal small"))), 3i64, "seal BufferTooSmall");
+    var small_out: [21]u8 = [0u8; 21];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), ct, small_out), "open small"))), 3i64, "open BufferTooSmall");
+}

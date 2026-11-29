@@ -1,0 +1,83 @@
+// EXPECT_STDOUT: hi! bye! a c d 4
+import std.io;
+
+struct Wrap {
+    tag: i32,
+    text: String,
+}
+
+func drop(self: inout Wrap) {
+    // User drop runs BEFORE fields drop; text is still valid here
+    if self.text.len() == 0usize {
+        panic("field dropped before struct drop!");
+    }
+}
+
+func appendBang(s: own String) -> String {
+    var out = s;
+    out.push('!');
+    return out;
+}
+
+func borrowedOptLen(opt: in Option!(String)) -> usize {
+    return match opt {
+        Some(s) => s.len(),
+        None => 0usize,
+    };
+}
+
+func main() -> i32 {
+    // Whole-variable self-overwrite on move type (spec §7.2, §7.4)
+    var s = String.from("hi");
+    s = appendBang(s);
+
+    // Overwrite live var drops previous value cleanly (verified under LSan)
+    var s2 = String.from("old");
+    s2 = String.from("bye");
+    s2 = appendBang(s2);
+
+    // Struct with user drop + move-type field
+    {
+        let w = Wrap { tag: 1, text: String.from("alive") };
+        let _ = w;
+    }
+
+    // List of move types: push, replace, take, swapRemove, truncate, drop
+    var words = List.new!(String)();
+    words.push(String.from("a"));
+    words.push(String.from("b"));
+    words.push(String.from("c"));
+    words.push(String.from("d"));
+    words.push(String.from("e"));
+
+    let old_b = words.replace(1usize, String.from("B"));
+    let _ = old_b;
+    let took_a = words.take(0usize);        // [B, c, d, e]
+    let removed_b = words.swapRemove(0usize); // [e, c, d]
+    let _ = removed_b;
+    let popped_d = words.pop();
+    let d_str = match popped_d {
+        Some(v) => v,
+        None => String.from(""),
+    };
+
+    // Match owned Option!(String) ignoring payload drops it immediately
+    let skip_opt: Option!(String) = Some(String.from("dropped_immediately"));
+    match skip_opt {
+        Some(_) => {}
+        None => {}
+    }
+
+    // Borrowed match on in Option!(String)
+    let kept: Option!(String) = Some(String.from("four"));
+    let klen = borrowedOptLen(kept);
+
+    // Read element via withRef
+    var c_str = String.new();
+    words.withRef(1usize, func(item: in String) {
+        c_str.pushStr(item);
+    });
+
+    io.printf("%s %s %s %s %s %u\n", s, s2, took_a, c_str, d_str, klen);
+    return 0;
+}

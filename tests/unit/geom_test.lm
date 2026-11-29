@@ -1,0 +1,138 @@
+// Sibling unit tests for geom.lm + std.testing / assert / bench coverage.
+
+import std.cmp;
+import std.testing;
+import std.testing.{pass, skip, summary};
+import std.testing.assert;
+import std.testing.bench;
+import std.testing.bench.{withBytesPerOp, withSampling, run, runTracked, format};
+import std.time;
+
+struct Item {
+    id: i32,
+}
+
+func eq(self: in Item, other: in Item) -> bool {
+    return self.id == other.id;
+}
+
+impl cmp.Eq for Item;
+
+// Helper without @test (must not be executed as a test)
+func makeUnitCircle() -> Circle {
+    return makeCircle(1.0);
+}
+
+@test
+func unitCircleAreaPrivateAccess() {
+    let c = makeUnitCircle();
+    assert.approxEq(c.r, 1.0, 1e-12, "private field access");
+    assert.isTrue(c.area() > 3.14, "unit circle area > 3.14");
+    assert.approxEq(c.area(), 3.141592653589793, 1e-9, "unit circle area");
+    assert.eqI64(secretScale(4i64), 13i64, "private function access");
+}
+
+@test
+func assertAllHelpers() {
+    assert.isTrue(true, "isTrue");
+    assert.isFalse(false, "isFalse");
+
+    let ok_v: Result!(i32, i32) = Ok(42);
+    assert.eqI64(cast!(i64)(assert.isOk!(i32, i32)(ok_v, "isOk")), 42i64, "ok val");
+    let err_v: Result!(i32, i32) = Err(7);
+    assert.eqI64(cast!(i64)(assert.isErr!(i32, i32)(err_v, "isErr")), 7i64, "err val");
+
+    let some_v: Option!(i32) = Some(9);
+    assert.eqI64(cast!(i64)(assert.isSome!(i32)(some_v, "isSome")), 9i64, "some val");
+    let none_v: Option!(i32) = None;
+    assert.isNone!(i32)(none_v, "isNone");
+
+    let a = Item { id: 1 };
+    let b = Item { id: 1 };
+    let c = Item { id: 2 };
+    assert.eq!(Item)(a, b, "eq Item");
+    assert.ne!(Item)(a, c, "ne Item");
+
+    assert.eqUsize(5usize, 5usize, "eqUsize");
+    assert.eqStr("lumen", "lumen", "eqStr");
+    assert.lt(1i64, 2i64, "lt");
+    assert.le(2i64, 2i64, "le");
+    assert.gt(5i64, 3i64, "gt");
+    assert.ge(5i64, 5i64, "ge");
+    assert.inRange(5i64, 1i64, 10i64, "inRange");
+
+    assert.contains("hello lumen", "lumen", "contains");
+    assert.notContains("hello lumen", "rust", "notContains");
+    assert.startsWith("hello lumen", "hello", "startsWith");
+    assert.endsWith("hello lumen", "lumen", "endsWith");
+    assert.isEmpty("", "isEmpty");
+    assert.notEmpty("x", "notEmpty");
+
+    let b1: [3]u8 = [1u8, 2u8, 3u8];
+    let b2: [3]u8 = [1u8, 2u8, 3u8];
+    assert.eqBytes(b1, b2, "eqBytes");
+
+    let s1: [2]Item = [Item { id: 1 }, Item { id: 2 }];
+    let s2: [2]Item = [Item { id: 1 }, Item { id: 2 }];
+    assert.eqSlice!(Item)(s1, s2, "eqSlice");
+
+    var ticks = 0;
+    assert.eventually(time.ms(200u64), time.ms(1u64), func() -> bool {
+        ticks += 1;
+        return ticks >= 3;
+    }, "eventually ticks");
+}
+
+@test
+func expectTrapAndPanics() {
+    assert.isTrue(testing.expectTrap(func() {
+        panic("intentional trap");
+    }), "expectTrap catches panic");
+
+    assert.isFalse(testing.expectTrap(func() {
+        let _ = 1 + 1;
+    }), "expectTrap false on normal return");
+
+    assert.panics(func() {
+        let xs: [2]i32 = [1, 2];
+        let _ = xs[5usize];
+    }, "bounds check trap");
+}
+
+@test(shouldPanic)
+func expectedPanicAttribute() {
+    assert.fail("this test must panic");
+}
+
+@test(skip = "demonstrating skip attribute")
+func skippedTestCase() {
+    panic("skipped tests must not run");
+}
+
+@test
+func benchRunnerAndSuite() {
+    var r = bench.runnerNew();
+    r.withBytesPerOp(16u64);
+    r.withSampling(2usize, 5usize, 10usize);
+    var acc = 0;
+    let res = r.run("add_loop", func() {
+        acc += 1;
+    });
+    assert.eqUsize(res.samples, 5usize, "bench samples");
+    let formatted = res.format();
+    assert.contains(formatted, "add_loop", "bench format name");
+    assert.contains(formatted, "MB/s", "bench format throughput");
+
+    let tres = r.runTracked("alloc_vec", func(a: in Allocator) {
+        var xs = List.newIn!(i32)(a.clone());
+        xs.push(1);
+        xs.push(2);
+    });
+    assert.isTrue(tres.allocs_per_op > 0.0, "tracked allocs > 0");
+    assert.contains(tres.format(), "allocs=", "tracked bench format");
+
+    var suite = testing.testSuiteNew("manual");
+    suite.pass("a");
+    suite.skip("b", "not needed");
+    assert.eqI64(cast!(i64)(suite.summary()), 0i64, "manual suite passes");
+}

@@ -1,0 +1,450 @@
+// Higher-level synchronization primitives and reusable object pools.
+// Note: `SendError`, `TrySendError`, and `TryRecvError` are compiler-injected into `std.sync`.
+
+import std.mem;
+import std.mem.{UnsafeCell, unsafeCellNew, get};
+
+// Atomic memory ordering semantics for synchronization operations.
+pub enum MemoryOrder {
+    // No ordering or synchronization constraints; only atomicity is guaranteed.
+    Relaxed,
+    // Prevents subsequent reads and writes from being reordered before this load.
+    Acquire,
+    // Prevents preceding reads and writes from being reordered after this store.
+    Release,
+    // Combines both `Acquire` and `Release` ordering for read-modify-write operations.
+    AcqRel,
+    // Sequentially consistent ordering providing a single total order across all tasks.
+    SeqCst,
+}
+
+// =========================================================================
+// RwLock!(T: Send) — multi-reader / single-writer lock
+// =========================================================================
+
+struct RwState {
+    readers: usize,
+    writer: bool,
+    r_waiters: List!(Sender!(u8)),
+    w_waiters: List!(Sender!(u8)),
+}
+
+// Multi-reader, single-writer lock protecting a `Send` value of type `T`.
+// Grants concurrent shared access to readers and exclusive mutable access to writers,
+// preferring waiting writers over newly arriving readers to avoid writer starvation.
+pub struct RwLock!(T: Send) {
+    state: Mutex!(RwState),
+    cell: UnsafeCell!(T),
+}
+
+unsafe impl!(T: Send) Send for RwLock!(T);
+
+// Creates a new `RwLock` wrapping `val`.
+pub func rwLockNew!(T: Send)(val: own T) -> RwLock!(T) {
+    let st = RwState {
+        readers: 0usize,
+        writer: false,
+        r_waiters: List.new!(Sender!(u8))(),
+        w_waiters: List.new!(Sender!(u8))(),
+    };
+    return RwLock!(T) {
+        state: Mutex.new!(RwState)(st),
+        cell: unsafeCellNew!(T)(val),
+    };
+}
+
+func rwAcquireRead!(T: Send)(self: in RwLock!(T)) {
+    while true {
+        var wait_rx: Option!(Receiver!(u8)) = None;
+        var acquired = false;
+        self.state.lock(func(st: inout RwState) {
+            if !st.writer && st.w_waiters.len() == 0usize {
+                st.readers += 1usize;
+                acquired = true;
+            } else {
+                let (tx, rx) = channel!(u8)();
+                st.r_waiters.push(tx);
+                wait_rx = Some(rx);
+            }
+        });
+        if acquired { return; }
+        match wait_rx {
+            Some(rx) => { let _ = rx.recv(); }
+            None => {}
+        }
+    }
+}
+
+func rwReleaseRead!(T: Send)(self: in RwLock!(T)) {
+    self.state.lock(func(st: inout RwState) {
+        if st.readers > 0usize { st.readers -= 1usize; }
+        if st.readers == 0usize && st.w_waiters.len() > 0usize {
+            let tx = st.w_waiters.take(0usize);
+            let _ = tx.send(1u8);
+        }
+    });
+}
+
+func rwAcquireWrite!(T: Send)(self: in RwLock!(T)) {
+    while true {
+        var wait_rx: Option!(Receiver!(u8)) = None;
+        var acquired = false;
+        self.state.lock(func(st: inout RwState) {
+            if !st.writer && st.readers == 0usize {
+                st.writer = true;
+                acquired = true;
+            } else {
+                let (tx, rx) = channel!(u8)();
+                st.w_waiters.push(tx);
+                wait_rx = Some(rx);
+            }
+        });
+        if acquired { return; }
+        match wait_rx {
+            Some(rx) => { let _ = rx.recv(); }
+            None => {}
+        }
+    }
+}
+
+func rwReleaseWrite!(T: Send)(self: in RwLock!(T)) {
+    self.state.lock(func(st: inout RwState) {
+        st.writer = false;
+        if st.w_waiters.len() > 0usize {
+            let tx = st.w_waiters.take(0usize);
+            let _ = tx.send(1u8);
+        } else {
+            while st.r_waiters.len() > 0usize {
+                match st.r_waiters.pop() {
+                    Some(tx) => { let _ = tx.send(1u8); }
+                    None => {}
+                }
+            }
+        }
+    });
+}
+
+// Acquires a shared read lock, invokes `f` with a read-only reference to the protected value,
+// and releases the lock when `f` returns. Multiple readers may run concurrently.
+pub func read!(T: Send)(self: in RwLock!(T), f: inout func(in T)) {
+    rwAcquireRead!(T)(self);
+    unsafe {
+        let p = self.cell.get();
+        f(*p);
+    }
+    rwReleaseRead!(T)(self);
+}
+
+// Acquires an exclusive write lock, invokes `f` with a mutable reference to the protected value,
+// and releases the lock when `f` returns.
+pub func write!(T: Send)(self: in RwLock!(T), f: inout func(inout T)) {
+    rwAcquireWrite!(T)(self);
+    unsafe {
+        let p = self.cell.get();
+        f(*p);
+    }
+    rwReleaseWrite!(T)(self);
+}
+
+// =========================================================================
+// WaitGroup — await a dynamic count of tasks
+// =========================================================================
+
+struct WgState {
+    count: i64,
+    waiters: List!(Sender!(u8)),
+}
+
+// Synchronization counter that allows tasks to wait until a dynamic group of tasks finishes.
+pub struct WaitGroup {
+    state: Mutex!(WgState),
+}
+
+// Creates a new `WaitGroup` initialized with a counter of zero.
+pub func waitGroupNew() -> WaitGroup {
+    return WaitGroup {
+        state: Mutex.new!(WgState)(WgState { count: 0i64, waiters: List.new!(Sender!(u8))() }),
+    };
+}
+
+// Adds `delta` (which may be negative) to the `WaitGroup` counter.
+// Wakes all waiting tasks if the counter reaches zero; panics if the counter becomes negative.
+pub func add(self: in WaitGroup, delta: i64) {
+    self.state.lock(func(st: inout WgState) {
+        st.count += delta;
+        if st.count < 0i64 { panic("WaitGroup counter became negative"); }
+        if st.count == 0i64 {
+            while st.waiters.len() > 0usize {
+                match st.waiters.pop() {
+                    Some(tx) => { let _ = tx.send(1u8); }
+                    None => {}
+                }
+            }
+        }
+    });
+}
+
+// Decrements the `WaitGroup` counter by one.
+// Panics if the counter becomes negative.
+pub func done(self: in WaitGroup) {
+    self.add(-1i64);
+}
+
+// Blocks the calling task until the `WaitGroup` counter reaches zero.
+// Returns immediately if the counter is already zero.
+pub func wait(self: in WaitGroup) {
+    var wait_rx: Option!(Receiver!(u8)) = None;
+    self.state.lock(func(st: inout WgState) {
+        if st.count > 0i64 {
+            let (tx, rx) = channel!(u8)();
+            st.waiters.push(tx);
+            wait_rx = Some(rx);
+        }
+    });
+    match wait_rx {
+        Some(rx) => { let _ = rx.recv(); }
+        None => {}
+    }
+}
+
+// =========================================================================
+// Once — run an initialization closure exactly once across tasks
+// =========================================================================
+
+struct OnceState {
+    status: u8, // 0 = uninit, 1 = running, 2 = done
+    waiters: List!(Sender!(u8)),
+}
+
+// One-time initialization primitive that guarantees a closure runs at most once across tasks.
+pub struct Once {
+    done_fast: Atomic!(u8),
+    state: Mutex!(OnceState),
+}
+
+// Creates a new uninitialized `Once` instance.
+pub func onceNew() -> Once {
+    return Once {
+        done_fast: Atomic.new!(u8)(0u8),
+        state: Mutex.new!(OnceState)(OnceState { status: 0u8, waiters: List.new!(Sender!(u8))() }),
+    };
+}
+
+// Executes `f` exactly once across all concurrent callers of this `Once`.
+// Concurrent callers arriving while `f` is running block until `f` completes; subsequent callers return immediately.
+pub func callOnce(self: in Once, f: inout func()) {
+    if self.done_fast.load() == 1u8 { return; }
+    while true {
+        var should_run = false;
+        var wait_rx: Option!(Receiver!(u8)) = None;
+        var is_done = false;
+        self.state.lock(func(st: inout OnceState) {
+            if st.status == 2u8 {
+                is_done = true;
+            } else if st.status == 0u8 {
+                st.status = 1u8;
+                should_run = true;
+            } else {
+                let (tx, rx) = channel!(u8)();
+                st.waiters.push(tx);
+                wait_rx = Some(rx);
+            }
+        });
+        if is_done { return; }
+        if should_run {
+            f();
+            self.done_fast.store(1u8);
+            self.state.lock(func(st: inout OnceState) {
+                st.status = 2u8;
+                while st.waiters.len() > 0usize {
+                    match st.waiters.pop() {
+                        Some(tx) => { let _ = tx.send(1u8); }
+                        None => {}
+                    }
+                }
+            });
+            return;
+        }
+        match wait_rx {
+            Some(rx) => { let _ = rx.recv(); }
+            None => {}
+        }
+    }
+}
+
+// =========================================================================
+// Barrier — reusable N-task rendezvous barrier
+// =========================================================================
+
+struct BarrierState {
+    target: usize,
+    arrived: usize,
+    waiters: List!(Sender!(u8)),
+}
+
+// Reusable rendezvous barrier that blocks `n` tasks until all have arrived before releasing them together.
+pub struct Barrier {
+    state: Mutex!(BarrierState),
+}
+
+// Creates a new `Barrier` requiring `n` tasks per phase.
+// Values of `n == 0` are clamped to `1`.
+pub func barrierNew(n: usize) -> Barrier {
+    var t = n;
+    if t == 0usize { t = 1usize; }
+    return Barrier {
+        state: Mutex.new!(BarrierState)(BarrierState {
+            target: t,
+            arrived: 0usize,
+            waiters: List.new!(Sender!(u8))(),
+        }),
+    };
+}
+
+// Blocks until all `n` participating tasks have reached the barrier, then resets it for the next phase.
+// Returns `true` for exactly one elected leader task per phase and `false` for all other tasks.
+pub func wait(self: in Barrier) -> bool {
+    var is_leader = false;
+    var wait_rx: Option!(Receiver!(u8)) = None;
+    self.state.lock(func(st: inout BarrierState) {
+        st.arrived += 1usize;
+        if st.arrived >= st.target {
+            st.arrived = 0usize;
+            is_leader = true;
+            while st.waiters.len() > 0usize {
+                match st.waiters.pop() {
+                    Some(tx) => { let _ = tx.send(1u8); }
+                    None => {}
+                }
+            }
+        } else {
+            let (tx, rx) = channel!(u8)();
+            st.waiters.push(tx);
+            wait_rx = Some(rx);
+        }
+    });
+    match wait_rx {
+        Some(rx) => { let _ = rx.recv(); }
+        None => {}
+    }
+    return is_leader;
+}
+
+// =========================================================================
+// Semaphore — counting semaphore
+// =========================================================================
+
+struct SemState {
+    permits: usize,
+    waiters: List!(Sender!(u8)),
+}
+
+// Counting semaphore limiting concurrent access to a bounded number of permits.
+pub struct Semaphore {
+    state: Mutex!(SemState),
+}
+
+// Creates a new `Semaphore` initialized with `permits` available permits.
+pub func semaphoreNew(permits: usize) -> Semaphore {
+    return Semaphore {
+        state: Mutex.new!(SemState)(SemState {
+            permits: permits,
+            waiters: List.new!(Sender!(u8))(),
+        }),
+    };
+}
+
+// Attempts to acquire one permit without blocking.
+// Returns `true` if a permit was acquired, or `false` if no permits are currently available.
+pub func tryAcquire(self: in Semaphore) -> bool {
+    var ok = false;
+    self.state.lock(func(st: inout SemState) {
+        if st.permits > 0usize {
+            st.permits -= 1usize;
+            ok = true;
+        }
+    });
+    return ok;
+}
+
+// Acquires one permit, blocking in FIFO order until a permit becomes available.
+pub func acquire(self: in Semaphore) {
+    var wait_rx: Option!(Receiver!(u8)) = None;
+    self.state.lock(func(st: inout SemState) {
+        if st.permits > 0usize {
+            st.permits -= 1usize;
+        } else {
+            let (tx, rx) = channel!(u8)();
+            st.waiters.push(tx);
+            wait_rx = Some(rx);
+        }
+    });
+    match wait_rx {
+        Some(rx) => { let _ = rx.recv(); }
+        None => {}
+    }
+}
+
+// Releases one permit, waking the oldest waiting task if any or incrementing the available permit count.
+pub func release(self: in Semaphore) {
+    self.state.lock(func(st: inout SemState) {
+        if st.waiters.len() > 0usize {
+            let tx = st.waiters.take(0usize);
+            let _ = tx.send(1u8);
+        } else {
+            st.permits += 1usize;
+        }
+    });
+}
+
+// =========================================================================
+// ReusePool!(T: Send) — thread-safe reusable object pool
+// =========================================================================
+
+// Thread-safe LIFO pool for reusing allocated values of type `T`.
+pub struct ReusePool!(T: Send) {
+    items: Mutex!(List!(T)),
+    max_cap: usize,
+}
+
+// Creates a new empty `ReusePool` retaining up to `max_cap` items.
+// A `max_cap` of `0` creates an unbounded pool.
+pub func reusePoolNew!(T: Send)(max_cap: usize) -> ReusePool!(T) {
+    return ReusePool!(T) {
+        items: Mutex.new!(List!(T))(List.new!(T)()),
+        max_cap: max_cap,
+    };
+}
+
+// Removes and returns the most recently pooled item, or `None` if the pool is empty.
+pub func get!(T: Send)(self: in ReusePool!(T)) -> Option!(T) {
+    var out: Option!(T) = None;
+    self.items.lock(func(xs: inout List!(T)) {
+        out = xs.pop();
+    });
+    return out;
+}
+
+// Returns `item` to the pool for reuse if the pool is unbounded or below `max_cap`; otherwise drops `item`.
+pub func put!(T: Send)(self: in ReusePool!(T), item: own T) {
+    var slot: Option!(T) = Some(item);
+    let lim = self.max_cap;
+    self.items.lock(func(xs: inout List!(T)) {
+        if lim == 0usize || xs.len() < lim {
+            var empty_t: Option!(T) = None;
+            match mem.replace!(Option!(T))(slot, empty_t) {
+                Some(v) => { xs.push(v); }
+                None => {}
+            }
+        }
+    });
+}
+
+// Returns the number of items currently stored in the pool.
+pub func len!(T: Send)(self: in ReusePool!(T)) -> usize {
+    var n: usize = 0usize;
+    self.items.lock(func(xs: inout List!(T)) {
+        n = xs.len();
+    });
+    return n;
+}

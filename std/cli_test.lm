@@ -1,0 +1,145 @@
+// Exhaustive unit tests for std.cli.
+
+import std.testing.assert;
+
+func makeArgs(a: in str) -> List!(String) {
+    var xs = List.new!(String)();
+    if a.len() > 0usize { xs.push(String.from(a)); }
+    return xs;
+}
+
+func pushStrs2(a: in str, b: in str) -> List!(String) {
+    var xs = List.new!(String)();
+    xs.push(String.from(a));
+    xs.push(String.from(b));
+    return xs;
+}
+
+@test
+func testHelpTextWithAndWithoutDesc() {
+    var p = cliParserNew("mytool", "A fast Lumen CLI tool.");
+    p.addFlag("verbose", "v", "Enable verbose logs");
+    p.addFlag("quiet", "", "Suppress output");
+    p.addOption("output", "o", "Output file path");
+    p.addOption("config", "", "Config path");
+
+    let h = p.helpText();
+    assert.contains(h, "Usage: mytool [options]", "usage header");
+    assert.contains(h, "A fast Lumen CLI tool.", "description");
+    assert.contains(h, "-v, --verbose", "flag with short");
+    assert.contains(h, "  --quiet    Suppress output", "flag without short");
+    assert.contains(h, "-o, --output <val>    Output file path", "opt with short");
+    assert.contains(h, "  --config <val>    Config path", "opt without short");
+
+    // Empty description omits blank desc section
+    let p_nodesc = cliParserNew("bare", "");
+    let h2 = p_nodesc.helpText();
+    assert.startsWith(h2, "Usage: bare [options]\n\nOptions:\n", "no desc layout");
+}
+
+@test
+func testParseFlagsOptionsPositionalsAndTerminator() {
+    var p = cliParserNew("tool", "desc");
+    p.addFlag("verbose", "v", "verbose");
+    p.addFlag("dry-run", "n", "dry run");
+    p.addOption("output", "o", "output");
+    p.addOption("format", "f", "format");
+
+    // Empty args
+    let empty = List.new!(String)();
+    let r0 = assert.isOk(p.parse(empty[0usize..empty.len()]), "parse empty");
+    assert.isFalse(r0.hasFlag("verbose"), "no verbose");
+    assert.isNone(r0.getOption("output"), "no output");
+    assert.eqStr(r0.getOptionOr("output", "stdout"), "stdout", "fallback");
+    assert.eqUsize(r0.positionalCount(), 0usize, "0 positionals");
+    assert.isNone(r0.positional(0usize), "positional(0) None");
+
+    // Mixed long/short flags, --opt=val, --opt val, -o val, repeated option, "-", and -- terminator
+    var raw = List.new!(String)();
+    raw.push(String.from("-v"));
+    raw.push(String.from("--output=first.txt"));
+    raw.push(String.from("pos1"));
+    raw.push(String.from("--output"));
+    raw.push(String.from("second.txt"));
+    raw.push(String.from("-f"));
+    raw.push(String.from("json"));
+    raw.push(String.from("-"));
+    raw.push(String.from("--"));
+    raw.push(String.from("--dry-run"));
+    raw.push(String.from("-unknown"));
+
+    let r = assert.isOk(p.parse(raw[0usize..raw.len()]), "parse full");
+    assert.isTrue(r.hasFlag("verbose"), "short -v mapped to verbose");
+    assert.isFalse(r.hasFlag("dry-run"), "--dry-run after -- is positional");
+    assert.eqStr(assert.isSome(r.getOption("output"), "output some"), "second.txt", "last option value wins");
+    assert.eqStr(r.getOptionOr("output", "def"), "second.txt", "getOptionOr returns value");
+    assert.eqStr(assert.isSome(r.getOption("format"), "format some"), "json", "short -f value");
+
+    assert.eqUsize(r.positionalCount(), 4usize, "4 positionals");
+    assert.eqStr(assert.isSome(r.positional(0usize), "p0"), "pos1", "pos 0");
+    assert.eqStr(assert.isSome(r.positional(1usize), "p1"), "-", "single dash is positional");
+    assert.eqStr(assert.isSome(r.positional(2usize), "p2"), "--dry-run", "pos after --");
+    assert.eqStr(assert.isSome(r.positional(3usize), "p3"), "-unknown", "unknown after --");
+    assert.isNone(r.positional(4usize), "out of bounds positional None");
+
+    // Empty value via --output=
+    let eq_empty = makeArgs("--output=");
+    let r_eq = assert.isOk(p.parse(eq_empty[0usize..eq_empty.len()]), "parse --output=");
+    assert.eqStr(assert.isSome(r_eq.getOption("output"), "empty opt value"), "", "empty value allowed");
+
+    // Long flag directly
+    let lf = makeArgs("--dry-run");
+    let r_lf = assert.isOk(p.parse(lf[0usize..lf.len()]), "parse --dry-run");
+    assert.isTrue(r_lf.hasFlag("dry-run"), "long flag dry-run");
+}
+
+@test
+func testParseErrorsAndTypoSuggestions() {
+    var p = cliParserNew("tool", "");
+    p.addFlag("verbose", "v", "verbose");
+    p.addOption("output", "o", "output");
+
+    // Unknown long flag close to --verbose -> suggests --verbose
+    let a1 = makeArgs("--verbos");
+    let e1 = assert.isErr(p.parse(a1[0usize..a1.len()]), "typo flag Err");
+    assert.contains(e1, "unknown flag '--verbos'", "unknown flag msg");
+    assert.contains(e1, "did you mean '--verbose'?", "typo suggestion");
+
+    // Unknown long flag far from any registered name -> no suggestion
+    let a2 = makeArgs("--zzzzzzz");
+    let e2 = assert.isErr(p.parse(a2[0usize..a2.len()]), "distant flag Err");
+    assert.contains(e2, "unknown flag '--zzzzzzz'", "unknown distant flag");
+    assert.notContains(e2, "did you mean", "no suggestion for distant flag");
+
+    // Unknown long option with '=' and typo -> suggests --output
+    let a3 = makeArgs("--outpu=foo");
+    let e3 = assert.isErr(p.parse(a3[0usize..a3.len()]), "typo opt= Err");
+    assert.contains(e3, "unknown option '--outpu'", "unknown opt msg");
+    assert.contains(e3, "did you mean '--output'?", "opt typo suggestion");
+
+    // Unknown long option with '=' far away -> no suggestion
+    let a4 = makeArgs("--xxxxxx=foo");
+    let e4 = assert.isErr(p.parse(a4[0usize..a4.len()]), "distant opt= Err");
+    assert.contains(e4, "unknown option '--xxxxxx'", "unknown distant opt");
+    assert.notContains(e4, "did you mean", "no suggestion for distant opt");
+
+    // Unknown short flag
+    let a5 = makeArgs("-z");
+    let e5 = assert.isErr(p.parse(a5[0usize..a5.len()]), "unknown short flag Err");
+    assert.contains(e5, "unknown flag '-z'", "unknown short flag msg");
+
+    // Missing value for long option
+    let a6 = makeArgs("--output");
+    let e6 = assert.isErr(p.parse(a6[0usize..a6.len()]), "missing long opt value");
+    assert.contains(e6, "option '--output' requires a value", "missing long opt msg");
+
+    // Missing value for short option
+    let a7 = makeArgs("-o");
+    let e7 = assert.isErr(p.parse(a7[0usize..a7.len()]), "missing short opt value");
+    assert.contains(e7, "option '-o' requires a value", "missing short opt msg");
+
+    // Passing a flag as --flag=val fails as unknown option with suggestion to the flag name
+    let a8 = pushStrs2("--verbose=1", "extra");
+    let e8 = assert.isErr(p.parse(a8[0usize..a8.len()]), "flag with = fails as unknown option");
+    assert.contains(e8, "unknown option '--verbose'", "flag with = msg");
+}

@@ -1,0 +1,132 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-lex-consts
+// Spec conformance: §2 (Lexical structure, literals, attributes), §3.1 (Primitives),
+// §3.4 (Fixed-size & zero-length arrays), §4.1 (Const expressions & bindings).
+
+import std.io;
+
+const C_I8_MIN: i8 = -128;
+const C_I8_MAX: i8 = 127;
+const C_I16_MIN: i16 = -32768;
+const C_I32_MIN: i32 = -2147483648;
+const C_I64_MIN: i64 = -9223372036854775808;
+const C_ISIZE_MIN: isize = -9223372036854775808;
+const C_U8_MAX: u8 = 255;
+const C_U64_MAX: u64 = 18446744073709551615;
+const C_HEX: u32 = 0xFF_00_AA;
+const C_BIN: u16 = 0b1010_0101_1111_0000;
+const C_DEC: i64 = 1_000_000;
+const C_F32: f32 = 2.5f32;
+const C_F64: f64 = 1e-3;
+const C_BOOL: bool = (10 > 5) && !(3 == 4);
+const C_CHAR: char = 'é';
+const C_STR: str = "café";
+const C_CSTR: cstr = c"café";
+
+// Unsigned vs signed const arithmetic, shifts, and comparisons
+const C_U64_BIG: u64 = 10000000000000000000u64; // > i64::MAX
+const C_U64_DIV: u64 = C_U64_BIG / 2u64;
+const C_U64_REM: u64 = C_U64_BIG % 7u64;
+const C_U64_CMP: bool = C_U64_BIG > 1u64;
+const C_U64_SHR: u64 = C_U64_BIG >> 1u64;
+const C_SIGNED_SHR: i32 = (-16) >> 2;
+const C_ARR_LEN: usize = 2usize + 3usize;
+
+@layout(C)
+struct CLay {
+    a: u8,
+    b: i32,
+}
+
+func sumSlice(xs: in [i32]) -> i32 {
+    var s = 0;
+    for x in xs { s += x; }
+    return s;
+}
+
+func zeroMutSlice(xs: inout [i32]) -> usize {
+    return xs.len();
+}
+
+func bumpSide(x: inout i32) -> i32 {
+    x += 1;
+    return 99;
+}
+
+func main() -> i32 {
+    // Check const values
+    if C_I8_MIN != -128i8 { return 1; }
+    if C_I8_MAX != 127i8 { return 2; }
+    if C_I16_MIN != -32768i16 { return 3; }
+    if C_I32_MIN != -2147483648i32 { return 4; }
+    if C_I64_MIN != -9223372036854775808i64 { return 5; }
+    if C_ISIZE_MIN != -9223372036854775808isize { return 6; }
+    if C_U8_MAX != 255u8 { return 7; }
+    if C_U64_MAX != 18446744073709551615u64 { return 8; }
+    if C_HEX != 16711850u32 { return 9; }
+    if C_BIN != 42480u16 { return 10; }
+    if C_DEC != 1000000i64 { return 11; }
+    if C_F32 != 2.5f32 { return 12; }
+    if C_F64 < 0.00099 || C_F64 > 0.00101 { return 13; }
+    if !C_BOOL { return 14; }
+    if C_CHAR != 'é' { return 15; }
+    if C_STR != "café" { return 16; }
+    if C_U64_DIV != 5000000000000000000u64 { return 17; }
+    if C_U64_REM != 3u64 { return 18; }
+    if !C_U64_CMP { return 19; }
+    if C_U64_SHR != 5000000000000000000u64 { return 20; }
+    if C_SIGNED_SHR != -4 { return 21; }
+
+    // Escapes (\n \r \t \\ \' \" \0) and multibyte UTF-8 in char, str, cstr
+    let esc_ch: char = '\n';
+    if cast!(u32)(esc_ch) != 10u32 { return 22; }
+    let esc_q: char = '\'';
+    if cast!(u32)(esc_q) != 39u32 { return 22; }
+    let rocket: char = '🚀';
+    if cast!(u32)(rocket) != 0x1F680u32 { return 23; }
+    let s_utf8 = "a\nb\tc\0é🚀";
+    if s_utf8.len() != 12usize { return 24; } // 1+1+1+1+1+1+2+4
+
+    // c"café" must be UTF-8 encoded (NOT double-encoded): 0x63 0x61 0x66 0xC3 0xA9 0x00
+    let cs = C_CSTR;
+    if cs.len() != 5usize { return 25; }
+    let cp = cs.ptr();
+    unsafe {
+        if *cp != 0x63u8 { return 26; }
+        if *(cp.offset(3isize)) != 0xC3u8 { return 27; }
+        if *(cp.offset(4isize)) != 0xA9u8 { return 28; }
+        if *(cp.offset(5isize)) != 0x00u8 { return 29; }
+    }
+    let cs2: cstr = c"é!☃";
+    if cs2.len() != 6usize { return 30; } // 2 + 1 + 3
+
+    // Const array length & repeat count
+    var arr: [C_ARR_LEN]i32 = [7; C_ARR_LEN];
+    if arr.len() != 5usize || arr.isEmpty() { return 31; }
+    if sumSlice(arr) != 35 { return 32; }
+
+    // Zero-length arrays [0]T (§3.4, §12)
+    var empty: [0]i32 = [];
+    if empty.len() != 0usize || !empty.isEmpty() { return 33; }
+    if sumSlice(empty) != 0 { return 34; }
+    if zeroMutSlice(empty) != 0usize { return 35; }
+    if sumSlice(empty[0usize..0usize]) != 0 { return 36; }
+    var count = 0;
+    for _ in empty { count += 1; }
+    if count != 0 { return 37; }
+    // Zero-length repeat evaluates expr once
+    var side = 0;
+    let _: [0]i32 = [bumpSide(side); 0];
+    if side != 1 { return 38; }
+    let c_lay = CLay { a: 1u8, b: 2 };
+    if c_lay.a != 1u8 || c_lay.b != 2 { return 39; }
+
+    // Numeric literal forms
+    let f1 = 1_000.5e+2;
+    if f1 != 100050.0 { return 40; }
+    let f2 = 1E5;
+    if f2 != 100000.0 { return 41; }
+
+    io.printf("ok-lex-consts\n");
+    return 0;
+}

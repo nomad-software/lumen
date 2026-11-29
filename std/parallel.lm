@@ -1,0 +1,238 @@
+// Data-parallel helpers built on structured scope/spawn and plain function pointers.
+
+import std.runtime;
+import std.mem;
+
+func workerCount(total: usize) -> usize {
+    if total <= 1usize { return 1usize; }
+    var w = runtime.cpuCount();
+    if w < 1usize { w = 1usize; }
+    if w > 8usize { w = 8usize; }
+    if total < w { w = total; }
+    return w;
+}
+
+func runChunkRange(lo: usize, hi: usize, f: func(usize)) {
+    var i = lo;
+    while i < hi {
+        f(i);
+        i += 1usize;
+    }
+}
+
+// Invokes `f(i)` for every index `i` in `[start, end)` in parallel across worker tasks.
+// Does nothing if `end <= start`. Execution order across indices is unspecified.
+pub func forRange(start: usize, end: usize, f: func(usize)) {
+    if end <= start { return; }
+    let total = end - start;
+    let nw = workerCount(total);
+    if nw <= 1usize {
+        runChunkRange(start, end, f);
+        return;
+    }
+    let chunk = (total + nw - 1usize) / nw;
+    let next_idx = Atomic.new!(usize)(0usize);
+    scope {
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkRange(lo, hi, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkRange(lo, hi, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkRange(lo, hi, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkRange(lo, hi, f);
+            }
+        }
+    }
+}
+
+func runChunkCtx!(C: Send)(lo: usize, hi: usize, ctx: in C, f: func(in C, usize)) {
+    var i = lo;
+    while i < hi {
+        f(ctx, i);
+        i += 1usize;
+    }
+}
+
+// Invokes `f(ctx, i)` for every index `i` in `[start, end)` in parallel across worker tasks,
+// passing a shared read-only reference to `ctx`. Does nothing if `end <= start`.
+pub func forRangeCtx!(C: Send)(start: usize, end: usize, ctx: in C, f: func(in C, usize)) {
+    if end <= start { return; }
+    let total = end - start;
+    let nw = workerCount(total);
+    if nw <= 1usize {
+        runChunkCtx!(C)(start, end, ctx, f);
+        return;
+    }
+    let chunk = (total + nw - 1usize) / nw;
+    let next_idx = Atomic.new!(usize)(0usize);
+    scope {
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkCtx!(C)(lo, hi, ctx, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkCtx!(C)(lo, hi, ctx, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkCtx!(C)(lo, hi, ctx, f);
+            }
+        }
+        spawn {
+            while true {
+                let w = next_idx.fetchAdd(1usize);
+                if w >= nw { break; }
+                let lo = start + w * chunk;
+                if lo >= end { break; }
+                var hi = lo + chunk;
+                if hi > end { hi = end; }
+                runChunkCtx!(C)(lo, hi, ctx, f);
+            }
+        }
+    }
+}
+
+struct MapItem!(U: Send) {
+    idx: usize,
+    val: U,
+}
+
+// Applies `f` to every element of `xs` in parallel and collects the results in original input order.
+pub func map!(T: Send, U: Send)(xs: in [T], f: func(in T) -> U) -> List!(U) {
+    let n = xs.len();
+    var out_opt = List.withCap!(Option!(U))(n);
+    for _ in 0usize..n {
+        let empty_u: Option!(U) = None;
+        out_opt.push(empty_u);
+    }
+    if n == 0usize {
+        return List.new!(U)();
+    }
+    let results = Mutex.new!(List!(Option!(U)))(out_opt);
+    let cursor = Atomic.new!(usize)(0usize);
+    scope {
+        spawn {
+            while true {
+                let i = cursor.fetchAdd(1usize);
+                if i >= n { break; }
+                var slot: Option!(U) = Some(f(xs[i]));
+                results.lock(func(dst: inout List!(Option!(U))) {
+                    var empty_u: Option!(U) = None;
+                    let v = mem.replace!(Option!(U))(slot, empty_u);
+                    let _ = dst.replace(i, v);
+                });
+            }
+        }
+        spawn {
+            while true {
+                let i = cursor.fetchAdd(1usize);
+                if i >= n { break; }
+                var slot: Option!(U) = Some(f(xs[i]));
+                results.lock(func(dst: inout List!(Option!(U))) {
+                    var empty_u: Option!(U) = None;
+                    let v = mem.replace!(Option!(U))(slot, empty_u);
+                    let _ = dst.replace(i, v);
+                });
+            }
+        }
+        spawn {
+            while true {
+                let i = cursor.fetchAdd(1usize);
+                if i >= n { break; }
+                var slot: Option!(U) = Some(f(xs[i]));
+                results.lock(func(dst: inout List!(Option!(U))) {
+                    var empty_u: Option!(U) = None;
+                    let v = mem.replace!(Option!(U))(slot, empty_u);
+                    let _ = dst.replace(i, v);
+                });
+            }
+        }
+        spawn {
+            while true {
+                let i = cursor.fetchAdd(1usize);
+                if i >= n { break; }
+                var slot: Option!(U) = Some(f(xs[i]));
+                results.lock(func(dst: inout List!(Option!(U))) {
+                    var empty_u: Option!(U) = None;
+                    let v = mem.replace!(Option!(U))(slot, empty_u);
+                    let _ = dst.replace(i, v);
+                });
+            }
+        }
+    }
+    var final_list = List.withCap!(U)(n);
+    results.lock(func(dst: inout List!(Option!(U))) {
+        for i in 0usize..n {
+            let empty_u: Option!(U) = None;
+            let opt = dst.replace(i, empty_u);
+            final_list.push(opt.orPanic("parallel.map missing element"));
+        }
+    });
+    return final_list;
+}
+
+// Folds `xs` from left to right starting from `init` by repeatedly applying `f(acc, elem)`.
+// Returns `init` unchanged when `xs` is empty.
+pub func reduce!(T: Send)(xs: in [T], init: own T, f: func(own T, in T) -> T) -> T {
+    var acc = init;
+    for i in 0usize..xs.len() {
+        acc = f(acc, xs[i]);
+    }
+    return acc;
+}

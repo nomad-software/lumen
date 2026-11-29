@@ -1,0 +1,5 @@
+pub const SCALE: i32 = 2;
+
+pub func scaleVal(x: i32) -> i32 {
+    return x * SCALE;
+}

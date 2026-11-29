@@ -1,0 +1,90 @@
+// Exhaustive unit tests for std.log.
+
+import std.testing.assert;
+
+func levelEq(a: Level, b: Level) -> bool {
+    return levelRank(a) == levelRank(b);
+}
+
+@test
+func testLevelNameAndRank() {
+    assert.eqStr(levelName(Level.Debug), "DEBUG", "Debug label");
+    assert.eqStr(levelName(Level.Info), "INFO", "Info label");
+    assert.eqStr(levelName(Level.Warn), "WARN", "Warn label");
+    assert.eqStr(levelName(Level.Error), "ERROR", "Error label");
+
+    assert.lt(cast!(i64)(levelRank(Level.Debug)), cast!(i64)(levelRank(Level.Info)), "Debug < Info");
+    assert.lt(cast!(i64)(levelRank(Level.Info)), cast!(i64)(levelRank(Level.Warn)), "Info < Warn");
+    assert.lt(cast!(i64)(levelRank(Level.Warn)), cast!(i64)(levelRank(Level.Error)), "Warn < Error");
+}
+
+@test
+func testTryParseAndParseLevel() {
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("debug"), "debug"), Level.Debug), "debug");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("DEBUG"), "DEBUG"), Level.Debug), "DEBUG");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("DeBuG"), "DeBuG"), Level.Debug), "DeBuG");
+
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("info"), "info"), Level.Info), "info");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("INFO"), "INFO"), Level.Info), "INFO");
+
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("warn"), "warn"), Level.Warn), "warn");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("WARN"), "WARN"), Level.Warn), "WARN");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("warning"), "warning"), Level.Warn), "warning");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("Warning"), "Warning"), Level.Warn), "Warning");
+
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("error"), "error"), Level.Error), "error");
+    assert.isTrue(levelEq(assert.isSome!(Level)(tryParseLevel("ERROR"), "ERROR"), Level.Error), "ERROR");
+
+    assert.isNone!(Level)(tryParseLevel(""), "empty");
+    assert.isNone!(Level)(tryParseLevel("trace"), "trace unknown");
+    assert.isNone!(Level)(tryParseLevel("fatal"), "fatal unknown");
+    assert.isNone!(Level)(tryParseLevel(" info "), "whitespace rejected");
+
+    // parseLevel defaults to Level.Info on invalid input
+    assert.isTrue(levelEq(parseLevel("debug"), Level.Debug), "parseLevel debug");
+    assert.isTrue(levelEq(parseLevel("warning"), Level.Warn), "parseLevel warning");
+    assert.isTrue(levelEq(parseLevel("error"), Level.Error), "parseLevel error");
+    assert.isTrue(levelEq(parseLevel("unknown"), Level.Info), "parseLevel fallback Info");
+    assert.isTrue(levelEq(parseLevel(""), Level.Info), "parseLevel empty fallback Info");
+}
+
+@test
+func testLoggerConfigAndFiltering() {
+    var logger = loggerNew();
+    assert.isTrue(levelEq(logger.min_level, Level.Info), "default min_level Info");
+    assert.isFalse(logger.timestamps, "default timestamps false");
+    assert.isFalse(logger.use_stdout, "default use_stdout false");
+
+    // Setters update configuration cleanly
+    logger.setLevel(Level.Error);
+    assert.isTrue(levelEq(logger.min_level, Level.Error), "setLevel Error");
+    logger.setTimestamps(true);
+    assert.isTrue(logger.timestamps, "setTimestamps true");
+    logger.setUseStdout(true);
+    assert.isTrue(logger.use_stdout, "setUseStdout true");
+
+    // Filtered calls below min_level (Error) return immediately without emitting
+    logger.debug("suppressed debug");
+    logger.info("suppressed info");
+    logger.warn("suppressed warn");
+    logger.log(Level.Debug, "suppressed log debug");
+    logger.logField(Level.Warn, "suppressed field", "k", "v");
+
+    // Exercise emitting paths on stdout with timestamps enabled, then stderr without timestamps
+    logger.setLevel(Level.Debug);
+    logger.debug("d");
+    logger.info("i");
+    logger.warn("w");
+    logger.error("e");
+    logger.log(Level.Info, "direct log");
+    logger.logField(Level.Info, "with field", "req_id", "42");
+
+    logger.setTimestamps(false);
+    logger.setUseStdout(false);
+    assert.isFalse(logger.timestamps, "timestamps disabled");
+    assert.isFalse(logger.use_stdout, "stdout disabled");
+    logger.setLevel(Level.Warn);
+    logger.info("filtered on stderr");
+    logger.warn("emitted on stderr");
+    logger.logField(Level.Error, "stderr field", "code", "500");
+}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: expected
+/* block comments are removed from the spec */
+func main() {}

@@ -1,0 +1,280 @@
+// Exhaustive unit tests for std.bits.
+
+import std.testing.assert;
+
+const U64_MAX: u64 = 18446744073709551615u64;
+const U32_MAX: u32 = 4294967295u32;
+
+@test
+func testLeadingAndTrailingZeros() {
+    assert.eqUsize(cast!(usize)(leadingZeros(0u64)), 64usize, "leadingZeros(0)");
+    assert.eqUsize(cast!(usize)(trailingZeros(0u64)), 64usize, "trailingZeros(0)");
+    assert.eqUsize(cast!(usize)(leadingZeros(U64_MAX)), 0usize, "leadingZeros(MAX)");
+    assert.eqUsize(cast!(usize)(trailingZeros(U64_MAX)), 0usize, "trailingZeros(MAX)");
+
+    for shift in 0u32..64u32 {
+        let v = 1u64 << cast!(u64)(shift);
+        assert.eqUsize(cast!(usize)(leadingZeros(v)), cast!(usize)(63u32 - shift), "leadingZeros single bit");
+        assert.eqUsize(cast!(usize)(trailingZeros(v)), cast!(usize)(shift), "trailingZeros single bit");
+        assert.eqUsize(cast!(usize)(bitWidth(v)), cast!(usize)(shift + 1u32), "bitWidth single bit");
+    }
+
+    assert.eqUsize(cast!(usize)(leadingZeros(0x0000FFFF00000000u64)), 16usize, "leadingZeros mid");
+    assert.eqUsize(cast!(usize)(trailingZeros(0x0000FFFF00000000u64)), 32usize, "trailingZeros mid");
+    assert.eqUsize(cast!(usize)(leadingZeros(0x0001000000000001u64)), 15usize, "leadingZeros multi");
+    assert.eqUsize(cast!(usize)(trailingZeros(0x0001000000000001u64)), 0usize, "trailingZeros multi");
+    assert.eqUsize(cast!(usize)(leadingZeros(0x0F00000000000000u64)), 4usize, "leadingZeros 4");
+    assert.eqUsize(cast!(usize)(trailingZeros(0x00000000000000F0u64)), 4usize, "trailingZeros 4");
+}
+
+@test
+func testCountOnesAndBitWidth() {
+    assert.eqUsize(cast!(usize)(countOnes(0u64)), 0usize, "countOnes(0)");
+    assert.eqUsize(cast!(usize)(countOnes(1u64)), 1usize, "countOnes(1)");
+    assert.eqUsize(cast!(usize)(countOnes(U64_MAX)), 64usize, "countOnes(MAX)");
+    assert.eqUsize(cast!(usize)(countOnes(0x5555555555555555u64)), 32usize, "countOnes(0x55..)");
+    assert.eqUsize(cast!(usize)(countOnes(0xAAAAAAAAAAAAAAAAu64)), 32usize, "countOnes(0xAA..)");
+    assert.eqUsize(cast!(usize)(countOnes(0x0F0F0F0F0F0F0F0Fu64)), 32usize, "countOnes(0x0F..)");
+    assert.eqUsize(cast!(usize)(countOnes(0x0123456789ABCDEFu64)), 32usize, "countOnes(0x0123..)");
+    assert.eqUsize(cast!(usize)(countOnes(0x8000000000000001u64)), 2usize, "countOnes endpoints");
+
+    assert.eqUsize(cast!(usize)(bitWidth(0u64)), 0usize, "bitWidth(0)");
+    assert.eqUsize(cast!(usize)(bitWidth(1u64)), 1usize, "bitWidth(1)");
+    assert.eqUsize(cast!(usize)(bitWidth(2u64)), 2usize, "bitWidth(2)");
+    assert.eqUsize(cast!(usize)(bitWidth(3u64)), 2usize, "bitWidth(3)");
+    assert.eqUsize(cast!(usize)(bitWidth(0xFFu64)), 8usize, "bitWidth(0xFF)");
+    assert.eqUsize(cast!(usize)(bitWidth(U64_MAX)), 64usize, "bitWidth(MAX)");
+}
+
+@test
+func testRotations64And32() {
+    let x: u64 = 0x0123456789ABCDEFu64;
+    assert.isTrue(rotateLeft(x, 0u32) == x, "rotl64 0");
+    assert.isTrue(rotateRight(x, 0u32) == x, "rotr64 0");
+    assert.isTrue(rotateLeft(x, 64u32) == x, "rotl64 64");
+    assert.isTrue(rotateRight(x, 64u32) == x, "rotr64 64");
+    assert.isTrue(rotateLeft(x, 8u32) == 0x23456789ABCDEF01u64, "rotl64 8");
+    assert.isTrue(rotateRight(x, 8u32) == 0xEF0123456789ABCDu64, "rotr64 8");
+    assert.isTrue(rotateLeft(x, 72u32) == rotateLeft(x, 8u32), "rotl64 mod 64");
+    assert.isTrue(rotateRight(x, 72u32) == rotateRight(x, 8u32), "rotr64 mod 64");
+    for k in 0u32..68u32 {
+        assert.isTrue(rotateRight(rotateLeft(x, k), k) == x, "rot64 roundtrip");
+    }
+
+    let y: u32 = 0x12345678u32;
+    assert.isTrue(rotateLeft32(y, 0u32) == y, "rotl32 0");
+    assert.isTrue(rotateRight32(y, 0u32) == y, "rotr32 0");
+    assert.isTrue(rotateLeft32(y, 32u32) == y, "rotl32 32");
+    assert.isTrue(rotateRight32(y, 32u32) == y, "rotr32 32");
+    assert.isTrue(rotateLeft32(y, 8u32) == 0x34567812u32, "rotl32 8");
+    assert.isTrue(rotateRight32(y, 8u32) == 0x78123456u32, "rotr32 8");
+    assert.isTrue(rotateLeft32(y, 40u32) == rotateLeft32(y, 8u32), "rotl32 mod 32");
+    for k in 0u32..36u32 {
+        assert.isTrue(rotateRight32(rotateLeft32(y, k), k) == y, "rot32 roundtrip");
+    }
+}
+
+@test
+func testReverseBytesAndBits() {
+    assert.isTrue(reverseBytes(0u64) == 0u64, "revBytes 0");
+    assert.isTrue(reverseBytes(U64_MAX) == U64_MAX, "revBytes MAX");
+    let x: u64 = 0x0123456789ABCDEFu64;
+    assert.isTrue(reverseBytes(x) == 0xEFCDAB8967452301u64, "revBytes pattern");
+    assert.isTrue(reverseBytes(reverseBytes(x)) == x, "revBytes involution");
+
+    assert.isTrue(reverseBytes32(0u32) == 0u32, "revBytes32 0");
+    assert.isTrue(reverseBytes32(U32_MAX) == U32_MAX, "revBytes32 MAX");
+    assert.isTrue(reverseBytes32(0x12345678u32) == 0x78563412u32, "revBytes32 pattern");
+    assert.isTrue(reverseBytes32(reverseBytes32(0x12345678u32)) == 0x12345678u32, "revBytes32 involution");
+
+    assert.isTrue(reverseBits(0u64) == 0u64, "revBits 0");
+    assert.isTrue(reverseBits(U64_MAX) == U64_MAX, "revBits MAX");
+    assert.isTrue(reverseBits(1u64) == 0x8000000000000000u64, "revBits 1");
+    assert.isTrue(reverseBits(0x8000000000000000u64) == 1u64, "revBits MSB");
+    assert.isTrue(reverseBits(0x00000000000000F0u64) == 0x0F00000000000000u64, "revBits nibble");
+    assert.isTrue(reverseBits(reverseBits(x)) == x, "revBits involution");
+    for i in 0u32..64u32 {
+        let a = 1u64 << cast!(u64)(i);
+        let b = 1u64 << cast!(u64)(63u32 - i);
+        assert.isTrue(reverseBits(a) == b, "revBits single bit");
+    }
+}
+
+@test
+func testPow2AndAlignment() {
+    assert.isFalse(isPow2(0usize), "isPow2(0)");
+    assert.isTrue(isPow2(1usize), "isPow2(1)");
+    assert.isTrue(isPow2(2usize), "isPow2(2)");
+    assert.isFalse(isPow2(3usize), "isPow2(3)");
+    assert.isTrue(isPow2(4usize), "isPow2(4)");
+    assert.isFalse(isPow2(6usize), "isPow2(6)");
+    assert.isTrue(isPow2(1024usize), "isPow2(1024)");
+    assert.isTrue(isPow2(1usize << 63usize), "isPow2(1<<63)");
+    assert.isFalse(isPow2((1usize << 63usize) + 1usize), "isPow2((1<<63)+1)");
+
+    assert.eqUsize(nextPow2(0usize), 1usize, "nextPow2(0)");
+    assert.eqUsize(nextPow2(1usize), 1usize, "nextPow2(1)");
+    assert.eqUsize(nextPow2(2usize), 2usize, "nextPow2(2)");
+    assert.eqUsize(nextPow2(3usize), 4usize, "nextPow2(3)");
+    assert.eqUsize(nextPow2(4usize), 4usize, "nextPow2(4)");
+    assert.eqUsize(nextPow2(5usize), 8usize, "nextPow2(5)");
+    assert.eqUsize(nextPow2(1023usize), 1024usize, "nextPow2(1023)");
+    assert.eqUsize(nextPow2(1024usize), 1024usize, "nextPow2(1024)");
+    assert.eqUsize(nextPow2(1025usize), 2048usize, "nextPow2(1025)");
+    assert.eqUsize(nextPow2(1usize << 63usize), 1usize << 63usize, "nextPow2(1<<63)");
+    assert.eqUsize(nextPow2((1usize << 63usize) + 1usize), 0usize, "nextPow2 wrap");
+
+    assert.eqUsize(alignUp(13usize, 0usize), 13usize, "alignUp align 0");
+    assert.eqUsize(alignUp(13usize, 1usize), 13usize, "alignUp align 1");
+    assert.eqUsize(alignUp(0usize, 16usize), 0usize, "alignUp 0");
+    assert.eqUsize(alignUp(1usize, 16usize), 16usize, "alignUp 1->16");
+    assert.eqUsize(alignUp(16usize, 16usize), 16usize, "alignUp 16->16");
+    assert.eqUsize(alignUp(17usize, 16usize), 32usize, "alignUp 17->32");
+    assert.eqUsize(alignUp(4097usize, 4096usize), 8192usize, "alignUp page");
+
+    assert.eqUsize(alignDown(13usize, 0usize), 13usize, "alignDown align 0");
+    assert.eqUsize(alignDown(13usize, 1usize), 13usize, "alignDown align 1");
+    assert.eqUsize(alignDown(0usize, 16usize), 0usize, "alignDown 0");
+    assert.eqUsize(alignDown(15usize, 16usize), 0usize, "alignDown 15->0");
+    assert.eqUsize(alignDown(16usize, 16usize), 16usize, "alignDown 16->16");
+    assert.eqUsize(alignDown(31usize, 16usize), 16usize, "alignDown 31->16");
+    assert.eqUsize(alignDown(8191usize, 4096usize), 4096usize, "alignDown page");
+}
+
+@test
+func testExtendedArithmetic() {
+    let (sum1, c1) = addCarry(10u64, 20u64, false);
+    assert.isTrue(sum1 == 30u64 && !c1, "addCarry simple");
+    let (sum2, c2) = addCarry(10u64, 20u64, true);
+    assert.isTrue(sum2 == 31u64 && !c2, "addCarry carry in");
+    let (sum3, c3) = addCarry(U64_MAX, 1u64, false);
+    assert.isTrue(sum3 == 0u64 && c3, "addCarry overflow");
+    let (sum4, c4) = addCarry(U64_MAX, 0u64, true);
+    assert.isTrue(sum4 == 0u64 && c4, "addCarry carry-induced overflow");
+    let (sum5, c5) = addCarry(U64_MAX, U64_MAX, true);
+    assert.isTrue(sum5 == U64_MAX && c5, "addCarry MAX+MAX+1");
+
+    let (d1, b1) = subBorrow(30u64, 10u64, false);
+    assert.isTrue(d1 == 20u64 && !b1, "subBorrow simple");
+    let (d2, b2) = subBorrow(30u64, 10u64, true);
+    assert.isTrue(d2 == 19u64 && !b2, "subBorrow borrow in");
+    let (d3, b3) = subBorrow(0u64, 1u64, false);
+    assert.isTrue(d3 == U64_MAX && b3, "subBorrow underflow");
+    let (d4, b4) = subBorrow(0u64, 0u64, true);
+    assert.isTrue(d4 == U64_MAX && b4, "subBorrow borrow-induced underflow");
+    let (d5, b5) = subBorrow(0u64, U64_MAX, true);
+    assert.isTrue(d5 == 0u64 && b5, "subBorrow 0-MAX-1");
+
+    let (m0lo, m0hi) = mulWide(0u64, U64_MAX);
+    assert.isTrue(m0lo == 0u64 && m0hi == 0u64, "mulWide 0");
+    let (m1lo, m1hi) = mulWide(1u64, 0x123456789ABCDEF0u64);
+    assert.isTrue(m1lo == 0x123456789ABCDEF0u64 && m1hi == 0u64, "mulWide 1");
+    let (m2lo, m2hi) = mulWide(1u64 << 32u64, 1u64 << 32u64);
+    assert.isTrue(m2lo == 0u64 && m2hi == 1u64, "mulWide 2^32 * 2^32");
+    let (m3lo, m3hi) = mulWide(U64_MAX, 2u64);
+    assert.isTrue(m3lo == U64_MAX - 1u64 && m3hi == 1u64, "mulWide MAX*2");
+    let (m4lo, m4hi) = mulWide(U64_MAX, U64_MAX);
+    assert.isTrue(m4lo == 1u64 && m4hi == U64_MAX - 1u64, "mulWide MAX*MAX");
+    let (m5alo, m5ahi) = mulWide(0xFEDCBA9876543210u64, 0x123456789ABCDEF0u64);
+    let (m5blo, m5bhi) = mulWide(0x123456789ABCDEF0u64, 0xFEDCBA9876543210u64);
+    assert.isTrue(m5alo == m5blo && m5ahi == m5bhi, "mulWide commutative");
+}
+
+@test
+func testFlagsOperations() {
+    var f = flagsEmpty();
+    assert.isTrue(f.bits == 0u64, "flagsEmpty bits");
+    assert.isTrue(f.has(0u64), "has empty mask");
+    assert.isFalse(f.has(1u64), "empty lacks bit 0");
+
+    let READ: u64 = 1u64 << 0u64;
+    let WRITE: u64 = 1u64 << 1u64;
+    let EXEC: u64 = 1u64 << 63u64;
+
+    f.set(READ | EXEC);
+    assert.isTrue(f.has(READ), "has READ");
+    assert.isTrue(f.has(EXEC), "has EXEC");
+    assert.isTrue(f.has(READ | EXEC), "has READ|EXEC");
+    assert.isFalse(f.has(READ | WRITE), "lacks WRITE");
+
+    f.toggle(WRITE);
+    assert.isTrue(f.has(WRITE), "toggle set WRITE");
+    f.toggle(READ);
+    assert.isFalse(f.has(READ), "toggle clear READ");
+
+    f.clear(EXEC);
+    assert.isFalse(f.has(EXEC), "clear EXEC");
+    assert.isTrue(f.bits == WRITE, "remaining bit WRITE");
+
+    let a = flagsFromBits(0x0Fu64);
+    let b = flagsFromBits(0x33u64);
+    assert.isTrue(a.unionWith(b).bits == 0x3Fu64, "unionWith");
+    assert.isTrue(a.intersectWith(b).bits == 0x03u64, "intersectWith");
+}
+
+@test
+func testBitstreamRoundTripAndEdgeCases() {
+    var buf: [16]u8 = [0u8; 16];
+    var w = writerNew();
+    assert.eqUsize(w.byte_pos, 0usize, "writer init pos");
+    assert.isTrue(w.bit_buf == 0u64 && w.bit_count == 0u32, "writer init buf");
+
+    assert.isTrue(w.writeBits(buf, 999u64, 0u32), "write 0 bits");
+    assert.isFalse(w.writeBits(buf, 1u64, 57u32), "write >56 bits rejected");
+
+    // Write varied widths including upper-bit masking and max 56-bit write
+    assert.isTrue(w.writeBits(buf, 0xFFu64, 3u32), "write 3 bits (masked to 0x7)");
+    assert.isTrue(w.writeBits(buf, 0x15u64, 5u32), "write 5 bits");
+    assert.isTrue(w.writeBits(buf, 0x1ABCu64, 13u32), "write 13 bits");
+    assert.isTrue(w.writeBits(buf, 0x00ABCDEF12345678u64, 56u32), "write 56 bits");
+    assert.isTrue(w.writeBits(buf, 0x2u64, 2u32), "write trailing 2 bits");
+    assert.isTrue(w.alignWriterToByte(buf), "alignWriterToByte");
+    assert.eqUsize(w.byte_pos, 10usize, "total 79 bits -> 10 bytes");
+    // Aligning again when already byte-aligned is a no-op
+    assert.isTrue(w.alignWriterToByte(buf), "alignWriterToByte noop");
+    assert.eqUsize(w.byte_pos, 10usize, "pos unchanged after noop align");
+
+    var r = readerNew();
+    assert.eqUsize(r.byte_pos, 0usize, "reader init pos");
+    assert.isTrue(r.bit_buf == 0u64 && r.bit_count == 0u32, "reader init buf");
+
+    let z = assert.isSome!(u64)(r.readBits(buf, 0u32), "read 0 bits");
+    assert.isTrue(z == 0u64, "read 0 returns 0");
+    assert.isNone!(u64)(r.readBits(buf, 57u32), "read >56 bits returns None");
+
+    let v1 = assert.isSome!(u64)(r.readBits(buf, 3u32), "read 3 bits");
+    assert.isTrue(v1 == 0x7u64, "v1 masked");
+    let v2 = assert.isSome!(u64)(r.readBits(buf, 5u32), "read 5 bits");
+    assert.isTrue(v2 == 0x15u64, "v2");
+    let v3 = assert.isSome!(u64)(r.readBits(buf, 13u32), "read 13 bits");
+    assert.isTrue(v3 == 0x1ABCu64, "v3");
+    let v4 = assert.isSome!(u64)(r.readBits(buf, 56u32), "read 56 bits");
+    assert.isTrue(v4 == 0x00ABCDEF12345678u64, "v4");
+    let v5 = assert.isSome!(u64)(r.readBits(buf, 2u32), "read 2 bits");
+    assert.isTrue(v5 == 0x2u64, "v5");
+    r.alignToByte();
+    assert.isTrue(r.bit_count == 0u32, "aligned to byte");
+    // Aligning again when aligned is a no-op
+    r.alignToByte();
+    assert.eqUsize(r.byte_pos, 10usize, "reader at byte 10");
+
+    // Exhaustion tests
+    var small: [1]u8 = [0xABu8];
+    var r2 = readerNew();
+    let lo = assert.isSome!(u64)(r2.readBits(small, 4u32), "read low nibble");
+    assert.isTrue(lo == 0xBu64, "low nibble 0xB");
+    assert.isNone!(u64)(r2.readBits(small, 5u32), "insufficient bits");
+    r2.alignToByte();
+    assert.isNone!(u64)(r2.readBits(small, 1u32), "past end");
+
+    var tiny: [1]u8 = [0u8];
+    var w2 = writerNew();
+    assert.isTrue(w2.writeBits(tiny, 0xFFu64, 8u32), "fill tiny");
+    assert.isFalse(w2.writeBits(tiny, 0xFFu64, 8u32), "overflow tiny write");
+
+    var tiny2: [1]u8 = [0u8];
+    var w3 = writerNew();
+    assert.isTrue(w3.writeBits(tiny2, 0xAAu64, 8u32), "fill tiny2");
+    assert.isTrue(w3.writeBits(tiny2, 0x1u64, 3u32), "buffer 3 pending bits");
+    assert.isFalse(w3.alignWriterToByte(tiny2), "align fails when dst full");
+}

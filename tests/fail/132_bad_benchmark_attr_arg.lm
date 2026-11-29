@@ -1,0 +1,8 @@
+// EXPECT_ERROR: invalid @benchmark attribute argument
+@benchmark(shouldPanic)
+func badBenchAttr() {
+}
+
+func main() -> i32 {
+    return 0;
+}

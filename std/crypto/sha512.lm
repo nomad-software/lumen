@@ -1,0 +1,226 @@
+// FIPS 180-4 SHA-512 and SHA-384 (freestanding).
+
+import std.encoding.hex;
+
+func rotr64(x: u64, n: u64) -> u64 {
+    return (x >> n) | (x << (64u64 - n));
+}
+
+func sha512K(i: usize) -> u64 {
+    let k: [80]u64 = [
+        0x428a2f98d728ae22u64, 0x7137449123ef65cdu64, 0xb5c0fbcfec4d3b2fu64, 0xe9b5dba58189dbbcu64,
+        0x3956c25bf348b538u64, 0x59f111f1b605d019u64, 0x923f82a4af194f9bu64, 0xab1c5ed5da6d8118u64,
+        0xd807aa98a3030242u64, 0x12835b0145706fbeu64, 0x243185be4ee4b28cu64, 0x550c7dc3d5ffb4e2u64,
+        0x72be5d74f27b896fu64, 0x80deb1fe3b1696b1u64, 0x9bdc06a725c71235u64, 0xc19bf174cf692694u64,
+        0xe49b69c19ef14ad2u64, 0xefbe4786384f25e3u64, 0x0fc19dc68b8cd5b5u64, 0x240ca1cc77ac9c65u64,
+        0x2de92c6f592b0275u64, 0x4a7484aa6ea6e483u64, 0x5cb0a9dcbd41fbd4u64, 0x76f988da831153b5u64,
+        0x983e5152ee66dfabu64, 0xa831c66d2db43210u64, 0xb00327c898fb213fu64, 0xbf597fc7beef0ee4u64,
+        0xc6e00bf33da88fc2u64, 0xd5a79147930aa725u64, 0x06ca6351e003826fu64, 0x142929670a0e6e70u64,
+        0x27b70a8546d22ffcu64, 0x2e1b21385c26c926u64, 0x4d2c6dfc5ac42aedu64, 0x53380d139d95b3dfu64,
+        0x650a73548baf63deu64, 0x766a0abb3c77b2a8u64, 0x81c2c92e47edaee6u64, 0x92722c851482353bu64,
+        0xa2bfe8a14cf10364u64, 0xa81a664bbc423001u64, 0xc24b8b70d0f89791u64, 0xc76c51a30654be30u64,
+        0xd192e819d6ef5218u64, 0xd69906245565a910u64, 0xf40e35855771202au64, 0x106aa07032bbd1b8u64,
+        0x19a4c116b8d2d0c8u64, 0x1e376c085141ab53u64, 0x2748774cdf8eeb99u64, 0x34b0bcb5e19b48a8u64,
+        0x391c0cb3c5c95a63u64, 0x4ed8aa4ae3418acbu64, 0x5b9cca4f7763e373u64, 0x682e6ff3d6b2b8a3u64,
+        0x748f82ee5defb2fcu64, 0x78a5636f43172f60u64, 0x84c87814a1f0ab72u64, 0x8cc702081a6439ecu64,
+        0x90befffa23631e28u64, 0xa4506cebde82bde9u64, 0xbef9a3f7b2c67915u64, 0xc67178f2e372532bu64,
+        0xca273eceea26619cu64, 0xd186b8c721c0c207u64, 0xeada7dd6cde0eb1eu64, 0xf57d4f7fee6ed178u64,
+        0x06f067aa72176fbau64, 0x0a637dc5a2c898a6u64, 0x113f9804bef90daeu64, 0x1b710b35131c471bu64,
+        0x28db77f523047d84u64, 0x32caab7b40c72493u64, 0x3c9ebe0a15c9bebcu64, 0x431d67c49c100d4cu64,
+        0x4cc5d4becb3e42b6u64, 0x597f299cfc657e2au64, 0x5fcb6fab3ad6faecu64, 0x6c44198c4a475817u64,
+    ];
+    return k[i];
+}
+
+// Streaming SHA-512 / SHA-384 hash state accumulating 128-byte message blocks before finalization.
+pub struct Sha512 {
+    h: [8]u64,
+    buf: [128]u8,
+    buf_len: usize,
+    total_lo: u64,
+    total_hi: u64,
+}
+
+// Creates a new SHA-512 hasher initialized with the FIPS 180-4 SHA-512 initial hash values.
+pub func sha512New() -> Sha512 {
+    return Sha512 {
+        h: [
+            0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
+            0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64, 0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64,
+        ],
+        buf: [0u8; 128],
+        buf_len: 0usize,
+        total_lo: 0u64,
+        total_hi: 0u64,
+    };
+}
+
+// Creates a new SHA-384 hasher initialized with the FIPS 180-4 SHA-384 initial hash values.
+// Finalize with `finish384` to obtain the truncated 48-byte SHA-384 digest.
+pub func sha384New() -> Sha512 {
+    return Sha512 {
+        h: [
+            0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64, 0x9159015a3070dd17u64, 0x152fecd8f70e5939u64,
+            0x67332667ffc00b31u64, 0x8eb44a8768581511u64, 0xdb0c2e0d64f98fa7u64, 0x47b5481dbefa4fa4u64,
+        ],
+        buf: [0u8; 128],
+        buf_len: 0usize,
+        total_lo: 0u64,
+        total_hi: 0u64,
+    };
+}
+
+func compressBlock(self: inout Sha512, blk: in [u8]) {
+    var w: [80]u64 = [0u64; 80];
+    for i in 0usize..16usize {
+        let j = i * 8usize;
+        w[i] = (cast!(u64)(blk[j]) << 56u64) |
+               (cast!(u64)(blk[j + 1usize]) << 48u64) |
+               (cast!(u64)(blk[j + 2usize]) << 40u64) |
+               (cast!(u64)(blk[j + 3usize]) << 32u64) |
+               (cast!(u64)(blk[j + 4usize]) << 24u64) |
+               (cast!(u64)(blk[j + 5usize]) << 16u64) |
+               (cast!(u64)(blk[j + 6usize]) << 8u64) |
+               cast!(u64)(blk[j + 7usize]);
+    }
+    for i in 16usize..80usize {
+        let s0 = rotr64(w[i - 15usize], 1u64) ^ rotr64(w[i - 15usize], 8u64) ^ (w[i - 15usize] >> 7u64);
+        let s1 = rotr64(w[i - 2usize], 19u64) ^ rotr64(w[i - 2usize], 61u64) ^ (w[i - 2usize] >> 6u64);
+        w[i] = w[i - 16usize] +% s0 +% w[i - 7usize] +% s1;
+    }
+    var a = self.h[0usize];
+    var b = self.h[1usize];
+    var c = self.h[2usize];
+    var d = self.h[3usize];
+    var e = self.h[4usize];
+    var f = self.h[5usize];
+    var g = self.h[6usize];
+    var hh = self.h[7usize];
+    for i in 0usize..80usize {
+        let s1 = rotr64(e, 14u64) ^ rotr64(e, 18u64) ^ rotr64(e, 41u64);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = hh +% s1 +% ch +% sha512K(i) +% w[i];
+        let s0 = rotr64(a, 28u64) ^ rotr64(a, 34u64) ^ rotr64(a, 39u64);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0 +% maj;
+        hh = g; g = f; f = e; e = d +% t1;
+        d = c; c = b; b = a; a = t1 +% t2;
+    }
+    self.h[0usize] = self.h[0usize] +% a;
+    self.h[1usize] = self.h[1usize] +% b;
+    self.h[2usize] = self.h[2usize] +% c;
+    self.h[3usize] = self.h[3usize] +% d;
+    self.h[4usize] = self.h[4usize] +% e;
+    self.h[5usize] = self.h[5usize] +% f;
+    self.h[6usize] = self.h[6usize] +% g;
+    self.h[7usize] = self.h[7usize] +% hh;
+}
+
+// Feeds `data` into the SHA-512/SHA-384 hash state; may be called repeatedly before finalization.
+pub func write(self: inout Sha512, data: in [u8]) {
+    let add = cast!(u64)(data.len());
+    let prev = self.total_lo;
+    self.total_lo = self.total_lo +% add;
+    if self.total_lo < prev { self.total_hi = self.total_hi +% 1u64; }
+    var pos: usize = 0usize;
+    if self.buf_len > 0usize {
+        while pos < data.len() && self.buf_len < 128usize {
+            self.buf[self.buf_len] = data[pos];
+            self.buf_len += 1usize;
+            pos += 1usize;
+        }
+        if self.buf_len == 128usize {
+            let blk = self.buf;
+            compressBlock(self, blk);
+            self.buf_len = 0usize;
+        }
+    }
+    while pos + 128usize <= data.len() {
+        compressBlock(self, data[pos..(pos + 128usize)]);
+        pos += 128usize;
+    }
+    while pos < data.len() {
+        self.buf[self.buf_len] = data[pos];
+        self.buf_len += 1usize;
+        pos += 1usize;
+    }
+}
+
+func finalizePad(self: inout Sha512) {
+    let bit_hi = (self.total_hi << 3u64) | (self.total_lo >> 61u64);
+    let bit_lo = self.total_lo << 3u64;
+    let pad: [1]u8 = [0x80u8];
+    self.write(pad);
+    let zeros: [128]u8 = [0u8; 128];
+    if self.buf_len > 112usize {
+        let n = 128usize - self.buf_len;
+        self.write(zeros[0usize..n]);
+    }
+    let rem = 112usize - self.buf_len;
+    if rem > 0usize { self.write(zeros[0usize..rem]); }
+    let len_be: [16]u8 = [
+        cast!(u8)((bit_hi >> 56u64) & 0xFFu64), cast!(u8)((bit_hi >> 48u64) & 0xFFu64),
+        cast!(u8)((bit_hi >> 40u64) & 0xFFu64), cast!(u8)((bit_hi >> 32u64) & 0xFFu64),
+        cast!(u8)((bit_hi >> 24u64) & 0xFFu64), cast!(u8)((bit_hi >> 16u64) & 0xFFu64),
+        cast!(u8)((bit_hi >> 8u64) & 0xFFu64),  cast!(u8)(bit_hi & 0xFFu64),
+        cast!(u8)((bit_lo >> 56u64) & 0xFFu64), cast!(u8)((bit_lo >> 48u64) & 0xFFu64),
+        cast!(u8)((bit_lo >> 40u64) & 0xFFu64), cast!(u8)((bit_lo >> 32u64) & 0xFFu64),
+        cast!(u8)((bit_lo >> 24u64) & 0xFFu64), cast!(u8)((bit_lo >> 16u64) & 0xFFu64),
+        cast!(u8)((bit_lo >> 8u64) & 0xFFu64),  cast!(u8)(bit_lo & 0xFFu64),
+    ];
+    self.write(len_be);
+}
+
+// Applies FIPS 180-4 padding and returns the final 64-byte SHA-512 digest.
+// Mutates the hasher state; do not call `write` or `finish` again on the same instance.
+pub func finish(self: inout Sha512) -> [64]u8 {
+    finalizePad(self);
+    var out: [64]u8 = [0u8; 64];
+    for i in 0usize..8usize {
+        let w = self.h[i];
+        out[i * 8usize] = cast!(u8)((w >> 56u64) & 0xFFu64);
+        out[i * 8usize + 1usize] = cast!(u8)((w >> 48u64) & 0xFFu64);
+        out[i * 8usize + 2usize] = cast!(u8)((w >> 40u64) & 0xFFu64);
+        out[i * 8usize + 3usize] = cast!(u8)((w >> 32u64) & 0xFFu64);
+        out[i * 8usize + 4usize] = cast!(u8)((w >> 24u64) & 0xFFu64);
+        out[i * 8usize + 5usize] = cast!(u8)((w >> 16u64) & 0xFFu64);
+        out[i * 8usize + 6usize] = cast!(u8)((w >> 8u64) & 0xFFu64);
+        out[i * 8usize + 7usize] = cast!(u8)(w & 0xFFu64);
+    }
+    return out;
+}
+
+// Finalizes a SHA-384 hasher (created via `sha384New`) and returns the 48-byte SHA-384 digest.
+// Mutates the hasher state; do not call `write` or `finish384` again on the same instance.
+pub func finish384(self: inout Sha512) -> [48]u8 {
+    let full = self.finish();
+    var out: [48]u8 = [0u8; 48];
+    for i in 0usize..48usize { out[i] = full[i]; }
+    return out;
+}
+
+// Computes the 64-byte SHA-512 digest of `data` in one shot.
+pub func hash(data: in [u8]) -> [64]u8 {
+    var st = sha512New();
+    st.write(data);
+    return st.finish();
+}
+
+// Computes the SHA-512 digest of `data` and returns it as a 128-character lowercase hexadecimal string.
+pub func hashHex(data: in [u8]) -> String {
+    let d = hash(data);
+    return hex.encode(d);
+}
+
+// Computes the 48-byte SHA-384 digest of `data` in one shot.
+pub func hash384(data: in [u8]) -> [48]u8 {
+    var st = sha384New();
+    st.write(data);
+    return st.finish384();
+}
+
+// Computes the SHA-384 digest of `data` and returns it as a 96-character lowercase hexadecimal string.
+pub func hash384Hex(data: in [u8]) -> String {
+    let d = hash384(data);
+    return hex.encode(d);
+}

@@ -1,0 +1,122 @@
+// 10_concurrency.lm — Structured concurrency, Atomic, Mutex, channels, and std.parallel.
+//
+// Lumen guarantees data-race-free concurrency at compile time:
+//   - `scope { spawn { ... } }` joins all tasks before exiting and before dropping locals.
+//   - Only `Send` types can cross task boundaries.
+//   - Disjoint borrows (`in` shared / `inout` exclusive) are checked statically.
+//
+// Run with:
+//   ./lumen run examples/10_concurrency.lm
+
+import std.io;
+import std.parallel;
+import std.sync;
+import std.sync.{read, write};
+
+func squareI64(x: in i64) -> i64 {
+    return x * x;
+}
+
+func addI64(acc: own i64, x: in i64) -> i64 {
+    return acc + x;
+}
+
+func main() -> i32 {
+    // 1. Structured concurrency with shared `in` reads, disjoint `inout` writes,
+    //    `Atomic!(T)`, `Mutex!(T)`, and `std.sync.RwLock!(T)`.
+    let multiplier = 3;
+    var left_result = 0;
+    var right_result = 0;
+    let counter = Atomic.new!(i64)(0i64);
+    let mu = Mutex.new!(i32)(0);
+    let rw = sync.rwLockNew!(i32)(10);
+
+    scope {
+        spawn {
+            left_result = 7 * multiplier;
+            for i in 0..50 {
+                let _ = i;
+                let _ = counter.fetchAdd(1i64);
+            }
+            mu.lock(func(v: inout i32) {
+                    v += 15;
+            });
+            rw.write(func(v: inout i32) {
+                    v += 5;
+            });
+        }
+        spawn {
+            right_result = 11 * multiplier;
+            for i in 0..50 {
+                let _ = i;
+                let _ = counter.fetchAdd(1i64);
+            }
+            mu.lock(func(v: inout i32) {
+                    v += 27;
+            });
+            rw.write(func(v: inout i32) {
+                    v += 10;
+            });
+        }
+    } // Both spawned tasks are guaranteed to have finished here.
+
+    var mu_val = 0;
+    mu.lock(func(v: inout i32) {
+            mu_val = v;
+    });
+    var rw_val = 0;
+    rw.read(func(v: in i32) {
+            rw_val = v;
+    });
+
+    // 2. Typed MPMC `channel!(T)`: `rx.recv()` returns `None` once all senders drop.
+    let(tx1, rx) = channel!(i32)();
+    let tx2 = tx1.clone();
+
+    scope {
+        spawn {
+            tx1.send(10);
+            tx1.send(20);
+            dispose(tx1);
+        }
+        spawn {
+            tx2.send(30);
+            tx2.send(40);
+            dispose(tx2);
+        }
+    }
+
+    var chan_sum = 0;
+    var open = true;
+    while open {
+        match rx.recv() {
+            Some(v) => {
+                chan_sum += v;
+            }
+            None => {
+                open = false;
+            }
+        }
+    }
+
+    // 3. Data-parallel map/reduce via `std.parallel`.
+    var xs = List.new!(i64)();
+    for i in 1i64..11i64 {
+        xs.push(i);
+    }
+    let squares = parallel.map!(i64, i64)(xs, squareI64);
+    let sum_of_squares = parallel.reduce!(i64)(squares, 0i64, addI64);
+
+    if left_result != 21 || right_result != 33 || counter.load() != 100i64 {
+        return 1;
+    }
+    if mu_val != 42 || rw_val != 25 || chan_sum != 100 || sum_of_squares != 385i64 {
+        return 2;
+    }
+
+    io.printf("Structured tasks: left=%d right=%d atomic=%d\n", left_result, right_result, counter.load());
+    io.printf("Synchronized state: mutex=%d rwlock=%d\n", mu_val, rw_val);
+    io.printf("Channel total: %d\n", chan_sum);
+    io.printf("Parallel sum of squares (1..10): %d\n", sum_of_squares);
+    return 0;
+}

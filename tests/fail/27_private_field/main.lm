@@ -1,0 +1,5 @@
+// EXPECT_ERROR: private
+import secret.{Secret};
+func main() {
+    let _ = Secret { val: 1 };
+}

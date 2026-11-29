@@ -1,0 +1,590 @@
+// Hashing interfaces, non-cryptographic hash functions, and checksums (freestanding).
+// Provides `Hasher`, `Hash`, `Hasher64`, streaming `Fnv1a64`, `XxHash64`, `SipHash13`,
+// `Crc32` (IEEE/Castagnoli), `Crc64` (ECMA-182), `Adler32`, and one-shot MurmurHash3.
+
+import std.bits;
+
+// Streaming byte sink interface consumed by `Hash` implementations.
+pub interface Hasher {
+    // Feeds `bytes` into the hasher state.
+    func write(self: inout Self, bytes: in [u8]);
+}
+
+// Interface for types whose values can be hashed into any `Hasher`.
+pub interface Hash {
+    // Feeds a canonical byte representation of `self` into hasher `h`.
+    func hash!(H: Hasher)(self: in Self, h: inout H);
+}
+
+// Streaming 64-bit hasher interface supporting writing, finalizing, and resetting.
+pub interface Hasher64 {
+    // Feeds `bytes` into the hasher state.
+    func write(self: inout Self, bytes: in [u8]);
+    // Finalizes and returns the 64-bit hash digest without mutating `self`.
+    func finish(self: in Self) -> u64;
+    // Resets the hasher back to its initial state (preserving any configured seed or key).
+    func reset(self: inout Self);
+}
+
+func readU32Le(b: in [u8], off: usize) -> u32 {
+    return cast!(u32)(b[off]) |
+           (cast!(u32)(b[off + 1usize]) << 8u32) |
+           (cast!(u32)(b[off + 2usize]) << 16u32) |
+           (cast!(u32)(b[off + 3usize]) << 24u32);
+}
+
+func readU64Le(b: in [u8], off: usize) -> u64 {
+    return cast!(u64)(b[off]) |
+           (cast!(u64)(b[off + 1usize]) << 8u64) |
+           (cast!(u64)(b[off + 2usize]) << 16u64) |
+           (cast!(u64)(b[off + 3usize]) << 24u64) |
+           (cast!(u64)(b[off + 4usize]) << 32u64) |
+           (cast!(u64)(b[off + 5usize]) << 40u64) |
+           (cast!(u64)(b[off + 6usize]) << 48u64) |
+           (cast!(u64)(b[off + 7usize]) << 56u64);
+}
+
+// Streaming 64-bit FNV-1a non-cryptographic hasher.
+pub struct Fnv1a64 {
+    state: u64,
+}
+
+// Creates a new `Fnv1a64` initialized with the standard 64-bit FNV offset basis (`0xCBF29CE484222325`).
+pub func fnv1a64New() -> Fnv1a64 {
+    return Fnv1a64 { state: 0xCBF29CE484222325u64 };
+}
+
+// Absorbs `bytes` into the FNV-1a 64-bit state.
+pub func write(self: inout Fnv1a64, bytes: in [u8]) {
+    for i in 0usize..bytes.len() {
+        self.state = self.state ^ cast!(u64)(bytes[i]);
+        self.state = self.state *% 0x100000001B3u64;
+    }
+}
+
+// Returns the current 64-bit FNV-1a digest without modifying `self`.
+pub func finish(self: in Fnv1a64) -> u64 {
+    return self.state;
+}
+
+// Resets `self` to the FNV-1a 64-bit offset basis.
+pub func reset(self: inout Fnv1a64) {
+    self.state = 0xCBF29CE484222325u64;
+}
+
+impl Hasher for Fnv1a64;
+impl Hasher64 for Fnv1a64;
+
+// --- XXHash64 ---
+const XX_P1: u64 = 11400714785074694791u64;
+const XX_P2: u64 = 14029467366897019727u64;
+const XX_P3: u64 = 1609587929392839161u64;
+const XX_P4: u64 = 9650029242287828579u64;
+const XX_P5: u64 = 2870177450012600261u64;
+
+func xxRound(acc: u64, input: u64) -> u64 {
+    var a = acc +% (input *% XX_P2);
+    a = bits.rotateLeft(a, 31u32);
+    return a *% XX_P1;
+}
+
+func xxMergeRound(acc: u64, val: u64) -> u64 {
+    let v = xxRound(0u64, val);
+    var a = acc ^ v;
+    return a *% XX_P1 +% XX_P4;
+}
+
+// Streaming XXHash64 (XXH64) 64-bit non-cryptographic hasher.
+pub struct XxHash64 {
+    seed: u64,
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    buf: [32]u8,
+    buf_len: usize,
+}
+
+// Creates a new `XxHash64` hasher initialized with `seed`.
+pub func xxHash64New(seed: u64) -> XxHash64 {
+    return XxHash64 {
+        seed: seed,
+        total_len: 0u64,
+        v1: seed +% XX_P1 +% XX_P2,
+        v2: seed +% XX_P2,
+        v3: seed,
+        v4: seed -% XX_P1,
+        buf: [0u8; 32],
+        buf_len: 0usize,
+    };
+}
+
+// Resets `self` to its initial empty state while preserving the original seed.
+pub func reset(self: inout XxHash64) {
+    self.total_len = 0u64;
+    self.v1 = self.seed +% XX_P1 +% XX_P2;
+    self.v2 = self.seed +% XX_P2;
+    self.v3 = self.seed;
+    self.v4 = self.seed -% XX_P1;
+    self.buf_len = 0usize;
+}
+
+// Absorbs `bytes` into the streaming XXHash64 state in 32-byte stripes.
+pub func write(self: inout XxHash64, bytes: in [u8]) {
+    self.total_len = self.total_len +% cast!(u64)(bytes.len());
+    var i: usize = 0usize;
+    if self.buf_len > 0usize && self.buf_len + bytes.len() >= 32usize {
+        while self.buf_len < 32usize {
+            self.buf[self.buf_len] = bytes[i];
+            self.buf_len += 1usize;
+            i += 1usize;
+        }
+        self.v1 = xxRound(self.v1, readU64Le(self.buf, 0usize));
+        self.v2 = xxRound(self.v2, readU64Le(self.buf, 8usize));
+        self.v3 = xxRound(self.v3, readU64Le(self.buf, 16usize));
+        self.v4 = xxRound(self.v4, readU64Le(self.buf, 24usize));
+        self.buf_len = 0usize;
+    }
+    while i + 32usize <= bytes.len() {
+        self.v1 = xxRound(self.v1, readU64Le(bytes, i));
+        self.v2 = xxRound(self.v2, readU64Le(bytes, i + 8usize));
+        self.v3 = xxRound(self.v3, readU64Le(bytes, i + 16usize));
+        self.v4 = xxRound(self.v4, readU64Le(bytes, i + 24usize));
+        i += 32usize;
+    }
+    while i < bytes.len() {
+        self.buf[self.buf_len] = bytes[i];
+        self.buf_len += 1usize;
+        i += 1usize;
+    }
+}
+
+// Computes and returns the finalized 64-bit XXHash64 digest without mutating `self`.
+pub func finish(self: in XxHash64) -> u64 {
+    var h: u64 = 0u64;
+    if self.total_len >= 32u64 {
+        h = bits.rotateLeft(self.v1, 1u32) +% bits.rotateLeft(self.v2, 7u32) +%
+            bits.rotateLeft(self.v3, 12u32) +% bits.rotateLeft(self.v4, 18u32);
+        h = xxMergeRound(h, self.v1);
+        h = xxMergeRound(h, self.v2);
+        h = xxMergeRound(h, self.v3);
+        h = xxMergeRound(h, self.v4);
+    } else {
+        h = self.seed +% XX_P5;
+    }
+    h = h +% self.total_len;
+    var p: usize = 0usize;
+    while p + 8usize <= self.buf_len {
+        let k1 = xxRound(0u64, readU64Le(self.buf, p));
+        h = h ^ k1;
+        h = bits.rotateLeft(h, 27u32) *% XX_P1 +% XX_P4;
+        p += 8usize;
+    }
+    if p + 4usize <= self.buf_len {
+        h = h ^ (cast!(u64)(readU32Le(self.buf, p)) *% XX_P1);
+        h = bits.rotateLeft(h, 23u32) *% XX_P2 +% XX_P3;
+        p += 4usize;
+    }
+    while p < self.buf_len {
+        h = h ^ (cast!(u64)(self.buf[p]) *% XX_P5);
+        h = bits.rotateLeft(h, 11u32) *% XX_P1;
+        p += 1usize;
+    }
+    h = h ^ (h >> 33u64);
+    h = h *% XX_P2;
+    h = h ^ (h >> 29u64);
+    h = h *% XX_P3;
+    h = h ^ (h >> 32u64);
+    return h;
+}
+
+impl Hasher for XxHash64;
+impl Hasher64 for XxHash64;
+
+// Streaming keyed SipHash-1-3 64-bit pseudorandom function (suitable for hash-table DoS protection).
+pub struct SipHash13 {
+    k0: u64,
+    k1: u64,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    tail: [8]u8,
+    tail_len: usize,
+    total_len: u64,
+}
+
+func sipRound(v0: inout u64, v1: inout u64, v2: inout u64, v3: inout u64) {
+    v0 = v0 +% v1; v1 = bits.rotateLeft(v1, 13u32); v1 = v1 ^ v0; v0 = bits.rotateLeft(v0, 32u32);
+    v2 = v2 +% v3; v3 = bits.rotateLeft(v3, 16u32); v3 = v3 ^ v2;
+    v0 = v0 +% v3; v3 = bits.rotateLeft(v3, 21u32); v3 = v3 ^ v0;
+    v2 = v2 +% v1; v1 = bits.rotateLeft(v1, 17u32); v1 = v1 ^ v2; v2 = bits.rotateLeft(v2, 32u32);
+}
+
+// Creates a new `SipHash13` hasher keyed by the 128-bit key `(k0, k1)`.
+pub func sipHash13New(k0: u64, k1: u64) -> SipHash13 {
+    return SipHash13 {
+        k0: k0,
+        k1: k1,
+        v0: k0 ^ 0x736F6D6570736575u64,
+        v1: k1 ^ 0x646F72616E646F6Du64,
+        v2: k0 ^ 0x6C7967656E657261u64,
+        v3: k1 ^ 0x7465646279746573u64,
+        tail: [0u8; 8],
+        tail_len: 0usize,
+        total_len: 0u64,
+    };
+}
+
+// Resets `self` to its initial empty state while preserving the configured key `(k0, k1)`.
+pub func reset(self: inout SipHash13) {
+    self.v0 = self.k0 ^ 0x736F6D6570736575u64;
+    self.v1 = self.k1 ^ 0x646F72616E646F6Du64;
+    self.v2 = self.k0 ^ 0x6C7967656E657261u64;
+    self.v3 = self.k1 ^ 0x7465646279746573u64;
+    self.tail_len = 0usize;
+    self.total_len = 0u64;
+}
+
+// Absorbs `bytes` into the SipHash-1-3 state in 8-byte blocks.
+pub func write(self: inout SipHash13, bytes: in [u8]) {
+    self.total_len = self.total_len +% cast!(u64)(bytes.len());
+    var i: usize = 0usize;
+    if self.tail_len > 0usize && self.tail_len + bytes.len() >= 8usize {
+        while self.tail_len < 8usize {
+            self.tail[self.tail_len] = bytes[i];
+            self.tail_len += 1usize;
+            i += 1usize;
+        }
+        let m = readU64Le(self.tail, 0usize);
+        self.v3 = self.v3 ^ m;
+        sipRound(self.v0, self.v1, self.v2, self.v3);
+        self.v0 = self.v0 ^ m;
+        self.tail_len = 0usize;
+    }
+    while i + 8usize <= bytes.len() {
+        let m = readU64Le(bytes, i);
+        self.v3 = self.v3 ^ m;
+        sipRound(self.v0, self.v1, self.v2, self.v3);
+        self.v0 = self.v0 ^ m;
+        i += 8usize;
+    }
+    while i < bytes.len() {
+        self.tail[self.tail_len] = bytes[i];
+        self.tail_len += 1usize;
+        i += 1usize;
+    }
+}
+
+// Finalizes and returns the 64-bit SipHash-1-3 digest without mutating `self`.
+pub func finish(self: in SipHash13) -> u64 {
+    var v0 = self.v0;
+    var v1 = self.v1;
+    var v2 = self.v2;
+    var v3 = self.v3;
+    var b: u64 = (self.total_len & 0xFFu64) << 56u64;
+    for i in 0usize..self.tail_len {
+        b = b | (cast!(u64)(self.tail[i]) << cast!(u64)(i * 8usize));
+    }
+    v3 = v3 ^ b;
+    sipRound(v0, v1, v2, v3);
+    v0 = v0 ^ b;
+    v2 = v2 ^ 0xFFu64;
+    sipRound(v0, v1, v2, v3);
+    sipRound(v0, v1, v2, v3);
+    sipRound(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+impl Hasher for SipHash13;
+impl Hasher64 for SipHash13;
+
+// Streaming 32-bit cyclic redundancy check (CRC-32) supporting IEEE and Castagnoli polynomials.
+pub struct Crc32 {
+    poly: u32,
+    state: u32,
+}
+
+// Creates a new `Crc32` using the standard IEEE 802.3 reflected polynomial (`0xEDB88320`).
+pub func crc32Ieee() -> Crc32 {
+    return Crc32 { poly: 0xEDB88320u32, state: 0xFFFFFFFFu32 };
+}
+
+// Creates a new `Crc32` using the Castagnoli (CRC-32C) reflected polynomial (`0x82F63B78`).
+pub func crc32Castagnoli() -> Crc32 {
+    return Crc32 { poly: 0x82F63B78u32, state: 0xFFFFFFFFu32 };
+}
+
+// Updates the CRC-32 checksum state with `bytes`.
+pub func write(self: inout Crc32, bytes: in [u8]) {
+    var c = self.state;
+    let poly = self.poly;
+    for i in 0usize..bytes.len() {
+        c = c ^ cast!(u32)(bytes[i]);
+        for _ in 0..8 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ poly;
+            } else {
+                c = c >> 1u32;
+            }
+        }
+    }
+    self.state = c;
+}
+
+// Returns the finalized 32-bit CRC checksum without mutating `self`.
+pub func finish(self: in Crc32) -> u32 {
+    return ~self.state;
+}
+
+// Resets `self` to the initial CRC-32 state while preserving the configured polynomial.
+pub func reset(self: inout Crc32) {
+    self.state = 0xFFFFFFFFu32;
+}
+
+// Streaming 64-bit CRC-64/XZ checksum (reflected ECMA-182 polynomial `0xC96C5795D7870F42`).
+pub struct Crc64 {
+    state: u64,
+}
+
+// Creates a new `Crc64` checksum initialized to `0xFFFFFFFFFFFFFFFF`.
+pub func crc64New() -> Crc64 {
+    return Crc64 { state: 0xFFFFFFFFFFFFFFFFu64 };
+}
+
+// Updates the CRC-64 checksum state with `bytes`.
+pub func write(self: inout Crc64, bytes: in [u8]) {
+    var c = self.state;
+    let poly: u64 = 0xC96C5795D7870F42u64;
+    for i in 0usize..bytes.len() {
+        c = c ^ cast!(u64)(bytes[i]);
+        for _ in 0..8 {
+            if (c & 1u64) != 0u64 {
+                c = (c >> 1u64) ^ poly;
+            } else {
+                c = c >> 1u64;
+            }
+        }
+    }
+    self.state = c;
+}
+
+// Returns the finalized 64-bit CRC-64 checksum without mutating `self`.
+pub func finish(self: in Crc64) -> u64 {
+    return ~self.state;
+}
+
+// Resets `self` to its initial empty CRC-64 state.
+pub func reset(self: inout Crc64) {
+    self.state = 0xFFFFFFFFFFFFFFFFu64;
+}
+
+impl Hasher for Crc64;
+impl Hasher64 for Crc64;
+
+// Streaming Adler-32 checksum (RFC 1950 / zlib).
+pub struct Adler32 {
+    a: u32,
+    b: u32,
+}
+
+// Creates a new `Adler32` checksum initialized with `(a = 1, b = 0)`.
+pub func adler32New() -> Adler32 {
+    return Adler32 { a: 1u32, b: 0u32 };
+}
+
+// Updates the Adler-32 checksum state with `bytes`.
+pub func write(self: inout Adler32, bytes: in [u8]) {
+    var a = self.a;
+    var b = self.b;
+    for i in 0usize..bytes.len() {
+        a = (a + cast!(u32)(bytes[i])) % 65521u32;
+        b = (b + a) % 65521u32;
+    }
+    self.a = a;
+    self.b = b;
+}
+
+// Returns the finalized 32-bit Adler-32 checksum `(b << 16) | a` without mutating `self`.
+pub func finish(self: in Adler32) -> u32 {
+    return (self.b << 16u32) | self.a;
+}
+
+// Resets `self` to its initial empty Adler-32 state `(a = 1, b = 0)`.
+pub func reset(self: inout Adler32) {
+    self.a = 1u32;
+    self.b = 0u32;
+}
+
+// Computes the 32-bit MurmurHash3 (`MurmurHash3_x86_32`) digest of `data` with `seed`.
+pub func murmurHash3(data: in [u8], seed: u32) -> u32 {
+    let c1: u32 = 0xCC9E2D51u32;
+    let c2: u32 = 0x1B873593u32;
+    var h = seed;
+    let nblocks = data.len() / 4usize;
+    for bi in 0usize..nblocks {
+        var k = readU32Le(data, bi * 4usize);
+        k = k *% c1;
+        k = bits.rotateLeft32(k, 15u32);
+        k = k *% c2;
+        h = h ^ k;
+        h = bits.rotateLeft32(h, 13u32);
+        h = h *% 5u32 +% 0xE6546B64u32;
+    }
+    let tail_off = nblocks * 4usize;
+    let rem = data.len() - tail_off;
+    var k1: u32 = 0u32;
+    if rem >= 3usize { k1 = k1 ^ (cast!(u32)(data[tail_off + 2usize]) << 16u32); }
+    if rem >= 2usize { k1 = k1 ^ (cast!(u32)(data[tail_off + 1usize]) << 8u32); }
+    if rem >= 1usize {
+        k1 = k1 ^ cast!(u32)(data[tail_off]);
+        k1 = k1 *% c1;
+        k1 = bits.rotateLeft32(k1, 15u32);
+        k1 = k1 *% c2;
+        h = h ^ k1;
+    }
+    h = h ^ cast!(u32)(data.len());
+    h = h ^ (h >> 16u32);
+    h = h *% 0x85EBCA6Bu32;
+    h = h ^ (h >> 13u32);
+    h = h *% 0xC2B2AE35u32;
+    h = h ^ (h >> 16u32);
+    return h;
+}
+
+func fmix64(k: u64) -> u64 {
+    var v = k;
+    v = v ^ (v >> 33u64);
+    v = v *% 0xFF51AFD7ED558CCDu64;
+    v = v ^ (v >> 33u64);
+    v = v *% 0xC4CEB9FE1A85EC53u64;
+    v = v ^ (v >> 33u64);
+    return v;
+}
+
+// Computes the 128-bit MurmurHash3 (`MurmurHash3_x64_128`) digest of `data` with `seed`, returning `(h1, h2)`.
+pub func murmurHash3_128(data: in [u8], seed: u32) -> (u64, u64) {
+    let c1: u64 = 0x87C37B91114253D5u64;
+    let c2: u64 = 0x4CF5AD432745937Fu64;
+    var h1 = cast!(u64)(seed);
+    var h2 = cast!(u64)(seed);
+    let nblocks = data.len() / 16usize;
+    for bi in 0usize..nblocks {
+        let off = bi * 16usize;
+        var k1 = readU64Le(data, off);
+        var k2 = readU64Le(data, off + 8usize);
+        k1 = k1 *% c1; k1 = bits.rotateLeft(k1, 31u32); k1 = k1 *% c2; h1 = h1 ^ k1;
+        h1 = bits.rotateLeft(h1, 27u32); h1 = h1 +% h2; h1 = h1 *% 5u64 +% 0x52DCE729u64;
+        k2 = k2 *% c2; k2 = bits.rotateLeft(k2, 33u32); k2 = k2 *% c1; h2 = h2 ^ k2;
+        h2 = bits.rotateLeft(h2, 31u32); h2 = h2 +% h1; h2 = h2 *% 5u64 +% 0x38495AB5u64;
+    }
+    let tail = nblocks * 16usize;
+    let rem = data.len() - tail;
+    var k1: u64 = 0u64;
+    var k2: u64 = 0u64;
+    if rem > 8usize {
+        var idx = rem;
+        while idx > 8usize {
+            idx -= 1usize;
+            k2 = k2 ^ (cast!(u64)(data[tail + idx]) << cast!(u64)((idx - 8usize) * 8usize));
+        }
+        k2 = k2 *% c2; k2 = bits.rotateLeft(k2, 33u32); k2 = k2 *% c1; h2 = h2 ^ k2;
+    }
+    if rem >= 1usize {
+        var lim = rem;
+        if lim > 8usize { lim = 8usize; }
+        var idx = lim;
+        while idx > 0usize {
+            idx -= 1usize;
+            k1 = k1 ^ (cast!(u64)(data[tail + idx]) << cast!(u64)(idx * 8usize));
+        }
+        k1 = k1 *% c1; k1 = bits.rotateLeft(k1, 31u32); k1 = k1 *% c2; h1 = h1 ^ k1;
+    }
+    let len64 = cast!(u64)(data.len());
+    h1 = h1 ^ len64;
+    h2 = h2 ^ len64;
+    h1 = h1 +% h2;
+    h2 = h2 +% h1;
+    h1 = fmix64(h1);
+    h2 = fmix64(h2);
+    h1 = h1 +% h2;
+    h2 = h2 +% h1;
+    return (h1, h2);
+}
+
+func hashU64Val!(H: Hasher)(v: u64, h: inout H) {
+    var buf: [8]u8 = [
+        cast!(u8)(v & 0xFFu64),
+        cast!(u8)((v >> 8u64) & 0xFFu64),
+        cast!(u8)((v >> 16u64) & 0xFFu64),
+        cast!(u8)((v >> 24u64) & 0xFFu64),
+        cast!(u8)((v >> 32u64) & 0xFFu64),
+        cast!(u8)((v >> 40u64) & 0xFFu64),
+        cast!(u8)((v >> 48u64) & 0xFFu64),
+        cast!(u8)((v >> 56u64) & 0xFFu64),
+    ];
+    h.write(buf);
+}
+
+// Hashes a `bool` by writing a single byte (`0` for `false`, `1` for `true`).
+pub func hash!(H: Hasher)(self: in bool, h: inout H) {
+    var b: u8 = 0u8;
+    if self { b = 1u8; }
+    let buf: [1]u8 = [b];
+    h.write(buf);
+}
+
+// Hashes a `char` as its 64-bit little-endian Unicode scalar value.
+pub func hash!(H: Hasher)(self: in char, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes an `i8` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in i8, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes an `i16` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in i16, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes an `i32` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in i32, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes an `i64` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in i64, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes an `isize` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in isize, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes a `u8` by writing its single byte value.
+pub func hash!(H: Hasher)(self: in u8, h: inout H) { let buf: [1]u8 = [self]; h.write(buf); }
+
+// Hashes a `u16` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in u16, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes a `u32` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in u32, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes a `u64` as 8 little-endian bytes.
+pub func hash!(H: Hasher)(self: in u64, h: inout H) { hashU64Val!(H)(self, h); }
+
+// Hashes a `usize` as a 64-bit little-endian integer.
+pub func hash!(H: Hasher)(self: in usize, h: inout H) { hashU64Val!(H)(cast!(u64)(self), h); }
+
+// Hashes a `String` by writing its UTF-8 bytes followed by a `0xFF` delimiter byte to prevent prefix collisions.
+pub func hash!(H: Hasher)(self: in String, h: inout H) {
+    h.write(self.bytes());
+    let term: [1]u8 = [0xFFu8];
+    h.write(term);
+}
+
+impl Hash for bool;
+impl Hash for char;
+impl Hash for i8;
+impl Hash for i16;
+impl Hash for i32;
+impl Hash for i64;
+impl Hash for isize;
+impl Hash for u8;
+impl Hash for u16;
+impl Hash for u32;
+impl Hash for u64;
+impl Hash for usize;
+impl Hash for String;

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: overflow
+const X: i8 = 100 + 100;
+func main() { let _ = X; }

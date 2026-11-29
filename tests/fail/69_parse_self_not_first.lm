@@ -1,0 +1,4 @@
+// EXPECT_ERROR: self
+struct S { x: i32 }
+func f(a: i32, self: in S) -> i32 { return a + self.x; }
+func main() {}

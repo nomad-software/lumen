@@ -1,0 +1,4 @@
+// EXPECT_ERROR: cannot cast to 'bool'
+func main() {
+    let _ = cast!(bool)(1);
+}

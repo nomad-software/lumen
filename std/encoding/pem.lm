@@ -1,0 +1,71 @@
+// Privacy-Enhanced Mail (PEM) block encoding and decoding (RFC 7468).
+
+import std.strings;
+import std.encoding.base64;
+
+// A decoded PEM block containing its header label and raw binary payload.
+pub struct Block {
+    pub block_type: String, // Label text between `-----BEGIN ` and `-----` (for example `"CERTIFICATE"`).
+    pub bytes: List!(u8),   // Base64-decoded payload bytes.
+}
+
+// Encodes `data` into an RFC 7468 PEM block labeled `block_type` with 64-character line wrapping.
+pub func encode(block_type: in str, data: in [u8]) -> String {
+    let b64 = base64.encodeStd(data);
+    var out = String.new();
+    out.pushStr("-----BEGIN ");
+    out.pushStr(block_type);
+    out.pushStr("-----\n");
+    appendWrapped64(out, b64.bytes());
+    out.pushStr("-----END ");
+    out.pushStr(block_type);
+    out.pushStr("-----\n");
+    return out;
+}
+
+func appendWrapped64(out: inout String, bs: in [u8]) {
+    var pos: usize = 0usize;
+    while pos < bs.len() {
+        var end = pos + 64usize;
+        if end > bs.len() { end = bs.len(); }
+        out.pushStr(String.fromUtf8(bs[pos..end]).orPanic("pem b64"));
+        out.push('\n');
+        pos = end;
+    }
+}
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("pem slice");
+}
+
+// Decodes the first PEM block found in `src`, ignoring any surrounding preamble or trailing text.
+// Returns an error string if no matching `BEGIN`/`END` block is found or if its Base64 payload is invalid.
+pub func decode(src: in str) -> Result!(Block, String) {
+    let lines = strings.splitLines(src);
+    var in_block = false;
+    var btype = String.new();
+    var b64 = String.new();
+    for i in 0usize..lines.len() {
+        let line = strings.trim(lines[i]);
+        if !in_block {
+            if strings.startsWith(line, "-----BEGIN ") && strings.endsWith(line, "-----") && line.len() > 16usize {
+                btype = sliceStr(line.bytes(), 11usize, line.len() - 5usize);
+                in_block = true;
+            }
+        } else {
+            var expected_end = String.from("-----END ");
+            expected_end.pushStr(btype);
+            expected_end.pushStr("-----");
+            if strEq(line, expected_end) {
+                match base64.decodeStd(b64) {
+                    Ok(raw) => { return Ok(Block { block_type: btype, bytes: raw }); }
+                    Err(_) => { return Err(String.from("invalid base64 in PEM block")); }
+                }
+            }
+            b64.pushStr(line);
+        }
+    }
+    return Err(String.from("no valid PEM block found"));
+}

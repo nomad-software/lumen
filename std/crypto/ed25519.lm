@@ -1,0 +1,436 @@
+// RFC 8032 Ed25519 signing (constant-time) and strict canonical verification (freestanding).
+// Field arithmetic over GF(2^255 - 19) using 16 x 16-bit signed limbs (TweetNaCl style — exact, overflow-free in i64!).
+
+import std.crypto.sha512;
+import std.crypto.consttime;
+
+// 16 signed 64-bit limbs, radix 2^16
+struct Fe {
+    v: [16]i64,
+}
+
+func feZero() -> Fe { return Fe { v: [0i64; 16] }; }
+func feOne() -> Fe {
+    var f = feZero();
+    f.v[0usize] = 1i64;
+    return f;
+}
+
+func feD() -> Fe {
+    // d = -121665 / 121666 mod (2^255 - 19)
+    return Fe { v: [
+        0x78a3i64, 0x1359i64, 0x4dcai64, 0x75ebi64,
+        0xd8abi64, 0x4141i64, 0x0a4di64, 0x0070i64,
+        0xe898i64, 0x7779i64, 0x4079i64, 0x8cc7i64,
+        0xfe73i64, 0x2b6fi64, 0x6ceei64, 0x5203i64,
+    ] };
+}
+
+func fe2D() -> Fe {
+    return Fe { v: [
+        0xf159i64, 0x26b2i64, 0x9b94i64, 0xebd6i64,
+        0xb156i64, 0x8283i64, 0x149ai64, 0x00e0i64,
+        0xd130i64, 0xeef3i64, 0x80f2i64, 0x198ei64,
+        0xfce7i64, 0x56dfi64, 0xd9dci64, 0x2406i64,
+    ] };
+}
+
+func feSqrtM1() -> Fe {
+    // 2^((p-1)/4) mod p
+    return Fe { v: [
+        0xa0b0i64, 0x4a0ei64, 0x1b27i64, 0xc4eei64,
+        0xe478i64, 0xad2fi64, 0x1806i64, 0x2f43i64,
+        0xd7a7i64, 0x3dfbi64, 0x0099i64, 0x2b4di64,
+        0xdf0bi64, 0x4fc1i64, 0x2480i64, 0x2b83i64,
+    ] };
+}
+
+func feBx() -> Fe {
+    return Fe { v: [
+        0xd51ai64, 0x8f25i64, 0x2d60i64, 0xc956i64,
+        0xa7b2i64, 0x9525i64, 0xc760i64, 0x692ci64,
+        0xdc5ci64, 0xfdd6i64, 0xe231i64, 0xc0a4i64,
+        0x53fei64, 0xcd6ei64, 0x36d3i64, 0x2169i64,
+    ] };
+}
+
+func feBy() -> Fe {
+    return Fe { v: [
+        0x6658i64, 0x6666i64, 0x6666i64, 0x6666i64,
+        0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+        0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+        0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+    ] };
+}
+
+func feCarry(o: inout Fe) {
+    for i in 0usize..16usize {
+        o.v[i] += 65536i64;
+        let c = o.v[i] >> 16i64;
+        if i < 15usize {
+            o.v[i + 1usize] += c - 1i64;
+        } else {
+            o.v[0usize] += 38i64 * (c - 1i64);
+        }
+        o.v[i] -= c << 16i64;
+    }
+}
+
+func feAdd(a: Fe, b: Fe) -> Fe {
+    var o = feZero();
+    for i in 0usize..16usize { o.v[i] = a.v[i] + b.v[i]; }
+    return o;
+}
+
+func feSub(a: Fe, b: Fe) -> Fe {
+    var o = feZero();
+    for i in 0usize..16usize { o.v[i] = a.v[i] - b.v[i]; }
+    return o;
+}
+
+func feMul(a: Fe, b: Fe) -> Fe {
+    var t: [31]i64 = [0i64; 31];
+    for i in 0usize..16usize {
+        for j in 0usize..16usize {
+            t[i + j] += a.v[i] * b.v[j];
+        }
+    }
+    for i in 0usize..15usize {
+        t[i] += 38i64 * t[i + 16usize];
+    }
+    var o = feZero();
+    for i in 0usize..16usize { o.v[i] = t[i]; }
+    feCarry(o);
+    feCarry(o);
+    return o;
+}
+
+func feSq(a: Fe) -> Fe { return feMul(a, a); }
+
+func feSel(p: inout Fe, q: inout Fe, b: i64) {
+    let c = ~(b - 1i64);
+    for i in 0usize..16usize {
+        let t = c & (p.v[i] ^ q.v[i]);
+        p.v[i] = p.v[i] ^ t;
+        q.v[i] = q.v[i] ^ t;
+    }
+}
+
+func feFromBytes(bs: in [u8]) -> Fe {
+    var o = feZero();
+    for i in 0usize..16usize {
+        o.v[i] = cast!(i64)(bs[2usize * i]) + (cast!(i64)(bs[2usize * i + 1usize]) << 8i64);
+    }
+    o.v[15usize] = o.v[15usize] & 0x7FFFi64;
+    return o;
+}
+
+func feToBytes(n: Fe) -> [32]u8 {
+    var t = n;
+    feCarry(t); feCarry(t); feCarry(t);
+    var m = feZero();
+    for _ in 0usize..2usize {
+        m.v[0usize] = t.v[0usize] - 0xFFEDi64;
+        for i in 1usize..15usize {
+            m.v[i] = t.v[i] - 0xFFFFi64 - ((m.v[i - 1usize] >> 16i64) & 1i64);
+            m.v[i - 1usize] = m.v[i - 1usize] & 0xFFFFi64;
+        }
+        m.v[15usize] = t.v[15usize] - 0x7FFFi64 - ((m.v[14usize] >> 16i64) & 1i64);
+        let b = (m.v[15usize] >> 16i64) & 1i64;
+        m.v[14usize] = m.v[14usize] & 0xFFFFi64;
+        feSel(t, m, 1i64 - b);
+    }
+    var out: [32]u8 = [0u8; 32];
+    for i in 0usize..16usize {
+        out[2usize * i] = cast!(u8)(t.v[i] & 0xFFi64);
+        out[2usize * i + 1usize] = cast!(u8)((t.v[i] >> 8i64) & 0xFFi64);
+    }
+    return out;
+}
+
+func feInv(i: Fe) -> Fe {
+    var c = i;
+    var a: i32 = 253i32;
+    while a >= 0i32 {
+        c = feSq(c);
+        if a != 2i32 && a != 4i32 { c = feMul(c, i); }
+        a -= 1i32;
+    }
+    return c;
+}
+
+func fePow2523(i: Fe) -> Fe {
+    var c = i;
+    var a: i32 = 250i32;
+    while a >= 0i32 {
+        c = feSq(c);
+        if a != 1i32 { c = feMul(c, i); }
+        a -= 1i32;
+    }
+    return c;
+}
+
+func feNeq(a: Fe, b: Fe) -> bool {
+    let ba = feToBytes(a);
+    let bb = feToBytes(b);
+    return !consttime.equal(ba, bb);
+}
+
+func fePar(a: Fe) -> u8 {
+    let ba = feToBytes(a);
+    return ba[0usize] & 1u8;
+}
+
+// Extended twisted Edwards point (X, Y, Z, T) where x=X/Z, y=Y/Z, xy=T/Z
+struct Point {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+func pointNeutral() -> Point {
+    return Point { x: feZero(), y: feOne(), z: feOne(), t: feZero() };
+}
+
+func pointBase() -> Point {
+    let bx = feBx();
+    let by = feBy();
+    return Point { x: bx, y: by, z: feOne(), t: feMul(bx, by) };
+}
+
+func pointAdd(p: Point, q: Point) -> Point {
+    let a = feMul(feSub(p.y, p.x), feSub(q.y, q.x));
+    let b = feMul(feAdd(p.y, p.x), feAdd(q.y, q.x));
+    let c = feMul(feMul(p.t, q.t), fe2D());
+    let d = feMul(feAdd(p.z, p.z), q.z);
+    let e = feSub(b, a);
+    let f = feSub(d, c);
+    let g = feAdd(d, c);
+    let h = feAdd(b, a);
+    return Point {
+        x: feMul(e, f),
+        y: feMul(h, g),
+        z: feMul(g, f),
+        t: feMul(e, h),
+    };
+}
+
+func pointCswap(p: inout Point, q: inout Point, b: i64) {
+    feSel(p.x, q.x, b);
+    feSel(p.y, q.y, b);
+    feSel(p.z, q.z, b);
+    feSel(p.t, q.t, b);
+}
+
+func scalarMult(q_in: Point, s: in [u8]) -> Point {
+    var p = pointNeutral();
+    var q = q_in;
+    var i: i32 = 255i32;
+    while i >= 0i32 {
+        let idx = cast!(usize)(i / 8i32);
+        let bit = cast!(i64)((s[idx] >> cast!(u8)(i & 7i32)) & 1u8);
+        pointCswap(p, q, bit);
+        q = pointAdd(q, p);
+        p = pointAdd(p, p);
+        pointCswap(p, q, bit);
+        i -= 1i32;
+    }
+    return p;
+}
+
+func pointPack(p: Point) -> [32]u8 {
+    let zi = feInv(p.z);
+    let tx = feMul(p.x, zi);
+    let ty = feMul(p.y, zi);
+    var out = feToBytes(ty);
+    out[31usize] = out[31usize] ^ (fePar(tx) << 7u8);
+    return out;
+}
+
+// Strict RFC 8032 canonical point decoding (rejects non-canonical y >= p)
+func isCanonicalFieldBytes(s: in [u8]) -> bool {
+    // p = 2^255 - 19 = 0x7FFF...FFED (little-endian: byte 0 = 0xED, bytes 1..30 = 0xFF, byte 31 = 0x7F)
+    let top = s[31usize] & 0x7Fu8;
+    if top < 0x7Fu8 { return true; }
+    for i in 1usize..31usize {
+        if s[i] < 0xFFu8 { return true; }
+    }
+    return s[0usize] < 0xEDu8;
+}
+
+func pointUnpack(s: in [u8]) -> Option!(Point) {
+    if !isCanonicalFieldBytes(s) { return None; }
+    let y = feFromBytes(s);
+    let num = feSub(feSq(y), feOne());
+    let den = feAdd(feMul(feSq(y), feD()), feOne());
+    let den2 = feSq(den);
+    let den4 = feSq(den2);
+    let den6 = feMul(den4, den2);
+    let t = feMul(feMul(num, den2), feMul(num, den4)); // num^2 * den^6? Wait: TweetNaCl formula is cleaner:
+    let _ = t;
+    // Direct RFC 8032 §5.1.3: x = num * den^3 * (num * den^7)^((p-5)/8)
+    let den3 = feMul(den2, den);
+    let den7 = feMul(den6, den);
+    var x = feMul(feMul(num, den3), fePow2523(feMul(num, den7)));
+    let chk = feMul(feSq(x), den);
+    if feNeq(chk, num) {
+        x = feMul(x, feSqrtM1());
+        if feNeq(feMul(feSq(x), den), num) { return None; }
+    }
+    let sign = (s[31usize] >> 7u8) & 1u8;
+    let x_bytes = feToBytes(x);
+    var is_zero = true;
+    for i in 0usize..32usize { if x_bytes[i] != 0u8 { is_zero = false; break; } }
+    if is_zero && sign == 1u8 { return None; }
+    if fePar(x) != sign { x = feSub(feZero(), x); }
+    return Some(Point { x: x, y: y, z: feOne(), t: feMul(x, y) });
+}
+
+// Scalar reduction modulo L = 2^252 + 27742317777372353535851937790883648493
+func scalarModL(x_in: [64]i64) -> [32]u8 {
+    let l: [32]i64 = [
+        0xedi64, 0xd3i64, 0xf5i64, 0x5ci64, 0x1ai64, 0x63i64, 0x12i64, 0x58i64,
+        0xd6i64, 0x9ci64, 0xf7i64, 0xa2i64, 0xdei64, 0xf9i64, 0xdei64, 0x14i64,
+        0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+        0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0x10i64,
+    ];
+    var x = x_in;
+    var i: i32 = 63i32;
+    while i >= 32i32 {
+        var carry: i64 = 0i64;
+        let k_start = i - 32i32;
+        let k_end = i - 12i32;
+        var j = k_start;
+        while j < k_end {
+            x[cast!(usize)(j)] += carry - 16i64 * x[cast!(usize)(i)] * l[cast!(usize)(j - k_start)];
+            carry = (x[cast!(usize)(j)] + 128i64) >> 8i64;
+            x[cast!(usize)(j)] -= carry * 256i64;
+            j += 1i32;
+        }
+        x[cast!(usize)(j)] += carry;
+        x[cast!(usize)(i)] = 0i64;
+        i -= 1i32;
+    }
+    var carry: i64 = 0i64;
+    for j in 0usize..32usize {
+        x[j] += carry - (x[31usize] >> 4i64) * l[j];
+        carry = x[j] >> 8i64;
+        x[j] = x[j] & 255i64;
+    }
+    for j in 0usize..32usize {
+        x[j] -= carry * l[j];
+    }
+    var out: [32]u8 = [0u8; 32];
+    for j in 0usize..32usize {
+        if j + 1usize < 32usize {
+            x[j + 1usize] += x[j] >> 8i64;
+        }
+        out[j] = cast!(u8)(x[j] & 255i64);
+    }
+    return out;
+}
+
+func reduce64(h: [64]u8) -> [32]u8 {
+    var x: [64]i64 = [0i64; 64];
+    for i in 0usize..64usize { x[i] = cast!(i64)(h[i]); }
+    return scalarModL(x);
+}
+
+func isCanonicalScalar(s: in [u8]) -> bool {
+    // Reject s >= L (strict RFC 8032 canonical S check)
+    let l: [32]u8 = [
+        0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+        0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8,
+    ];
+    var i: usize = 32usize;
+    while i > 0usize {
+        i -= 1usize;
+        if s[i] < l[i] { return true; }
+        if s[i] > l[i] { return false; }
+    }
+    return false; // s == L is non-canonical
+}
+
+// Derives the 32-byte compressed Ed25519 public key from a 32-byte private `seed` per RFC 8032 §5.1.5.
+// Panics if `seed.len() != 32`.
+pub func publicKeyFromSeed(seed: in [u8]) -> [32]u8 {
+    if seed.len() != 32usize { panic("ed25519.publicKeyFromSeed: seed must be 32 bytes"); }
+    var d = sha512.hash(seed);
+    d[0usize] = d[0usize] & 248u8;
+    d[31usize] = (d[31usize] & 127u8) | 64u8;
+    let pt = scalarMult(pointBase(), d[0usize..32usize]);
+    return pointPack(pt);
+}
+
+// Produces a deterministic 64-byte Ed25519 signature over `msg` using the 32-byte private `seed` per RFC 8032 §5.1.6.
+// Panics if `seed.len() != 32`.
+pub func sign(seed: in [u8], msg: in [u8]) -> [64]u8 {
+    if seed.len() != 32usize { panic("ed25519.sign: seed must be 32 bytes"); }
+    var d = sha512.hash(seed);
+    d[0usize] = d[0usize] & 248u8;
+    d[31usize] = (d[31usize] & 127u8) | 64u8;
+    let pk = pointPack(scalarMult(pointBase(), d[0usize..32usize]));
+
+    var h1 = sha512.sha512New();
+    sha512.write(h1, d[32usize..64usize]);
+    sha512.write(h1, msg);
+    let r = reduce64(sha512.finish(h1));
+
+    let r_pt = pointPack(scalarMult(pointBase(), r));
+
+    var h2 = sha512.sha512New();
+    sha512.write(h2, r_pt);
+    sha512.write(h2, pk);
+    sha512.write(h2, msg);
+    let k = reduce64(sha512.finish(h2));
+
+    var x: [64]i64 = [0i64; 64];
+    for i in 0usize..32usize { x[i] = cast!(i64)(r[i]); }
+    for i in 0usize..32usize {
+        for j in 0usize..32usize {
+            x[i + j] += cast!(i64)(k[i]) * cast!(i64)(d[j]);
+        }
+    }
+    let s = scalarModL(x);
+
+    var sig: [64]u8 = [0u8; 64];
+    for i in 0usize..32usize {
+        sig[i] = r_pt[i];
+        sig[32usize + i] = s[i];
+    }
+    return sig;
+}
+
+// Verifies a 64-byte Ed25519 signature `sig` over `msg` against a 32-byte public key `pk`.
+// Enforces strict RFC 8032 canonical encoding for both the scalar `S` (`S < L`) and curve points `R` and `A`.
+pub func verify(pk: in [u8], msg: in [u8], sig: in [u8]) -> bool {
+    if pk.len() != 32usize || sig.len() != 64usize { return false; }
+    if !isCanonicalScalar(sig[32usize..64usize]) { return false; }
+    var a_pt = pointNeutral();
+    match pointUnpack(pk) {
+        Some(p) => { a_pt = p; }
+        None => { return false; }
+    }
+    var r_pt = pointNeutral();
+    match pointUnpack(sig[0usize..32usize]) {
+        Some(p) => { r_pt = p; }
+        None => { return false; }
+    }
+
+    var h = sha512.sha512New();
+    sha512.write(h, sig[0usize..32usize]);
+    sha512.write(h, pk);
+    sha512.write(h, msg);
+    let k = reduce64(sha512.finish(h));
+
+    // Check [S]B == R + [k]A
+    let sb = scalarMult(pointBase(), sig[32usize..64usize]);
+    let ka = scalarMult(a_pt, k);
+    let rhs = pointAdd(r_pt, ka);
+    let sb_b = pointPack(sb);
+    let rhs_b = pointPack(rhs);
+    return consttime.equal(sb_b, rhs_b);
+}

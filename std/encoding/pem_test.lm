@@ -1,0 +1,86 @@
+// Exhaustive unit tests for std.encoding.pem.
+
+import std.testing.assert;
+import std.strings;
+
+@test
+func testEncodeDecodeEmptyAndShort() {
+    let empty: [0]u8 = [];
+    let pem_empty = encode("EMPTY BLOCK", empty);
+    assert.eqStr(pem_empty, "-----BEGIN EMPTY BLOCK-----\n-----END EMPTY BLOCK-----\n", "empty pem");
+    let dec0 = assert.isOk(decode(pem_empty), "decode empty");
+    assert.eqStr(dec0.block_type, "EMPTY BLOCK", "empty type");
+    assert.eqUsize(dec0.bytes.len(), 0usize, "empty bytes");
+
+    let pem_msg = encode("MESSAGE", "Hello, PEM!".bytes());
+    assert.startsWith(pem_msg, "-----BEGIN MESSAGE-----\n", "begin hdr");
+    assert.endsWith(pem_msg, "-----END MESSAGE-----\n", "end hdr");
+    let dec1 = assert.isOk(decode(pem_msg), "decode msg");
+    assert.eqStr(dec1.block_type, "MESSAGE", "msg type");
+    assert.eqBytes(dec1.bytes, "Hello, PEM!".bytes(), "msg bytes");
+}
+
+@test
+func testLineWrapping64Chars() {
+    // 100 raw bytes -> ceil(100/3)*4 = 136 base64 chars -> 3 lines (64, 64, 8)
+    var data = List.withCap!(u8)(100usize);
+    for i in 0usize..100usize { data.push(cast!(u8)(i)); }
+    let encoded = encode("CERTIFICATE", data);
+    let lines = strings.splitLines(encoded);
+    // BEGIN, 64, 64, 8, END, trailing empty after final \n
+    assert.eqStr(lines[0usize], "-----BEGIN CERTIFICATE-----", "begin");
+    assert.eqUsize(lines[1usize].len(), 64usize, "line 1 is 64");
+    assert.eqUsize(lines[2usize].len(), 64usize, "line 2 is 64");
+    assert.eqUsize(lines[3usize].len(), 8usize, "line 3 is 8");
+    assert.eqStr(lines[4usize], "-----END CERTIFICATE-----", "end");
+
+    let decoded = assert.isOk(decode(encoded), "decode wrapped");
+    assert.eqStr(decoded.block_type, "CERTIFICATE", "cert type");
+    assert.eqBytes(decoded.bytes, data, "cert bytes rt");
+}
+
+@test
+func testPreambleCrlfAndMultipleBlocks() {
+    // Leading text, CRLF line endings, and a second block after the first
+    let b1 = encode("PUBLIC KEY", "first-key".bytes());
+    let b2 = encode("PRIVATE KEY", "second-key".bytes());
+    var combined = String.from("Some explanatory preamble\r\nnot part of PEM\r\n");
+    combined.pushStr(b1);
+    combined.pushStr("trailing text\n");
+    combined.pushStr(b2);
+
+    let dec = assert.isOk(decode(combined), "decode first block");
+    assert.eqStr(dec.block_type, "PUBLIC KEY", "first block label");
+    assert.eqBytes(dec.bytes, "first-key".bytes(), "first block data");
+
+    // Decode second block directly
+    let dec2 = assert.isOk(decode(b2), "decode second block");
+    assert.eqStr(dec2.block_type, "PRIVATE KEY", "second block label");
+    assert.eqBytes(dec2.bytes, "second-key".bytes(), "second block data");
+
+    // CRLF inside PEM
+    let crlf_pem = "-----BEGIN TEST-----\r\nZm9v\r\n-----END TEST-----\r\n";
+    let dec3 = assert.isOk(decode(crlf_pem), "decode crlf");
+    assert.eqStr(dec3.block_type, "TEST", "crlf type");
+    assert.eqBytes(dec3.bytes, "foo".bytes(), "crlf payload");
+}
+
+@test
+func testErrorCases() {
+    // No PEM headers
+    let _ = assert.isErr(decode(""), "empty str");
+    let _ = assert.isErr(decode("just plain text\nno headers here"), "no headers");
+
+    // Missing footer
+    let _ = assert.isErr(decode("-----BEGIN CERT-----\nZm9v\n"), "missing end");
+
+    // Mismatched footer label
+    let _ = assert.isErr(decode("-----BEGIN CERT-----\nZm9v\n-----END KEY-----\n"), "mismatched end");
+
+    // Empty label (len == 16)
+    let _ = assert.isErr(decode("-----BEGIN -----\nZm9v\n-----END -----\n"), "empty label");
+
+    // Invalid base64 inside PEM
+    let _ = assert.isErr(decode("-----BEGIN CERT-----\n!!!not-base64!!!\n-----END CERT-----\n"), "bad b64");
+    let _ = assert.isErr(decode("-----BEGIN CERT-----\nZm9\n-----END CERT-----\n"), "bad b64 len");
+}

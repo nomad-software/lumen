@@ -1,0 +1,106 @@
+// Unit tests for std.crypto.consttime (equal, selectByte, zeroize).
+
+import std.testing.assert;
+
+@test
+func test_equal_empty_and_identical() {
+    let empty_a: [0]u8 = [];
+    let empty_b: [0]u8 = [];
+    assert.isTrue(equal(empty_a, empty_b), "empty slices are equal");
+
+    let one_a: [1]u8 = [0x42u8];
+    let one_b: [1]u8 = [0x42u8];
+    assert.isTrue(equal(one_a, one_b), "single identical byte equal");
+
+    let a: [16]u8 = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+    ];
+    let b = a;
+    assert.isTrue(equal(a, b), "16-byte identical slices equal");
+}
+
+@test
+func test_equal_single_bit_differences() {
+    let base: [32]u8 = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+        0xFEu8, 0xDCu8, 0xBAu8, 0x98u8, 0x76u8, 0x54u8, 0x32u8, 0x10u8,
+        0x00u8, 0xFFu8, 0x55u8, 0xAAu8, 0x0Fu8, 0xF0u8, 0x33u8, 0xCCu8,
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8, 0xF1u8,
+    ];
+    // Flip every single bit at start, middle, and end positions
+    let positions: [4]usize = [0usize, 1usize, 15usize, 31usize];
+    for p in 0usize..4usize {
+        let idx = positions[p];
+        for bit in 0u8..8u8 {
+            var mod = base;
+            mod[idx] = mod[idx] ^ (1u8 << bit);
+            assert.isFalse(equal(base, mod), "single-bit difference must return false");
+            assert.isFalse(equal(mod, base), "symmetric single-bit difference must return false");
+        }
+    }
+}
+
+@test
+func test_equal_different_lengths() {
+    let empty: [0]u8 = [];
+    let one: [1]u8 = [0x00u8];
+    let prefix: [4]u8 = [1u8, 2u8, 3u8, 4u8];
+    let longer: [5]u8 = [1u8, 2u8, 3u8, 4u8, 0u8];
+
+    assert.isFalse(equal(empty, one), "empty vs non-empty");
+    assert.isFalse(equal(one, empty), "non-empty vs empty");
+    assert.isFalse(equal(prefix, longer), "prefix vs longer with trailing zero");
+    assert.isFalse(equal(longer, prefix), "longer vs prefix");
+}
+
+@test
+func test_select_byte_all_conditions() {
+    // cond == 0 selects b; any non-zero cond (1..=255) selects a
+    assert.eqI64(cast!(i64)(selectByte(0u8, 0xAAu8, 0x55u8)), 0x55i64, "cond 0 selects b");
+    assert.eqI64(cast!(i64)(selectByte(0u8, 0xFFu8, 0x00u8)), 0x00i64, "cond 0 selects 0");
+    assert.eqI64(cast!(i64)(selectByte(0u8, 0x00u8, 0xFFu8)), 0xFFi64, "cond 0 selects 0xFF");
+
+    for c in 1usize..256usize {
+        let cond = cast!(u8)(c);
+        assert.eqI64(cast!(i64)(selectByte(cond, 0xAAu8, 0x55u8)), 0xAAi64, "non-zero cond selects a");
+        assert.eqI64(cast!(i64)(selectByte(cond, 0x00u8, 0xFFu8)), 0x00i64, "non-zero cond selects 0");
+        assert.eqI64(cast!(i64)(selectByte(cond, 0xFFu8, 0x00u8)), 0xFFi64, "non-zero cond selects 0xFF");
+    }
+    // Same inputs
+    assert.eqI64(cast!(i64)(selectByte(0u8, 0x7Eu8, 0x7Eu8)), 0x7Ei64, "cond 0 equal inputs");
+    assert.eqI64(cast!(i64)(selectByte(1u8, 0x7Eu8, 0x7Eu8)), 0x7Ei64, "cond 1 equal inputs");
+}
+
+@test
+func test_zeroize_buffers() {
+    // Empty buffer should not trap or fail
+    var empty: [0]u8 = [];
+    zeroize(empty);
+
+    // Small single-byte buffer
+    var one: [1]u8 = [0xFFu8];
+    zeroize(one);
+    assert.eqI64(cast!(i64)(one[0usize]), 0i64, "single byte zeroized");
+
+    // 64-byte secret buffer
+    var secret: [64]u8 = [0u8; 64];
+    for i in 0usize..64usize { secret[i] = cast!(u8)((i * 7usize + 13usize) & 0xFFusize); }
+    zeroize(secret);
+    for i in 0usize..64usize {
+        assert.eqI64(cast!(i64)(secret[i]), 0i64, "every secret byte cleared to 0");
+    }
+
+    // Subslice zeroization leaves surrounding bytes intact
+    var buf: [16]u8 = [0xCCu8; 16];
+    zeroize(buf[4usize..12usize]);
+    for i in 0usize..4usize {
+        assert.eqI64(cast!(i64)(buf[i]), 0xCCi64, "prefix untouched");
+    }
+    for i in 4usize..12usize {
+        assert.eqI64(cast!(i64)(buf[i]), 0i64, "subslice zeroized");
+    }
+    for i in 12usize..16usize {
+        assert.eqI64(cast!(i64)(buf[i]), 0xCCi64, "suffix untouched");
+    }
+}

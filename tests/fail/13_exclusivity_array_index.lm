@@ -1,0 +1,10 @@
+// EXPECT_ERROR: exclusivity
+func swapInt(a: inout i32, b: inout i32) {
+    let t = a;
+    a = b;
+    b = t;
+}
+func main() {
+    var a: [3]i32 = [1, 2, 3];
+    swapInt(a[0], a[1]);
+}

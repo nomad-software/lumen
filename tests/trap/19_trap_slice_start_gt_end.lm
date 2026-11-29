@@ -1,0 +1,7 @@
+func take(xs: in [i32]) { let _ = xs.len(); }
+func main() {
+    let a: [4]i32 = [1, 2, 3, 4];
+    let s: usize = 3usize;
+    let e: usize = 1usize;
+    take(a[s..e]);
+}

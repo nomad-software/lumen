@@ -1,0 +1,74 @@
+// Environment, process arguments, and OS queries.
+
+extern "C" {
+    func lm_rt_argc() -> i32;
+    func lm_rt_argv(idx: i32, out: inout String) -> bool;
+    func lm_rt_getenv(key: in [u8], out: inout String) -> bool;
+    func lm_rt_setenv(key: in [u8], val: in [u8]) -> i32;
+    func lm_rt_cwd(out: inout String) -> bool;
+    func lm_rt_pid() -> i64;
+    func lm_rt_getrandom(dst: inout [u8]) -> i32;
+    func lm_rt_errno() -> i32;
+    func lm_rt_strerror(err: i32, out: inout String);
+}
+
+func lastErrStr() -> String {
+    let e = unsafe(lm_rt_errno());
+    var out = String.new();
+    unsafe(lm_rt_strerror(e, out));
+    return out;
+}
+
+// Returns the process command-line arguments (`argv[0..argc]`).
+pub func args() -> List!(String) {
+    let n = unsafe(lm_rt_argc());
+    var out = List.withCap!(String)(cast!(usize)(n));
+    var i = 0;
+    while i < n {
+        var s = String.new();
+        if unsafe(lm_rt_argv(i, s)) {
+            out.push(s);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Looks up the environment variable named `key`, returning `Some(value)` if set or `None` otherwise.
+pub func getenv(key: in str) -> Option!(String) {
+    var out = String.new();
+    if unsafe(lm_rt_getenv(key.bytes(), out)) {
+        return Some(out);
+    }
+    return None;
+}
+
+// Sets or overwrites the environment variable `key` with `val`, returning an OS error string on failure.
+pub func setenv(key: in str, val: in str) -> Result!(void, String) {
+    if unsafe(lm_rt_setenv(key.bytes(), val.bytes())) != 0 {
+        return Err(lastErrStr());
+    }
+    return Ok(());
+}
+
+// Returns the current working directory of the process, or an OS error string on failure.
+pub func cwd() -> Result!(String, String) {
+    var out = String.new();
+    if !unsafe(lm_rt_cwd(out)) {
+        return Err(lastErrStr());
+    }
+    return Ok(out);
+}
+
+// Returns the current operating system process identifier (PID).
+pub func pid() -> i64 {
+    return unsafe(lm_rt_pid());
+}
+
+// Fills `dst` with cryptographically secure random bytes from the operating system CSPRNG.
+pub func getRandom(dst: inout [u8]) -> Result!(void, String) {
+    if unsafe(lm_rt_getrandom(dst)) != 0 {
+        return Err(lastErrStr());
+    }
+    return Ok(());
+}

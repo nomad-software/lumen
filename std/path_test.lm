@@ -1,0 +1,138 @@
+// Exhaustive unit tests for std.path.
+
+import std.testing.assert;
+
+func getComp(xs: in List!(String), idx: usize) -> String {
+    var out = String.new();
+    xs.withRef(idx, func(s: in String) { out = s.clone(); });
+    return out;
+}
+
+@test
+func testIsAbsolute() {
+    assert.isFalse(isAbsolute(""), "empty is relative");
+    assert.isFalse(isAbsolute("foo/bar"), "relative path");
+    assert.isFalse(isAbsolute("./a"), "dot relative");
+    assert.isFalse(isAbsolute("C:"), "drive without slash");
+    assert.isTrue(isAbsolute("/"), "root slash");
+    assert.isTrue(isAbsolute("/usr/local/bin"), "POSIX abs");
+    assert.isTrue(isAbsolute("\\windows\\sys"), "backslash root");
+    assert.isTrue(isAbsolute("C:/Users"), "Windows forward drive");
+    assert.isTrue(isAbsolute("D:\\Data"), "Windows backslash drive");
+}
+
+@test
+func testJoinAndJoin3() {
+    assert.eqStr(join("a", "b"), "a/b", "basic join");
+    assert.eqStr(join("a/", "b"), "a/b", "trailing slash no double");
+    assert.eqStr(join("/", "b"), "/b", "root + b");
+    assert.eqStr(join("", "b"), "b", "empty a");
+    assert.eqStr(join("a", ""), "a", "empty b");
+    assert.eqStr(join("", ""), "", "both empty");
+    assert.eqStr(join("/usr/bin", "/etc/hosts"), "/etc/hosts", "abs b replaces a");
+    assert.eqStr(join("a", "C:/foo"), "C:/foo", "windows abs b replaces a");
+
+    assert.eqStr(join3("a", "b", "c"), "a/b/c", "join3 relative");
+    assert.eqStr(join3("/var", "log", "app.log"), "/var/log/app.log", "join3 abs");
+    assert.eqStr(join3("a", "/b", "c"), "/b/c", "join3 middle abs");
+    assert.eqStr(join3("a", "b", "/c"), "/c", "join3 last abs");
+}
+
+@test
+func testParentAndFileName() {
+    assert.eqStr(parent(""), ".", "parent empty");
+    assert.eqStr(parent("file.txt"), ".", "parent bare file");
+    assert.eqStr(parent("/"), "/", "parent root");
+    assert.eqStr(parent("///"), "/", "parent multi-slash root");
+    assert.eqStr(parent("/foo"), "/", "parent direct child of root");
+    assert.eqStr(parent("/foo/bar"), "/foo", "parent nested");
+    assert.eqStr(parent("/foo/bar///"), "/foo", "parent trailing slashes");
+    assert.eqStr(parent("a/b/c.lm"), "a/b", "parent relative nested");
+
+    assert.eqStr(fileName(""), "", "fileName empty");
+    assert.eqStr(fileName("/"), "", "fileName root");
+    assert.eqStr(fileName("///"), "", "fileName multi root");
+    assert.eqStr(fileName("foo.txt"), "foo.txt", "fileName bare");
+    assert.eqStr(fileName("/a/b/foo.txt"), "foo.txt", "fileName nested");
+    assert.eqStr(fileName("/a/b/dir/"), "dir", "fileName trailing slash");
+    assert.eqStr(fileName(".hidden"), ".hidden", "fileName hidden");
+    assert.eqStr(fileName("/dir/.hidden"), ".hidden", "fileName nested hidden");
+}
+
+@test
+func testStemExtensionHasAndWithExtension() {
+    assert.eqStr(fileStem("archive.tar.gz"), "archive.tar", "stem multi-dot");
+    assert.eqStr(fileStem("/dir/main.lm"), "main", "stem simple");
+    assert.eqStr(fileStem("/dir/README"), "README", "stem no ext");
+    assert.eqStr(fileStem(".hidden"), ".hidden", "stem dotfile");
+    assert.eqStr(fileStem("/dir/.gitignore"), ".gitignore", "stem nested dotfile");
+    assert.eqStr(fileStem("/dir/.env.local"), ".env", "stem dotfile with ext");
+    assert.eqStr(fileStem(""), "", "stem empty");
+    assert.eqStr(fileStem("/"), "", "stem root");
+
+    assert.eqStr(assert.isSome(extension("main.lm"), "ext lm"), "lm", "ext lm");
+    assert.eqStr(assert.isSome(extension("a.b.c"), "ext c"), "c", "ext multi-dot");
+    assert.eqStr(assert.isSome(extension("/dir/.env.local"), "ext local"), "local", "ext dotfile with ext");
+    assert.isNone(extension("README"), "ext none");
+    assert.isNone(extension(".hidden"), "ext hidden none");
+    assert.isNone(extension("trailing."), "ext trailing dot none");
+    assert.isNone(extension(""), "ext empty none");
+    assert.isNone(extension("/"), "ext root none");
+
+    assert.isTrue(hasExtension("/a/b/foo.lm", "lm"), "hasExtension true");
+    assert.isFalse(hasExtension("/a/b/foo.lm", "rs"), "hasExtension false mismatch");
+    assert.isFalse(hasExtension(".hidden", "hidden"), "hasExtension dotfile false");
+    assert.isFalse(hasExtension("noext", ""), "hasExtension noext false");
+
+    assert.eqStr(withExtension("/a/b/foo.txt", "md"), "/a/b/foo.md", "replace ext");
+    assert.eqStr(withExtension("/a/b/foo.txt", ""), "/a/b/foo", "remove ext");
+    assert.eqStr(withExtension("/a/b/foo", "lm"), "/a/b/foo.lm", "add ext");
+    assert.eqStr(withExtension("/a/b/a.tar.gz", "xz"), "/a/b/a.tar.xz", "replace last ext");
+    assert.eqStr(withExtension(".hidden", "bak"), ".hidden.bak", "dotfile add ext");
+}
+
+@test
+func testSplitComponentsAndNormalize() {
+    let c0 = splitComponents("");
+    assert.eqUsize(c0.len(), 0usize, "empty components");
+
+    let c1 = splitComponents("/usr//local/bin/");
+    assert.eqUsize(c1.len(), 4usize, "abs 4 components");
+    assert.eqStr(getComp(c1, 0usize), "/", "comp 0");
+    assert.eqStr(getComp(c1, 1usize), "usr", "comp 1");
+    assert.eqStr(getComp(c1, 2usize), "local", "comp 2");
+    assert.eqStr(getComp(c1, 3usize), "bin", "comp 3");
+
+    let c2 = splitComponents("a\\b/c");
+    assert.eqUsize(c2.len(), 3usize, "mixed sep components");
+    assert.eqStr(getComp(c2, 1usize), "b", "comp b");
+
+    // normalize edge cases
+    assert.eqStr(normalize(""), ".", "normalize empty");
+    assert.eqStr(normalize("."), ".", "normalize dot");
+    assert.eqStr(normalize("././."), ".", "normalize dots");
+    assert.eqStr(normalize("/"), "/", "normalize root");
+    assert.eqStr(normalize("///"), "/", "normalize multi root");
+    assert.eqStr(normalize("/a/b/../c/./d//"), "/a/c/d", "normalize abs complex");
+    assert.eqStr(normalize("/../../a"), "/a", "normalize abs clamps .. at root");
+    assert.eqStr(normalize("/a/.."), "/", "normalize abs to root");
+    assert.eqStr(normalize("a/b/../../c"), "c", "normalize rel cancels");
+    assert.eqStr(normalize("a/b/.."), "a", "normalize rel pop");
+    assert.eqStr(normalize("a/.."), ".", "normalize rel to dot");
+    assert.eqStr(normalize("../a/../b"), "../b", "normalize leading .. preserved");
+    assert.eqStr(normalize("../../x"), "../../x", "normalize multiple leading ..");
+    assert.eqStr(normalize("a/../../b"), "../b", "normalize net ..");
+}
+
+@test
+func testRelativeTo() {
+    assert.eqStr(relativeTo("/a/b/c", "/a/b"), "c", "direct child");
+    assert.eqStr(relativeTo("/a/b", "/a/b"), ".", "same abs path");
+    assert.eqStr(relativeTo("a/b", "a/b"), ".", "same rel path");
+    assert.eqStr(relativeTo("/a/b/c", "/a/d/e"), "../../b/c", "sibling branches");
+    assert.eqStr(relativeTo("/a", "/a/b/c"), "../..", "ancestor");
+    assert.eqStr(relativeTo("/a/./b/../c", "/a//d"), "../c", "normalizes inputs");
+    assert.eqStr(relativeTo("x/y/z", "x/w"), "../y/z", "relative sibling");
+    assert.eqStr(relativeTo("/foo", "/"), "foo", "relative to root");
+    assert.eqStr(relativeTo("/", "/foo/bar"), "../..", "root relative to nested");
+}

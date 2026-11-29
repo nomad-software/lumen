@@ -1,0 +1,9 @@
+// EXPECT_ERROR: duplicate conformance
+interface Tag {
+    func tag(self: in Self) -> i32;
+}
+struct Box!(T) { v: T }
+func tag!(T)(self: in Box!(T)) -> i32 { return 1; }
+impl!(T) Tag for Box!(T);
+impl Tag for Box!(i32);
+func main() {}

@@ -1,0 +1,26 @@
+// Benchmark: fmt_bprintf
+// Zero-allocation stack-buffer formatting: 500,000 structured records formatted
+// via `std.fmt.bprintf` into a 128-byte stack buffer.
+
+import std.fmt;
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    var buf: [128]u8 = [0u8; 128];
+    let n: i64 = 500000i64;
+    var total_len: u64 = 0u64;
+
+    let t0 = time.now();
+    for i in 0i64..n {
+        match fmt.bprintf(buf, "id=%d val=%u tag=%s", i, cast!(u64)(i * 7i64 + 3i64), "ok") {
+            Ok(wlen) => {
+                total_len += cast!(u64)(wlen) + cast!(u64)(buf[0usize]) + cast!(u64)(buf[wlen - 1usize]);
+            }
+            Err(_) => {}
+        }
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH fmt_bprintf %f %u\n", elapsed_ms, total_len);
+}

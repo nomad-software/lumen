@@ -1,0 +1,63 @@
+// 02_variables_and_types.lm — Bindings, constants, primitives, casts, tuples, and arrays.
+//
+// Run with:
+//   ./lumen run examples/02_variables_and_types.lm
+
+import std.io;
+
+// Compile-time constants must have an explicit type and a constant expression initializer.
+const MAX_SCORE: i32 = 100;
+const PASSING_SCORE: i32 = MAX_SCORE - 40;
+
+// Type aliases introduce another name for an existing type.
+type Meters = f64;
+
+func minMax(a: i32, b: i32) -> (i32, i32) {
+    if a <= b {
+        return(a, b);
+    }
+    return(b, a);
+}
+
+func main() -> i32 {
+    // `let` creates an immutable binding; `var` creates a mutable binding.
+    let name: str = "Lumen";
+    var score = PASSING_SCORE;
+    score += 25;
+
+    // Integer literals support hex, binary, underscores, and explicit type suffixes.
+    let mask: u8 = 0b1010_1100u8;
+    let max_u8: u8 = 0xFFu8;
+
+    // Standard arithmetic traps on overflow in debug builds.
+    // Use `+%`, `-%`, and `*%` for explicit wrapping arithmetic in all builds.
+    let wrapped: u8 = max_u8 +% 1u8;
+
+    // There are no implicit numeric conversions — use `cast!(T)(x)`.
+    let distance: Meters = 12.75;
+    let whole_meters: i32 = cast!(i32)(distance);
+    let exact: f64 = cast!(f64)(score) / cast!(f64)(MAX_SCORE);
+
+    // Tuples group multiple values and are unpacked with pattern destructuring.
+    let(lo, hi) = minMax(42, 17);
+
+    // Fixed-size arrays `[N]T` are stored inline on the stack.
+    let primes: [5]i32 = [2, 3, 5, 7, 11];
+    let zeros: [4]i32 = [0; 4];
+
+    // Verify expected values so this example also acts as a compiler check.
+    if score != 85 || wrapped != 0u8 || whole_meters != 12 || lo != 17 || hi != 42 {
+        return 1;
+    }
+    if primes[4usize] != 11 || zeros[0usize] != 0 || mask != 172u8 {
+        return 2;
+    }
+
+    io.printf("Language: %s\n", name);
+    io.printf("Score: %d/%d (ratio=%f)\n", score, MAX_SCORE, exact);
+    io.printf("Wrapping u8: 255 +%% 1 = %u\n", wrapped);
+    io.printf("Distance: %fm -> %dm\n", distance, whole_meters);
+    io.printf("minMax(42, 17) = (%d, %d)\n", lo, hi);
+    io.printf("5th prime: %d\n", primes[4usize]);
+    return 0;
+}

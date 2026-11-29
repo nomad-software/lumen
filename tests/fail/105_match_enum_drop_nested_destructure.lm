@@ -1,0 +1,11 @@
+// EXPECT_ERROR: drop
+enum Inner { A(String), B }
+func drop(self: inout Inner) {}
+func main() {
+    let o: Option!(Inner) = Some(Inner.A(String.from("hi")));
+    match o {
+        Some(Inner.A(s)) => { let _ = s.len(); }
+        Some(Inner.B) => {}
+        None => {}
+    }
+}

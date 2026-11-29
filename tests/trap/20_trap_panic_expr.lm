@@ -1,0 +1,4 @@
+func main() {
+    let x: i32 = panic("boom");
+    let _ = x;
+}

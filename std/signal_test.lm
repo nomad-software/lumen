@@ -1,0 +1,38 @@
+// Exhaustive unit tests for std.signal.
+
+import std.testing.assert;
+
+@test
+func testSignalConstants() {
+    assert.eqI64(cast!(i64)(SIGHUP), 1i64, "SIGHUP == 1");
+    assert.eqI64(cast!(i64)(SIGINT), 2i64, "SIGINT == 2");
+    assert.eqI64(cast!(i64)(SIGUSR1), 10i64, "SIGUSR1 == 10");
+    assert.eqI64(cast!(i64)(SIGUSR2), 12i64, "SIGUSR2 == 12");
+    assert.eqI64(cast!(i64)(SIGTERM), 15i64, "SIGTERM == 15");
+}
+
+@test
+func testListenRaiseSelfAndRecvUsr1AndUsr2() {
+    // SIGUSR1 listen -> raiseSelf -> recv
+    var l1 = assert.isOk(listen(SIGUSR1), "listen SIGUSR1");
+    let _ = assert.isOk(raiseSelf(SIGUSR1), "raiseSelf SIGUSR1");
+    let got1 = assert.isSome(l1.recv(), "recv SIGUSR1");
+    assert.eqI64(cast!(i64)(got1), cast!(i64)(SIGUSR1), "received SIGUSR1");
+
+    // SIGUSR2 listen -> multiple raiseSelf -> recv twice
+    var l2 = assert.isOk(listen(SIGUSR2), "listen SIGUSR2");
+    let _ = assert.isOk(raiseSelf(SIGUSR2), "raiseSelf SIGUSR2 #1");
+    let _ = assert.isOk(raiseSelf(SIGUSR2), "raiseSelf SIGUSR2 #2");
+    let g2a = assert.isSome(l2.recv(), "recv SIGUSR2 #1");
+    let g2b = assert.isSome(l2.recv(), "recv SIGUSR2 #2");
+    assert.eqI64(cast!(i64)(g2a), cast!(i64)(SIGUSR2), "received SIGUSR2 #1");
+    assert.eqI64(cast!(i64)(g2b), cast!(i64)(SIGUSR2), "received SIGUSR2 #2");
+}
+
+@test
+func testInvalidSignalReturnsError() {
+    let _ = assert.isErr(listen(-1), "listen(-1) returns Err");
+    let _ = assert.isErr(listen(9999), "listen(9999) returns Err");
+    let _ = assert.isErr(raiseSelf(-1), "raiseSelf(-1) returns Err");
+    let _ = assert.isErr(raiseSelf(9999), "raiseSelf(9999) returns Err");
+}

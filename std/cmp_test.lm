@@ -1,0 +1,207 @@
+// Exhaustive unit tests for std.cmp.
+
+import std.testing.assert;
+
+struct Score {
+    v: i64,
+}
+
+func eq(self: in Score, other: in Score) -> bool {
+    return self.v == other.v;
+}
+
+func cmp(self: in Score, other: in Score) -> Ordering {
+    return ofI64(self.v, other.v);
+}
+
+impl Eq for Score;
+impl Ord for Score;
+
+func genericEq!(T: Eq)(a: in T, b: in T) -> bool {
+    return a.eq(b);
+}
+
+func genericCmp!(T: Ord)(a: in T, b: in T) -> Ordering {
+    return a.cmp(b);
+}
+
+@test
+func testOrderingPredicatesReverseAndThen() {
+    assert.isTrue(Ordering.Less.isLess(), "Less.isLess");
+    assert.isFalse(Ordering.Less.isEqual(), "Less.isEqual");
+    assert.isFalse(Ordering.Less.isGreater(), "Less.isGreater");
+
+    assert.isFalse(Ordering.Equal.isLess(), "Equal.isLess");
+    assert.isTrue(Ordering.Equal.isEqual(), "Equal.isEqual");
+    assert.isFalse(Ordering.Equal.isGreater(), "Equal.isGreater");
+
+    assert.isFalse(Ordering.Greater.isLess(), "Greater.isLess");
+    assert.isFalse(Ordering.Greater.isEqual(), "Greater.isEqual");
+    assert.isTrue(Ordering.Greater.isGreater(), "Greater.isGreater");
+
+    assert.isTrue(Ordering.Less.reverse().isGreater(), "reverse Less");
+    assert.isTrue(Ordering.Equal.reverse().isEqual(), "reverse Equal");
+    assert.isTrue(Ordering.Greater.reverse().isLess(), "reverse Greater");
+    assert.isTrue(Ordering.Less.reverse().reverse().isLess(), "double reverse");
+
+    assert.isTrue(Ordering.Less.then(Ordering.Greater).isLess(), "Less.then(Greater)");
+    assert.isTrue(Ordering.Less.then(Ordering.Equal).isLess(), "Less.then(Equal)");
+    assert.isTrue(Ordering.Less.then(Ordering.Less).isLess(), "Less.then(Less)");
+    assert.isTrue(Ordering.Equal.then(Ordering.Less).isLess(), "Equal.then(Less)");
+    assert.isTrue(Ordering.Equal.then(Ordering.Equal).isEqual(), "Equal.then(Equal)");
+    assert.isTrue(Ordering.Equal.then(Ordering.Greater).isGreater(), "Equal.then(Greater)");
+    assert.isTrue(Ordering.Greater.then(Ordering.Less).isGreater(), "Greater.then(Less)");
+    assert.isTrue(Ordering.Greater.then(Ordering.Equal).isGreater(), "Greater.then(Equal)");
+    assert.isTrue(Ordering.Greater.then(Ordering.Greater).isGreater(), "Greater.then(Greater)");
+}
+
+@test
+func testScalarHelpers() {
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+    let i64_max: i64 = 9223372036854775807i64;
+    assert.isTrue(ofI64(i64_min, i64_max).isLess(), "ofI64 min < max");
+    assert.isTrue(ofI64(i64_max, i64_min).isGreater(), "ofI64 max > min");
+    assert.isTrue(ofI64(-42i64, -42i64).isEqual(), "ofI64 eq");
+
+    let u64_max: u64 = 18446744073709551615u64;
+    assert.isTrue(ofU64(0u64, u64_max).isLess(), "ofU64 0 < max");
+    assert.isTrue(ofU64(u64_max, 0u64).isGreater(), "ofU64 max > 0");
+    assert.isTrue(ofU64(u64_max, u64_max).isEqual(), "ofU64 eq");
+
+    let i32_min: i32 = -2147483647i32 - 1i32;
+    let i32_max: i32 = 2147483647i32;
+    assert.isTrue(ofI32(i32_min, i32_max).isLess(), "ofI32 min < max");
+    assert.isTrue(ofI32(i32_max, i32_min).isGreater(), "ofI32 max > min");
+    assert.isTrue(ofI32(0i32, 0i32).isEqual(), "ofI32 eq");
+
+    assert.isTrue(ofUsize(0usize, 100usize).isLess(), "ofUsize <");
+    assert.isTrue(ofUsize(100usize, 0usize).isGreater(), "ofUsize >");
+    assert.isTrue(ofUsize(7usize, 7usize).isEqual(), "ofUsize ==");
+}
+
+@test
+func testOfBytesAndOfStr() {
+    let empty: [0]u8 = [];
+    let a: [3]u8 = [1u8, 2u8, 3u8];
+    let b: [4]u8 = [1u8, 2u8, 3u8, 0u8];
+    let c: [3]u8 = [1u8, 2u8, 4u8];
+    let hi: [1]u8 = [0x80u8];
+    let lo: [1]u8 = [0x7Fu8];
+
+    assert.isTrue(ofBytes(empty, empty).isEqual(), "empty == empty");
+    assert.isTrue(ofBytes(empty, a).isLess(), "empty < a");
+    assert.isTrue(ofBytes(a, empty).isGreater(), "a > empty");
+    assert.isTrue(ofBytes(a, b).isLess(), "prefix shorter");
+    assert.isTrue(ofBytes(b, a).isGreater(), "prefix longer");
+    assert.isTrue(ofBytes(a, c).isLess(), "byte diff <");
+    assert.isTrue(ofBytes(c, a).isGreater(), "byte diff >");
+    assert.isTrue(ofBytes(a, a).isEqual(), "bytes eq");
+    assert.isTrue(ofBytes(lo, hi).isLess(), "unsigned byte ordering");
+
+    assert.isTrue(ofStr("", "").isEqual(), "ofStr empty");
+    assert.isTrue(ofStr("", "a").isLess(), "ofStr empty < a");
+    assert.isTrue(ofStr("abc", "abcd").isLess(), "ofStr prefix");
+    assert.isTrue(ofStr("abd", "abc").isGreater(), "ofStr >");
+    assert.isTrue(ofStr("café", "café").isEqual(), "ofStr UTF-8 eq");
+    assert.isTrue(ofStr("a", "é").isLess(), "ofStr ASCII < UTF-8");
+}
+
+@test
+func testCustomInterfaceDispatch() {
+    let s1 = Score { v: 10i64 };
+    let s2 = Score { v: 10i64 };
+    let s3 = Score { v: 25i64 };
+    assert.isTrue(genericEq!(Score)(s1, s2), "Score genericEq true");
+    assert.isFalse(genericEq!(Score)(s1, s3), "Score genericEq false");
+    assert.isTrue(genericCmp!(Score)(s1, s3).isLess(), "Score genericCmp <");
+    assert.isTrue(genericCmp!(Score)(s3, s1).isGreater(), "Score genericCmp >");
+    assert.isTrue(genericCmp!(Score)(s1, s2).isEqual(), "Score genericCmp ==");
+}
+
+@test
+func testEqAndOrdConformances() {
+    // bool
+    assert.isTrue(genericEq!(bool)(true, true), "bool eq");
+    assert.isFalse(genericEq!(bool)(false, true), "bool ne");
+    assert.isTrue(cmp(false, true).isLess(), "bool false < true");
+    assert.isTrue(cmp(true, false).isGreater(), "bool true > false");
+    assert.isTrue(cmp(true, true).isEqual(), "bool eq cmp");
+
+    // char
+    assert.isTrue(genericEq!(char)('a', 'a'), "char eq");
+    assert.isFalse(genericEq!(char)('a', 'z'), "char ne");
+    assert.isTrue(cmp('a', 'z').isLess(), "char <");
+    assert.isTrue(cmp('z', 'a').isGreater(), "char >");
+    assert.isTrue(cmp('m', 'm').isEqual(), "char ==");
+
+    // i8
+    assert.isTrue(genericEq!(i8)(-128i8, -128i8), "i8 eq");
+    assert.isFalse(genericEq!(i8)(-128i8, 127i8), "i8 ne");
+    assert.isTrue(cmp(-128i8, 127i8).isLess(), "i8 <");
+    assert.isTrue(cmp(127i8, -128i8).isGreater(), "i8 >");
+    assert.isTrue(cmp(0i8, 0i8).isEqual(), "i8 ==");
+
+    // i16
+    assert.isTrue(genericEq!(i16)(-32768i16, -32768i16), "i16 eq");
+    assert.isTrue(cmp(-32768i16, 32767i16).isLess(), "i16 <");
+    assert.isTrue(cmp(32767i16, -32768i16).isGreater(), "i16 >");
+    assert.isTrue(cmp(42i16, 42i16).isEqual(), "i16 ==");
+
+    // i32
+    assert.isTrue(genericEq!(i32)(42i32, 42i32), "i32 eq");
+    assert.isTrue(cmp(-10i32, 10i32).isLess(), "i32 <");
+    assert.isTrue(cmp(10i32, -10i32).isGreater(), "i32 >");
+    assert.isTrue(cmp(0i32, 0i32).isEqual(), "i32 ==");
+
+    // i64
+    assert.isTrue(genericEq!(i64)(0i64, 0i64), "i64 eq");
+    assert.isTrue(cmp(-1i64, 1i64).isLess(), "i64 <");
+    assert.isTrue(cmp(1i64, -1i64).isGreater(), "i64 >");
+    assert.isTrue(cmp(99i64, 99i64).isEqual(), "i64 ==");
+
+    // isize
+    assert.isTrue(genericEq!(isize)(-5isize, -5isize), "isize eq");
+    assert.isTrue(cmp(-5isize, 5isize).isLess(), "isize <");
+    assert.isTrue(cmp(5isize, -5isize).isGreater(), "isize >");
+    assert.isTrue(cmp(0isize, 0isize).isEqual(), "isize ==");
+
+    // u8
+    assert.isTrue(genericEq!(u8)(255u8, 255u8), "u8 eq");
+    assert.isTrue(cmp(0u8, 255u8).isLess(), "u8 <");
+    assert.isTrue(cmp(255u8, 0u8).isGreater(), "u8 >");
+    assert.isTrue(cmp(7u8, 7u8).isEqual(), "u8 ==");
+
+    // u16
+    assert.isTrue(genericEq!(u16)(65535u16, 65535u16), "u16 eq");
+    assert.isTrue(cmp(0u16, 65535u16).isLess(), "u16 <");
+    assert.isTrue(cmp(65535u16, 0u16).isGreater(), "u16 >");
+    assert.isTrue(cmp(12u16, 12u16).isEqual(), "u16 ==");
+
+    // u32
+    assert.isTrue(genericEq!(u32)(100u32, 100u32), "u32 eq");
+    assert.isTrue(cmp(1u32, 2u32).isLess(), "u32 <");
+    assert.isTrue(cmp(2u32, 1u32).isGreater(), "u32 >");
+    assert.isTrue(cmp(5u32, 5u32).isEqual(), "u32 ==");
+
+    // u64
+    assert.isTrue(genericEq!(u64)(999u64, 999u64), "u64 eq");
+    assert.isTrue(cmp(10u64, 20u64).isLess(), "u64 <");
+    assert.isTrue(cmp(20u64, 10u64).isGreater(), "u64 >");
+    assert.isTrue(cmp(10u64, 10u64).isEqual(), "u64 ==");
+
+    // usize
+    assert.isTrue(genericEq!(usize)(12usize, 12usize), "usize eq");
+    assert.isTrue(cmp(1usize, 99usize).isLess(), "usize <");
+    assert.isTrue(cmp(99usize, 1usize).isGreater(), "usize >");
+    assert.isTrue(cmp(12usize, 12usize).isEqual(), "usize ==");
+
+    // String
+    let s1 = String.from("alpha");
+    let s2 = String.from("alpha");
+    let s3 = String.from("beta");
+    assert.isTrue(genericEq!(String)(s1, s2), "String eq");
+    assert.isFalse(genericEq!(String)(s1, s3), "String ne");
+    assert.isTrue(cmp(s1, s3).isLess(), "String <");
+    assert.isTrue(cmp(s3, s1).isGreater(), "String >");
+    assert.isTrue(cmp(s1, s2).isEqual(), "String ==");
+}

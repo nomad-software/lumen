@@ -1,0 +1,36 @@
+// EXPECT_STDOUT: hi:42:true 6 world
+import std.io;
+import std.fmt;
+
+struct BufSink: fmt.Writer {
+    out: String,
+}
+
+func writeStr(self: inout BufSink, s: in str) -> Result!(void, fmt.Error) {
+    self.out.pushStr(s);
+    return Ok(());
+}
+
+func greetLen(s: in str) -> usize {
+    return s.len();
+}
+
+func main() -> i32 {
+    let s = fmt.sprintf("hi:%d:%b", 42, true);
+
+    var buf: [32]u8 = [0u8; 32];
+    let n = match fmt.bprintf(buf, "abcdef") {
+        Ok(k) => k,
+        Err(_) => 0usize,
+    };
+
+    var sink = BufSink { out: String.new() };
+    let _ = fmt.fprintf(sink, "hello world");
+
+    if greetLen(s) != 10usize {
+        return 1;
+    }
+
+    io.printf("%s %u %s\n", s, n, sink.out[6usize..11usize]);
+    return 0;
+}

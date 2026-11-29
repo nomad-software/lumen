@@ -1,0 +1,9 @@
+// EXPECT_ERROR: closure
+func callOnce(f: in func()) { f(); }
+func main() {
+    let s = String.from("hello");
+    callOnce(func() {
+        let pair = (s, 1);
+        let _ = pair;
+    });
+}

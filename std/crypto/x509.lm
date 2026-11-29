@@ -1,0 +1,403 @@
+// X.509 v3 certificate parsing, DNS hostname matching, and Ed25519 signing/verification.
+
+import std.ascii;
+import std.strings;
+import std.encoding.asn1;
+import std.encoding.pem;
+import std.crypto.ed25519;
+
+// Errors returned by X.509 certificate parsing and creation functions.
+pub enum Error {
+    // Input bytes were not a valid DER-encoded X.509 certificate or seed length was invalid.
+    InvalidDer,
+    // Input text did not contain a valid PEM-encoded block.
+    InvalidPem,
+    // Certificate uses an unsupported public-key or signature algorithm.
+    UnsupportedAlgorithm,
+    // Certificate signature verification failed.
+    InvalidSignature,
+}
+
+// Parsed representation of an X.509 v3 certificate.
+pub struct Certificate {
+    // Subject Common Name (CN, OID 2.5.4.3), or empty if absent.
+    pub subject_cn: String,
+    // Issuer Common Name (CN, OID 2.5.4.3), or empty if absent.
+    pub issuer_cn: String,
+    // DNS names extracted from the Subject Alternative Name (SAN, OID 2.5.29.17) extension.
+    pub dns_names: List!(String),
+    // Raw subject public key bytes from SubjectPublicKeyInfo (without the BIT STRING unused-bits byte).
+    pub public_key: List!(u8),
+    // Raw DER-encoded TBSCertificate bytes over which the signature is computed.
+    pub tbs_der: List!(u8),
+    // Raw certificate signature bytes from signatureValue (without the BIT STRING unused-bits byte).
+    pub signature: List!(u8),
+    // Complete DER-encoded certificate bytes.
+    pub der: List!(u8),
+}
+
+// Matches `host` against a DNS `pattern` per RFC 6125, supporting case-insensitive exact match and a single left-most wildcard label (`*.example.com`).
+// Returns `false` if either string is empty, if the wildcard would span multiple labels, or if it does not match.
+pub func matchDnsPattern(pattern: in str, host: in str) -> bool {
+    if pattern.len() == 0usize || host.len() == 0usize { return false; }
+    if ascii.equalIgnoreCase(pattern, host) { return true; }
+    if strings.startsWith(pattern, "*.") && pattern.len() > 2usize {
+        let suffix = sliceStr(pattern.bytes(), 1usize, pattern.len()); // ".example.com"
+        if host.len() <= suffix.len() { return false; }
+        let dot_pos = host.len() - suffix.len();
+        let host_suf = sliceStr(host.bytes(), dot_pos, host.len());
+        if !ascii.equalIgnoreCase(host_suf, suffix) { return false; }
+        // Wildcard matches exactly ONE label (no dots in left prefix)
+        let prefix = sliceStr(host.bytes(), 0usize, dot_pos);
+        if prefix.len() == 0usize || strings.contains(prefix, ".") { return false; }
+        return true;
+    }
+    return false;
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("x509 utf8");
+}
+
+// Checks whether this certificate is valid for `host`.
+// Matches against `dns_names` (SAN) when present; otherwise falls back to `subject_cn`.
+pub func matchesHost(self: in Certificate, host: in str) -> bool {
+    if self.dns_names.len() > 0usize {
+        for i in 0usize..self.dns_names.len() {
+            var hit = false;
+            self.dns_names.withRef(i, func(n: in String) { hit = matchDnsPattern(n, host); });
+            if hit { return true; }
+        }
+        return false;
+    }
+    return matchDnsPattern(self.subject_cn, host);
+}
+
+func copySlice(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+func extractCnFromName(name_val: in [u8]) -> String {
+    // Name = SEQUENCE of RelativeDistinguishedName (SET of AttributeTypeAndValue SEQUENCE { OID, Value })
+    var pos: usize = 0usize;
+    while pos < name_val.len() {
+        var set_tlv = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+        match asn1.readTlv(name_val[pos..name_val.len()]) {
+            Ok(t) => { set_tlv = t; }
+            Err(_) => { break; }
+        }
+        let s_start = pos + set_tlv.value_start;
+        let s_end = s_start + set_tlv.value_len;
+        if s_end <= name_val.len() {
+            match asn1.readTlv(name_val[s_start..s_end]) {
+                Ok(seq_tlv) => {
+                    let q_start = s_start + seq_tlv.value_start;
+                    let q_end = q_start + seq_tlv.value_len;
+                    if q_end <= name_val.len() {
+                        match asn1.readTlv(name_val[q_start..q_end]) {
+                            Ok(oid_tlv) => {
+                                // OID 2.5.4.3 (commonName) = 55 04 03
+                                if oid_tlv.tag == 0x06u8 && oid_tlv.value_len == 3usize &&
+                                   name_val[q_start + oid_tlv.value_start] == 0x55u8 &&
+                                   name_val[q_start + oid_tlv.value_start + 1usize] == 0x04u8 &&
+                                   name_val[q_start + oid_tlv.value_start + 2usize] == 0x03u8 {
+                                    let v_pos = q_start + oid_tlv.total_len;
+                                    if v_pos < q_end {
+                                        match asn1.readTlv(name_val[v_pos..q_end]) {
+                                            Ok(val_tlv) => {
+                                                let vs = v_pos + val_tlv.value_start;
+                                                return String.fromUtf8(name_val[vs..(vs + val_tlv.value_len)]).orPanic("cn");
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        pos += set_tlv.total_len;
+    }
+    return String.new();
+}
+
+func extractSanDnsNames(ext_seq: in [u8], out: inout List!(String)) {
+    // Extensions = SEQUENCE of Extension SEQUENCE { extnID OID, critical BOOL opt, extnValue OCTET STRING }
+    var pos: usize = 0usize;
+    while pos < ext_seq.len() {
+        var ext_tlv = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+        match asn1.readTlv(ext_seq[pos..ext_seq.len()]) {
+            Ok(t) => { ext_tlv = t; }
+            Err(_) => { break; }
+        }
+        let es = pos + ext_tlv.value_start;
+        let ee = es + ext_tlv.value_len;
+        if ext_tlv.tag == 0x30u8 && ee <= ext_seq.len() {
+            match asn1.readTlv(ext_seq[es..ee]) {
+                Ok(oid_tlv) => {
+                    // subjectAltName OID 2.5.29.17 = 55 1D 11
+                    if oid_tlv.tag == 0x06u8 && oid_tlv.value_len == 3usize &&
+                       ext_seq[es + oid_tlv.value_start] == 0x55u8 &&
+                       ext_seq[es + oid_tlv.value_start + 1usize] == 0x1Du8 &&
+                       ext_seq[es + oid_tlv.value_start + 2usize] == 0x11u8 {
+                        var vp = es + oid_tlv.total_len;
+                        while vp < ee {
+                            match asn1.readTlv(ext_seq[vp..ee]) {
+                                Ok(v_tlv) => {
+                                    if v_tlv.tag == 0x04u8 { // OCTET STRING containing SEQUENCE of GeneralName
+                                        let os = vp + v_tlv.value_start;
+                                        let oe = os + v_tlv.value_len;
+                                        match asn1.expectTlv(ext_seq[os..oe], 0x30u8) {
+                                            Ok(gn_seq) => {
+                                                var gp = os + gn_seq.value_start;
+                                                let ge = gp + gn_seq.value_len;
+                                                while gp < ge {
+                                                    match asn1.readTlv(ext_seq[gp..ge]) {
+                                                        Ok(gn) => {
+                                                            if gn.tag == 0x82u8 { // dNSName
+                                                                let ds = gp + gn.value_start;
+                                                                out.push(String.fromUtf8(ext_seq[ds..(ds + gn.value_len)]).orPanic("dns"));
+                                                            }
+                                                            gp += gn.total_len;
+                                                        }
+                                                        Err(_) => { break; }
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                    vp += v_tlv.total_len;
+                                }
+                                Err(_) => { break; }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        pos += ext_tlv.total_len;
+    }
+}
+
+// Parses a DER-encoded X.509 certificate into a `Certificate`.
+// Returns `Err(Error.InvalidDer)` if required ASN.1 DER fields are malformed or truncated.
+pub func parseDer(der: in [u8]) -> Result!(Certificate, Error) {
+    var top = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der, 0x30u8) {
+        Ok(t) => { top = t; }
+        Err(_) => { return Err(Error.InvalidDer); }
+    }
+    let body_start = top.value_start;
+    let body_end = body_start + top.value_len;
+
+    // 1. tbsCertificate SEQUENCE
+    var tbs = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der[body_start..body_end], 0x30u8) {
+        Ok(t) => { tbs = t; }
+        Err(_) => { return Err(Error.InvalidDer); }
+    }
+    let tbs_der = copySlice(der[body_start..(body_start + tbs.total_len)]);
+
+    // 2. signatureAlgorithm SEQUENCE
+    let alg_pos = body_start + tbs.total_len;
+    var alg = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der[alg_pos..body_end], 0x30u8) {
+        Ok(t) => { alg = t; }
+        Err(_) => { return Err(Error.InvalidDer); }
+    }
+
+    // 3. signatureValue BIT STRING
+    let sig_pos = alg_pos + alg.total_len;
+    var sig_tlv = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der[sig_pos..body_end], 0x03u8) {
+        Ok(t) => { sig_tlv = t; }
+        Err(_) => { return Err(Error.InvalidDer); }
+    }
+    if sig_tlv.value_len < 1usize { return Err(Error.InvalidDer); }
+    let sig_start = sig_pos + sig_tlv.value_start + 1usize; // skip unused-bits byte
+    let signature = copySlice(der[sig_start..(sig_start + sig_tlv.value_len - 1usize)]);
+
+    // Parse inside tbsCertificate: [0] version (opt), serial, sigAlg, issuer, validity, subject, spki, [3] extensions (opt)
+    var p = body_start + tbs.value_start;
+    let tbs_end = p + tbs.value_len;
+
+    // Optional [0] version
+    var cur = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { cur = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    if cur.tag == 0xA0u8 { p += cur.total_len; }
+
+    // serialNumber
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { p += t.total_len; } Err(_) => { return Err(Error.InvalidDer); } }
+    // signature AlgorithmIdentifier
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { p += t.total_len; } Err(_) => { return Err(Error.InvalidDer); } }
+    // issuer
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { cur = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    let issuer_cn = extractCnFromName(der[(p + cur.value_start)..(p + cur.value_start + cur.value_len)]);
+    p += cur.total_len;
+    // validity
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { p += t.total_len; } Err(_) => { return Err(Error.InvalidDer); } }
+    // subject
+    match asn1.readTlv(der[p..tbs_end]) { Ok(t) => { cur = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    let subject_cn = extractCnFromName(der[(p + cur.value_start)..(p + cur.value_start + cur.value_len)]);
+    p += cur.total_len;
+    // subjectPublicKeyInfo SEQUENCE { alg SEQUENCE, subjectPublicKey BIT STRING }
+    match asn1.expectTlv(der[p..tbs_end], 0x30u8) { Ok(t) => { cur = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    let spki_s = p + cur.value_start;
+    let spki_e = spki_s + cur.value_len;
+    var spki_alg = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der[spki_s..spki_e], 0x30u8) { Ok(t) => { spki_alg = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    var spki_bits = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
+    match asn1.expectTlv(der[(spki_s + spki_alg.total_len)..spki_e], 0x03u8) { Ok(t) => { spki_bits = t; } Err(_) => { return Err(Error.InvalidDer); } }
+    if spki_bits.value_len < 1usize { return Err(Error.InvalidDer); }
+    let pk_start = spki_s + spki_alg.total_len + spki_bits.value_start + 1usize;
+    let public_key = copySlice(der[pk_start..(pk_start + spki_bits.value_len - 1usize)]);
+    p += cur.total_len;
+
+    // Optional extensions [3] EXPLICIT SEQUENCE
+    var dns_names = List.new!(String)();
+    while p < tbs_end {
+        match asn1.readTlv(der[p..tbs_end]) {
+            Ok(t) => {
+                if t.tag == 0xA3u8 {
+                    let es = p + t.value_start;
+                    let ee = es + t.value_len;
+                    match asn1.expectTlv(der[es..ee], 0x30u8) {
+                        Ok(seq) => {
+                            let ss = es + seq.value_start;
+                            extractSanDnsNames(der[ss..(ss + seq.value_len)], dns_names);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                p += t.total_len;
+            }
+            Err(_) => { break; }
+        }
+    }
+
+    return Ok(Certificate {
+        subject_cn: subject_cn,
+        issuer_cn: issuer_cn,
+        dns_names: dns_names,
+        public_key: public_key,
+        tbs_der: tbs_der,
+        signature: signature,
+        der: copySlice(der),
+    });
+}
+
+// Decodes a PEM-encoded X.509 certificate and parses its DER body.
+// Returns `Err(Error.InvalidPem)` on PEM decoding failure or `Err(Error.InvalidDer)` on malformed DER.
+pub func parsePem(pem_text: in str) -> Result!(Certificate, Error) {
+    match pem.decode(pem_text) {
+        Ok(blk) => { return parseDer(blk.bytes); }
+        Err(_) => { return Err(Error.InvalidPem); }
+    }
+}
+
+// Verifies `cert`'s Ed25519 signature over `cert.tbs_der` using the 32-byte `issuer_pk`.
+pub func verifyEd25519(cert: in Certificate, issuer_pk: in [u8]) -> bool {
+    return ed25519.verify(issuer_pk, cert.tbs_der, cert.signature);
+}
+
+func buildNameDer(cn: in str) -> List!(u8) {
+    var atv = List.new!(u8)();
+    let cn_oid: [3]u8 = [0x55u8, 0x04u8, 0x03u8]; // 2.5.4.3
+    asn1.appendTlv(atv, 0x06u8, cn_oid);
+    asn1.appendTlv(atv, 0x0Cu8, cn.bytes()); // UTF8String
+    var seq = List.new!(u8)();
+    asn1.appendTlv(seq, 0x30u8, atv);
+    var rdn = List.new!(u8)();
+    asn1.appendTlv(rdn, 0x31u8, seq);
+    var name = List.new!(u8)();
+    asn1.appendTlv(name, 0x30u8, rdn);
+    return name;
+}
+
+// Creates a self-signed X.509 v3 certificate signed with the 32-byte Ed25519 `seed`.
+// Populates `common_name` as both subject and issuer CN and includes optional `san_dns` entries in a SAN extension.
+// Returns `Err(Error.InvalidDer)` if `seed.len() != 32`.
+pub func createSelfSignedEd25519(seed: in [u8], common_name: in str, san_dns: in [String]) -> Result!(Certificate, Error) {
+    if seed.len() != 32usize { return Err(Error.InvalidDer); }
+    let pk = ed25519.publicKeyFromSeed(seed);
+
+    // Ed25519 AlgorithmIdentifier SEQUENCE { OID 1.3.101.112 (2B 65 70) }
+    var alg_body = List.new!(u8)();
+    let ed_oid: [3]u8 = [0x2Bu8, 0x65u8, 0x70u8];
+    asn1.appendTlv(alg_body, 0x06u8, ed_oid);
+    var alg_der = List.new!(u8)();
+    asn1.appendTlv(alg_der, 0x30u8, alg_body);
+
+    var tbs_body = List.new!(u8)();
+    // [0] version v3 (INTEGER 2)
+    var ver_int = List.new!(u8)();
+    let v2: [1]u8 = [2u8];
+    asn1.appendTlv(ver_int, 0x02u8, v2);
+    asn1.appendTlv(tbs_body, 0xA0u8, ver_int);
+    // serialNumber INTEGER 1
+    let ser: [1]u8 = [1u8];
+    asn1.appendTlv(tbs_body, 0x02u8, ser);
+    // signature alg
+    for i in 0usize..alg_der.len() { tbs_body.push(alg_der[i]); }
+    // issuer
+    let name_der = buildNameDer(common_name);
+    for i in 0usize..name_der.len() { tbs_body.push(name_der[i]); }
+    // validity (2025..2035 UTC)
+    var val_body = List.new!(u8)();
+    asn1.appendTlv(val_body, 0x17u8, "250101000000Z".bytes());
+    asn1.appendTlv(val_body, 0x17u8, "350101000000Z".bytes());
+    asn1.appendTlv(tbs_body, 0x30u8, val_body);
+    // subject
+    for i in 0usize..name_der.len() { tbs_body.push(name_der[i]); }
+    // subjectPublicKeyInfo
+    var spki_body = List.new!(u8)();
+    for i in 0usize..alg_der.len() { spki_body.push(alg_der[i]); }
+    var pk_bits = List.withCap!(u8)(33usize);
+    pk_bits.push(0u8);
+    for i in 0usize..32usize { pk_bits.push(pk[i]); }
+    asn1.appendTlv(spki_body, 0x03u8, pk_bits);
+    asn1.appendTlv(tbs_body, 0x30u8, spki_body);
+
+    // Optional SAN extension
+    if san_dns.len() > 0usize {
+        var gn_body = List.new!(u8)();
+        for i in 0usize..san_dns.len() {
+            asn1.appendTlv(gn_body, 0x82u8, san_dns[i].bytes());
+        }
+        var gn_seq = List.new!(u8)();
+        asn1.appendTlv(gn_seq, 0x30u8, gn_body);
+        var ext_body = List.new!(u8)();
+        let san_oid: [3]u8 = [0x55u8, 0x1Du8, 0x11u8];
+        asn1.appendTlv(ext_body, 0x06u8, san_oid);
+        asn1.appendTlv(ext_body, 0x04u8, gn_seq);
+        var ext_seq = List.new!(u8)();
+        asn1.appendTlv(ext_seq, 0x30u8, ext_body);
+        var exts = List.new!(u8)();
+        asn1.appendTlv(exts, 0x30u8, ext_seq);
+        asn1.appendTlv(tbs_body, 0xA3u8, exts);
+    }
+
+    var tbs_der = List.new!(u8)();
+    asn1.appendTlv(tbs_der, 0x30u8, tbs_body);
+
+    let sig = ed25519.sign(seed, tbs_der);
+    var cert_body = List.new!(u8)();
+    for i in 0usize..tbs_der.len() { cert_body.push(tbs_der[i]); }
+    for i in 0usize..alg_der.len() { cert_body.push(alg_der[i]); }
+    var sig_bits = List.withCap!(u8)(65usize);
+    sig_bits.push(0u8);
+    for i in 0usize..64usize { sig_bits.push(sig[i]); }
+    asn1.appendTlv(cert_body, 0x03u8, sig_bits);
+
+    var cert_der = List.new!(u8)();
+    asn1.appendTlv(cert_der, 0x30u8, cert_body);
+    return parseDer(cert_der);
+}

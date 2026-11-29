@@ -1,0 +1,35 @@
+// RFC 2898 PBKDF2-HMAC-SHA256 password key derivation (freestanding).
+
+import std.crypto.hmac;
+
+// Derives a key of length `dst.len()` from `password` and `salt` using PBKDF2-HMAC-SHA256 with `iterations` rounds.
+// Does nothing if `iterations == 0` or `dst.len() == 0`.
+pub func deriveSha256(password: in [u8], salt: in [u8], iterations: u32, dst: inout [u8]) {
+    if iterations == 0u32 || dst.len() == 0usize { return; }
+    var pos: usize = 0usize;
+    var block_idx: u32 = 1u32;
+    while pos < dst.len() {
+        var h = hmac.hmacSha256New(password);
+        hmac.write(h, salt);
+        let idx_be: [4]u8 = [
+            cast!(u8)((block_idx >> 24u32) & 0xFFu32),
+            cast!(u8)((block_idx >> 16u32) & 0xFFu32),
+            cast!(u8)((block_idx >> 8u32) & 0xFFu32),
+            cast!(u8)(block_idx & 0xFFu32),
+        ];
+        hmac.write(h, idx_be);
+        var u = hmac.finish(h);
+        var acc = u;
+        var iter: u32 = 1u32;
+        while iter < iterations {
+            u = hmac.sha256Tag(password, u);
+            for k in 0usize..32usize { acc[k] = acc[k] ^ u[k]; }
+            iter += 1u32;
+        }
+        var take = dst.len() - pos;
+        if take > 32usize { take = 32usize; }
+        for k in 0usize..take { dst[pos + k] = acc[k]; }
+        pos += take;
+        block_idx += 1u32;
+    }
+}

@@ -1,0 +1,8 @@
+// EXPECT_ERROR: cannot move out of 'in' parameter
+func consume(s: own String) {
+    let _ = s;
+}
+func bad(s: in String) {
+    consume(s);
+}
+func main() {}

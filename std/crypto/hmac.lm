@@ -1,0 +1,119 @@
+// RFC 2104 HMAC-SHA256 and HMAC-SHA512 (freestanding).
+
+import std.crypto.sha256;
+import std.crypto.sha256.{Sha256};
+import std.crypto.sha512;
+import std.crypto.sha512.{Sha512};
+import std.crypto.consttime;
+import std.encoding.hex;
+
+// Streaming HMAC-SHA256 message authentication code state.
+pub struct HmacSha256 {
+    inner: Sha256,
+    outer_key: [64]u8,
+}
+
+// Creates a new streaming HMAC-SHA256 state keyed with `key`.
+// Keys longer than 64 bytes are hashed with SHA-256 per RFC 2104; shorter keys are zero-padded.
+pub func hmacSha256New(key: in [u8]) -> HmacSha256 {
+    var kblock: [64]u8 = [0u8; 64];
+    if key.len() > 64usize {
+        let kh = sha256.hash(key);
+        for i in 0usize..32usize { kblock[i] = kh[i]; }
+    } else {
+        for i in 0usize..key.len() { kblock[i] = key[i]; }
+    }
+    var ipad: [64]u8 = [0u8; 64];
+    var opad: [64]u8 = [0u8; 64];
+    for i in 0usize..64usize {
+        ipad[i] = kblock[i] ^ 0x36u8;
+        opad[i] = kblock[i] ^ 0x5Cu8;
+    }
+    var st = sha256.sha256New();
+    sha256.write(st, ipad);
+    return HmacSha256 { inner: st, outer_key: opad };
+}
+
+// Feeds message bytes `data` into the HMAC-SHA256 state.
+pub func write(self: inout HmacSha256, data: in [u8]) {
+    sha256.write(self.inner, data);
+}
+
+// Finalizes the HMAC-SHA256 calculation and returns the 32-byte authentication tag.
+// Mutates `self`; do not reuse the instance after calling `finish`.
+pub func finish(self: inout HmacSha256) -> [32]u8 {
+    let ih = sha256.finish(self.inner);
+    var ost = sha256.sha256New();
+    sha256.write(ost, self.outer_key);
+    sha256.write(ost, ih);
+    return sha256.finish(ost);
+}
+
+// Computes the 32-byte HMAC-SHA256 authentication tag for `msg` under `key` in one shot.
+pub func sha256Tag(key: in [u8], msg: in [u8]) -> [32]u8 {
+    var h = hmacSha256New(key);
+    h.write(msg);
+    return h.finish();
+}
+
+// Computes the HMAC-SHA256 tag for `msg` under `key` and returns it as a 64-character lowercase hex string.
+pub func sha256Hex(key: in [u8], msg: in [u8]) -> String {
+    let tag = sha256Tag(key, msg);
+    return hex.encode(tag);
+}
+
+// Computes the HMAC-SHA256 tag for `msg` under `key` and compares it with `expected` in constant time.
+// Returns `false` if `expected` does not have length 32 or differs in any bit.
+pub func verifySha256(key: in [u8], msg: in [u8], expected: in [u8]) -> bool {
+    let actual = sha256Tag(key, msg);
+    return consttime.equal(actual, expected);
+}
+
+// Streaming HMAC-SHA512 message authentication code state.
+pub struct HmacSha512 {
+    inner: Sha512,
+    outer_key: [128]u8,
+}
+
+// Creates a new streaming HMAC-SHA512 state keyed with `key`.
+// Keys longer than 128 bytes are hashed with SHA-512 per RFC 2104; shorter keys are zero-padded.
+pub func hmacSha512New(key: in [u8]) -> HmacSha512 {
+    var kblock: [128]u8 = [0u8; 128];
+    if key.len() > 128usize {
+        let kh = sha512.hash(key);
+        for i in 0usize..64usize { kblock[i] = kh[i]; }
+    } else {
+        for i in 0usize..key.len() { kblock[i] = key[i]; }
+    }
+    var ipad: [128]u8 = [0u8; 128];
+    var opad: [128]u8 = [0u8; 128];
+    for i in 0usize..128usize {
+        ipad[i] = kblock[i] ^ 0x36u8;
+        opad[i] = kblock[i] ^ 0x5Cu8;
+    }
+    var st = sha512.sha512New();
+    sha512.write(st, ipad);
+    return HmacSha512 { inner: st, outer_key: opad };
+}
+
+// Feeds message bytes `data` into the HMAC-SHA512 state.
+pub func write(self: inout HmacSha512, data: in [u8]) {
+    sha512.write(self.inner, data);
+}
+
+// Finalizes the HMAC-SHA512 calculation and returns the 64-byte authentication tag.
+// Mutates `self`; do not reuse the instance after calling `finish`.
+pub func finish(self: inout HmacSha512) -> [64]u8 {
+    let ih = sha512.finish(self.inner);
+    var ost = sha512.sha512New();
+    sha512.write(ost, self.outer_key);
+    sha512.write(ost, ih);
+    return sha512.finish(ost);
+}
+
+// Computes the 64-byte HMAC-SHA512 authentication tag for `msg` under `key` in one shot.
+pub func sha512Tag(key: in [u8], msg: in [u8]) -> [64]u8 {
+    var h = hmacSha512New(key);
+    h.write(msg);
+    return h.finish();
+}

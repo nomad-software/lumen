@@ -1,0 +1,6 @@
+func main() -> i32 {
+    // "é" is 2 UTF-8 bytes (0xC3 0xA9); slicing at byte 1 must trap
+    let s: str = "é";
+    let bad = s[0usize..1usize];
+    return cast!(i32)(bad.len());
+}

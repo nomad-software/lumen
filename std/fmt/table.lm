@@ -1,0 +1,77 @@
+// Column-aligned CLI table renderer.
+// Columns are left-aligned using UTF-8 scalar counts and separated by two spaces.
+
+import std.utf8;
+
+// Accumulates tabular rows and renders them with aligned columns.
+pub struct TableWriter {
+    rows: List!(List!(String)),
+}
+
+// Creates a new empty `TableWriter`.
+pub func tableWriterNew() -> TableWriter {
+    return TableWriter { rows: List.new!(List!(String))() };
+}
+
+// Appends a row containing an arbitrary number of owned column strings.
+pub func addRow(self: inout TableWriter, cols: own List!(String)) {
+    self.rows.push(cols);
+}
+
+// Appends a two-column row copied from `c1` and `c2`.
+pub func addRow2(self: inout TableWriter, c1: in str, c2: in str) {
+    var row = List.withCap!(String)(2usize);
+    row.push(String.from(c1));
+    row.push(String.from(c2));
+    self.rows.push(row);
+}
+
+// Appends a three-column row copied from `c1`, `c2`, and `c3`.
+pub func addRow3(self: inout TableWriter, c1: in str, c2: in str, c3: in str) {
+    var row = List.withCap!(String)(3usize);
+    row.push(String.from(c1));
+    row.push(String.from(c2));
+    row.push(String.from(c3));
+    self.rows.push(row);
+}
+
+func measureRow(row: in [String], widths: inout List!(usize)) {
+    for c in 0usize..row.len() {
+        while widths.len() <= c { widths.push(0usize); }
+        let clen = utf8.charCount(row[c]);
+        if clen > widths[c] { widths[c] = clen; }
+    }
+}
+
+func renderRow(row: in [String], widths: in [usize], out: inout String) {
+    for c in 0usize..row.len() {
+        if c > 0usize { out.pushStr("  "); }
+        out.pushStr(row[c]);
+        let clen = utf8.charCount(row[c]);
+        if c + 1usize < row.len() {
+            let w = widths[c];
+            if w > clen {
+                for _ in 0usize..(w - clen) { out.push(' '); }
+            }
+        }
+    }
+    out.push('\n');
+}
+
+func renderRows(rows: in [List!(String)]) -> String {
+    var widths = List.new!(usize)();
+    for r in 0usize..rows.len() {
+        measureRow(rows[r], widths);
+    }
+    var out = String.new();
+    for r in 0usize..rows.len() {
+        renderRow(rows[r], widths, out);
+    }
+    return out;
+}
+
+// Renders all added rows into an aligned string with `\n`-terminated lines.
+// Columns are separated by two spaces and trailing whitespace after each row's final column is omitted.
+pub func render(self: in TableWriter) -> String {
+    return renderRows(self.rows);
+}

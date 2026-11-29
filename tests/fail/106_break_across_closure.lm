@@ -1,0 +1,7 @@
+// EXPECT_ERROR: loop
+func callInout(f: inout func()) { f(); }
+func main() {
+    while true {
+        callInout(func() { break; });
+    }
+}

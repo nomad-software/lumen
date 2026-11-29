@@ -1,0 +1,331 @@
+// Exhaustive unit tests for std.fs.
+
+import std.fmt;
+import std.io;
+import std.io.{Error, SeekFrom};
+import std.os;
+import std.path;
+import std.testing.assert;
+
+func testRoot(tag: in str) -> String {
+    return fmt.sprintf("/tmp/lumen_stdtest_fs_%d_%s", os.pid(), tag);
+}
+
+func containsStr(xs: in List!(String), needle: in str) -> bool {
+    var found = false;
+    for i in 0usize..xs.len() {
+        xs.withRef(i, func(s: in String) {
+            if strEqLocal(s, needle) { found = true; }
+        });
+        if found { return true; }
+    }
+    return false;
+}
+
+func fsRoundTrip!(F: Filesystem)(fs_impl: inout F, p: in str, txt: in str) -> String {
+    let _ = assert.isOk(fs_impl.writeText(p, txt), "generic writeText");
+    assert.isTrue(fs_impl.pathExists(p), "generic pathExists");
+    return assert.isOk(fs_impl.readFile(p), "generic readFile");
+}
+
+@test
+func testFileCreateOpenReadWriteSeekTruncateSyncStatClose() {
+    let dir = testRoot("file_ops");
+    let _ = mkdir(dir);
+    let p = path.join(dir, "sample.bin");
+
+    // create + write + sync + fileStat + truncate + close
+    var f = assert.isOk(create(p), "create file");
+    let w1 = assert.isOk(f.write("hello world!".bytes()), "write 12 bytes");
+    assert.eqUsize(w1, 12usize, "wrote 12");
+    let _ = assert.isOk(f.sync(), "sync file");
+
+    let st1 = assert.isOk(f.fileStat(), "fileStat 1");
+    assert.eqI64(cast!(i64)(st1.size), 12i64, "size 12");
+    assert.isTrue(st1.is_file, "is_file true");
+    assert.isFalse(st1.is_dir, "is_dir false");
+    assert.isFalse(st1.is_symlink, "fstat is_symlink false");
+    assert.gt(st1.mtime, 0i64, "mtime > 0");
+
+    let _ = assert.isOk(f.truncate(5u64), "truncate to 5");
+    let st2 = assert.isOk(f.fileStat(), "fileStat after truncate");
+    assert.eqI64(cast!(i64)(st2.size), 5i64, "size 5 after truncate");
+    let _ = assert.isOk(f.close(), "close 1");
+    // Second close is idempotent
+    let _ = assert.isOk(f.close(), "close 2 idempotent");
+
+    // Operations on closed file return Error.InvalidInput
+    var dummy: [4]u8 = [0u8; 4];
+    match f.read(dummy) { Err(Error.InvalidInput) => {} _ => { assert.fail("read closed"); } }
+    match f.write("x".bytes()) { Err(Error.InvalidInput) => {} _ => { assert.fail("write closed"); } }
+    match f.seek(SeekFrom.Start(0u64)) { Err(Error.InvalidInput) => {} _ => { assert.fail("seek closed"); } }
+    match f.sync() { Err(Error.InvalidInput) => {} _ => { assert.fail("sync closed"); } }
+    match f.truncate(0u64) { Err(Error.InvalidInput) => {} _ => { assert.fail("truncate closed"); } }
+    match f.fileStat() { Err(Error.InvalidInput) => {} _ => { assert.fail("fileStat closed"); } }
+
+    // openAppend adds bytes to end
+    var fa = assert.isOk(openAppend(p), "openAppend");
+    let _ = assert.isOk(fa.write("-lumen".bytes()), "append -lumen");
+    let _ = assert.isOk(fa.close(), "close append");
+
+    // open + seek (Start, Current, End) + read
+    var fr = assert.isOk(open(p), "open read");
+    let pos_end = assert.isOk(fr.seek(SeekFrom.End(-5i64)), "seek End -5");
+    assert.eqI64(cast!(i64)(pos_end), 6i64, "pos 6");
+    var buf5: [5]u8 = [0u8; 5];
+    let n5 = assert.isOk(fr.read(buf5), "read 5");
+    assert.eqUsize(n5, 5usize, "read 5 len");
+    assert.eqBytes(buf5, "lumen".bytes(), "read lumen");
+
+    let pos_start = assert.isOk(fr.seek(SeekFrom.Start(0u64)), "seek Start 0");
+    assert.eqI64(cast!(i64)(pos_start), 0i64, "pos 0");
+    let pos_cur = assert.isOk(fr.seek(SeekFrom.Current(5i64)), "seek Current +5");
+    assert.eqI64(cast!(i64)(pos_cur), 5i64, "pos 5");
+    var dash: [1]u8 = [0u8; 1];
+    let n1 = assert.isOk(fr.read(dash), "read dash");
+    assert.eqUsize(n1, 1usize, "read 1");
+    assert.eqBytes(dash, "-".bytes(), "dash byte");
+    let _ = assert.isOk(fr.close(), "close read");
+
+    // Missing file returns Err
+    let missing = path.join(dir, "nope.txt");
+    let _ = assert.isErr(open(missing), "open missing fails");
+
+    // Cleanup
+    let _ = assert.isOk(remove(p), "remove sample");
+    let _ = assert.isOk(remove(dir), "remove dir");
+}
+
+@test
+func testTopLevelHelpersSymlinkChmodRenameDirWalkAndGlob() {
+    let dir = testRoot("helpers");
+    let sub = path.join(dir, "sub");
+    let _ = assert.isOk(mkdir(dir), "mkdir root");
+    let _ = assert.isOk(mkdir(sub), "mkdir sub");
+
+    assert.isTrue(exists(dir), "dir exists");
+    assert.isTrue(isDir(dir), "dir isDir");
+    assert.isFalse(isFile(dir), "dir !isFile");
+
+    let f1 = path.join(dir, "alpha.txt");
+    let f2 = path.join(sub, "beta.lm");
+    let f3 = path.join(sub, "bad.bin");
+    let _ = assert.isOk(writeFile(f1, "hello utf-8 λ"), "writeFile f1");
+    let _ = assert.isOk(writeFile(f2, "func main() {}"), "writeFile f2");
+    let bad_utf8: [2]u8 = [0xFFu8, 0xFEu8];
+    let _ = assert.isOk(writeBytes(f3, bad_utf8), "writeBytes bad utf8");
+
+    assert.isTrue(exists(f1), "f1 exists");
+    assert.isTrue(isFile(f1), "f1 isFile");
+    assert.isFalse(isDir(f1), "f1 !isDir");
+
+    assert.eqStr(assert.isOk(readToString(f1), "readToString f1"), "hello utf-8 λ", "readToString content");
+    let raw_f3 = assert.isOk(readBytes(f3), "readBytes f3");
+    assert.eqBytes(raw_f3[0usize..raw_f3.len()], bad_utf8, "readBytes raw");
+    match readToString(f3) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on invalid UTF-8 file"); }
+    }
+
+    // chmod + stat
+    let _ = assert.isOk(chmod(f1, 420u32), "chmod 0644");
+    let st_f1 = assert.isOk(stat(f1), "stat f1");
+    assert.eqI64(cast!(i64)(st_f1.mode & 511u32), 420i64, "mode 0644");
+
+    // symlink + readLink + stat vs statNoFollow
+    let link_p = path.join(dir, "link_alpha");
+    let _ = assert.isOk(symlink(f1, link_p), "symlink");
+    assert.eqStr(assert.isOk(readLink(link_p), "readLink"), f1, "readLink target");
+    let st_follow = assert.isOk(stat(link_p), "stat follow");
+    assert.isTrue(st_follow.is_file, "followed symlink is_file");
+    assert.isFalse(st_follow.is_symlink, "followed symlink !is_symlink");
+    let st_no = assert.isOk(statNoFollow(link_p), "statNoFollow");
+    assert.isTrue(st_no.is_symlink, "lstat is_symlink");
+
+    // rename
+    let f1_renamed = path.join(dir, "alpha_renamed.txt");
+    let _ = assert.isOk(rename(f1, f1_renamed), "rename f1");
+    assert.isFalse(exists(f1), "old name gone");
+    assert.isTrue(exists(f1_renamed), "new name exists");
+
+    // readDir
+    let entries = assert.isOk(readDir(dir), "readDir");
+    assert.isTrue(containsStr(entries, "alpha_renamed.txt"), "readDir has renamed");
+    assert.isTrue(containsStr(entries, "sub"), "readDir has sub");
+    assert.isTrue(containsStr(entries, "link_alpha"), "readDir has symlink");
+
+    // walkDir (does not follow symlinked dirs, visits sub)
+    let walked = assert.isOk(walkDir(dir), "walkDir");
+    assert.isTrue(containsStr(walked, f2), "walkDir includes sub/beta.lm");
+    assert.isTrue(containsStr(walked, f1_renamed), "walkDir includes alpha_renamed.txt");
+
+    // glob
+    let lm_files = assert.isOk(glob(dir, "*.lm"), "glob *.lm");
+    assert.eqUsize(lm_files.len(), 1usize, "glob *.lm count == 1");
+    assert.isTrue(containsStr(lm_files, f2), "glob found beta.lm");
+
+    // Error paths on missing paths
+    assert.isFalse(exists(path.join(dir, "missing")), "missing !exists");
+    assert.isFalse(isFile(path.join(dir, "missing")), "missing !isFile");
+    assert.isFalse(isDir(path.join(dir, "missing")), "missing !isDir");
+    let _ = assert.isErr(stat(path.join(dir, "missing")), "stat missing Err");
+    let _ = assert.isErr(readLink(f1_renamed), "readLink regular file Err");
+    let _ = assert.isErr(readDir(f1_renamed), "readDir file Err");
+
+    // Cleanup
+    let _ = assert.isOk(remove(link_p), "rm link");
+    let _ = assert.isOk(remove(f1_renamed), "rm f1_renamed");
+    let _ = assert.isOk(remove(f2), "rm f2");
+    let _ = assert.isOk(remove(f3), "rm f3");
+    let _ = assert.isOk(remove(sub), "rm sub");
+    let _ = assert.isOk(remove(dir), "rm dir");
+}
+
+@test
+func testMatchGlob() {
+    assert.isTrue(matchGlob("", ""), "empty matches empty");
+    assert.isTrue(matchGlob("*", ""), "* matches empty");
+    assert.isTrue(matchGlob("***", "abc"), "*** matches abc");
+    assert.isTrue(matchGlob("*.lm", "main.lm"), "*.lm");
+    assert.isFalse(matchGlob("*.lm", "main.rs"), "*.lm mismatch");
+    assert.isTrue(matchGlob("foo?bar", "fooXbar"), "? single char");
+    assert.isFalse(matchGlob("foo?bar", "foobar"), "? requires char");
+    assert.isTrue(matchGlob("a*b*c", "axxxbyyyc"), "multiple stars");
+    assert.isTrue(matchGlob("a*b*c", "abc"), "stars match empty");
+    assert.isFalse(matchGlob("a*b*c", "axxxbyyy"), "missing trailing c");
+    assert.isTrue(matchGlob("?*", "a"), "?* matches len 1");
+    assert.isFalse(matchGlob("?*", ""), "?* fails on empty");
+}
+
+@test
+func testMappedFileReadOnlyReadWriteAndEmpty() {
+    let dir = testRoot("mmap");
+    let _ = assert.isOk(mkdir(dir), "mkdir mmap");
+    let p_nonempty = path.join(dir, "data.txt");
+    let p_empty = path.join(dir, "empty.txt");
+    let _ = assert.isOk(writeFile(p_nonempty, "memory mapped!"), "write mmap file");
+    let _ = assert.isOk(writeFile(p_empty, ""), "write empty mmap file");
+
+    let mro = assert.isOk(mapReadOnly(p_nonempty), "mapReadOnly");
+    assert.eqUsize(mro.len(), 14usize, "mro len 14");
+    var got_ro = String.new();
+    mro.withBytes(func(bs: in [u8]) {
+        got_ro = assert.isOk(String.fromUtf8(bs), "mro utf8");
+    });
+    assert.eqStr(got_ro, "memory mapped!", "mro contents");
+
+    let mrw = assert.isOk(mapReadWrite(p_nonempty), "mapReadWrite");
+    assert.eqUsize(mrw.len(), 14usize, "mrw len 14");
+    var got_rw = String.new();
+    mrw.withBytes(func(bs: in [u8]) {
+        got_rw = assert.isOk(String.fromUtf8(bs), "mrw utf8");
+    });
+    assert.eqStr(got_rw, "memory mapped!", "mrw contents");
+
+    // Empty file maps with len 0 and empty slice
+    let me = assert.isOk(mapReadOnly(p_empty), "mapReadOnly empty");
+    assert.eqUsize(me.len(), 0usize, "empty mmap len 0");
+    var empty_len: usize = 99usize;
+    me.withBytes(func(bs: in [u8]) { empty_len = bs.len(); });
+    assert.eqUsize(empty_len, 0usize, "empty withBytes len 0");
+
+    // Missing file returns Err
+    let _ = assert.isErr(mapReadOnly(path.join(dir, "missing")), "mapReadOnly missing");
+    let _ = assert.isErr(mapReadWrite(path.join(dir, "missing")), "mapReadWrite missing");
+
+    let _ = assert.isOk(remove(p_nonempty), "rm nonempty");
+    let _ = assert.isOk(remove(p_empty), "rm empty");
+    let _ = assert.isOk(remove(dir), "rm mmap dir");
+}
+
+@test
+func testTempFileDropAndPersist() {
+    let dir = testRoot("temp");
+    let _ = assert.isOk(mkdir(dir), "mkdir temp");
+
+    // Unpersisted TempFile is deleted on drop
+    var dropped_path = String.new();
+    {
+        var tf = assert.isOk(tempFileCreate(path.join(dir, "ephemeral_")), "tempFileCreate 1");
+        dropped_path = tf.path_str.clone();
+        assert.isTrue(exists(dropped_path), "temp file exists before drop");
+        let _ = assert.isOk(tf.file.write("temp data".bytes()), "write temp");
+    }
+    assert.isFalse(exists(dropped_path), "unpersisted temp file removed on drop");
+
+    // Persisted TempFile survives drop at destination
+    let dest = path.join(dir, "persisted.txt");
+    {
+        var tf2 = assert.isOk(tempFileCreate(path.join(dir, "keep_")), "tempFileCreate 2");
+        let _ = assert.isOk(tf2.file.write("kept forever".bytes()), "write temp 2");
+        let _ = assert.isOk(tf2.persist(dest), "persist temp");
+        assert.eqStr(tf2.path_str, dest, "path_str updated after persist");
+    }
+    assert.isTrue(exists(dest), "persisted file exists after drop");
+    assert.eqStr(assert.isOk(readToString(dest), "read persisted"), "kept forever", "persisted content");
+
+    let _ = assert.isOk(remove(dest), "rm persisted");
+    let _ = assert.isOk(remove(dir), "rm temp dir");
+}
+
+@test
+func testOsFsConfinementAndMemFs() {
+    let dir = testRoot("osfs");
+    let sub = path.join(dir, "sub");
+    let outside = testRoot("osfs_outside");
+    let _ = assert.isOk(mkdir(dir), "mkdir osfs");
+    let _ = assert.isOk(mkdir(sub), "mkdir osfs sub");
+    let _ = assert.isOk(writeFile(outside, "secret"), "write outside file");
+
+    var ofs = osFsNew(dir);
+    let txt = fsRoundTrip!(OsFs)(ofs, "sub/note.txt", "confined ok");
+    assert.eqStr(txt, "confined ok", "OsFs round-trip");
+    assert.isTrue(ofs.pathExists("./sub/note.txt"), "OsFs dot segment allowed");
+    assert.isFalse(ofs.pathExists("sub/missing.txt"), "OsFs missing false");
+
+    // Path traversal (..), absolute paths, and symlinks MUST be rejected!
+    match ofs.readFile("../etc/passwd") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on ../ read"); }
+    }
+    match ofs.writeText("sub/../../escape.txt", "bad") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on ../ write"); }
+    }
+    match ofs.readFile("/etc/passwd") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on absolute read"); }
+    }
+    match ofs.writeText("/tmp/lumen_stdtest_fs_nope", "bad") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on absolute write"); }
+    }
+    assert.isFalse(ofs.pathExists("../"), "pathExists rejects ..");
+    assert.isFalse(ofs.pathExists("/tmp"), "pathExists rejects absolute");
+
+    // Symlink escape inside root is also rejected
+    let sym = path.join(dir, "escape_link");
+    let _ = assert.isOk(symlink(outside, sym), "create escape symlink");
+    match ofs.readFile("escape_link") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on symlink escape"); }
+    }
+    assert.isFalse(ofs.pathExists("escape_link"), "pathExists rejects symlink");
+
+    // Cleanup OsFs dirs
+    let _ = assert.isOk(remove(sym), "rm sym");
+    let _ = assert.isOk(remove(path.join(sub, "note.txt")), "rm note");
+    let _ = assert.isOk(remove(sub), "rm sub");
+    let _ = assert.isOk(remove(dir), "rm dir");
+    let _ = assert.isOk(remove(outside), "rm outside");
+
+    // MemFs tests: create, read, overwrite, normalize, missing
+    var mfs = memFsNew();
+    assert.isFalse(mfs.pathExists("a/b.txt"), "memfs initially empty");
+    let _ = assert.isErr(mfs.readFile("a/b.txt"), "memfs missing Err");
+    let v1 = fsRoundTrip!(MemFs)(mfs, "a/./b.txt", "version 1");
+    assert.eqStr(v1, "version 1", "memfs v1");
+    assert.isTrue(mfs.pathExists("a/b.txt"), "memfs normalized path exists");
+    let _ = assert.isOk(mfs.writeText("a/b.txt", "version 2"), "memfs overwrite");
+    assert.eqStr(assert.isOk(mfs.readFile("a/c/../b.txt"), "memfs read normalized"), "version 2", "memfs v2");
+}

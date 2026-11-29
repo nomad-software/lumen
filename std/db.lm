@@ -1,0 +1,167 @@
+// Database driver interfaces and bounded connection pooling.
+
+import std.mem;
+
+// Error variants returned by database drivers, connections, statements, and connection pools.
+pub enum Error {
+    // Establishing a new database connection failed with the given diagnostic message.
+    ConnectionFailed(String),
+    // Executing a SQL query or statement failed with the given diagnostic message.
+    QueryFailed(String),
+    // Connection pool reached its `max_open` limit with no idle connections available.
+    PoolExhausted,
+    // Operation was attempted on a closed connection or statement.
+    Closed,
+}
+
+// Dynamically typed SQL column or bind parameter value.
+pub enum Value {
+    // SQL `NULL` value.
+    Null,
+    // Boolean value.
+    Bool(bool),
+    // Signed 64-bit integer value.
+    Int(i64),
+    // 64-bit IEEE 754 floating-point value.
+    Float(f64),
+    // UTF-8 text string value.
+    Text(String),
+    // Raw binary byte sequence value.
+    Blob(List!(u8)),
+}
+
+// Single result row containing ordered column values.
+pub struct Row {
+    // Ordered column values for this row.
+    pub values: List!(Value),
+}
+
+// Summary metadata returned by a non-query SQL statement execution.
+pub struct ExecResult {
+    // Number of rows inserted, updated, or deleted by the statement.
+    pub rows_affected: u64,
+    // Driver-reported identifier of the last inserted row, or `0` if not applicable.
+    pub last_insert_id: i64,
+}
+
+// Cursor interface for streaming rows returned by a query.
+pub interface Rows {
+    // Advances the cursor and returns the next `Row`, or `None` when no more rows remain.
+    func nextRow(self: inout Self) -> Option!(Row);
+    // Releases underlying cursor resources.
+    func close(self: inout Self);
+}
+
+// Prepared statement interface supporting parameterized execution.
+pub interface Stmt {
+    // Executes the prepared statement with positional `params`.
+    func exec(self: inout Self, params: in [Value]) -> Result!(ExecResult, Error);
+    // Releases underlying statement resources.
+    func close(self: inout Self);
+}
+
+// Database connection interface for executing SQL statements and health checks.
+pub interface Conn {
+    // Executes a SQL statement with positional bind `params`.
+    func exec(self: inout Self, sql: in str, params: in [Value]) -> Result!(ExecResult, Error);
+    // Verifies that the connection is still alive and responsive.
+    func ping(self: inout Self) -> Result!(void, Error);
+    // Closes the connection and releases its resources.
+    func close(self: inout Self);
+}
+
+// Database driver factory interface that opens connections of type `C` from a DSN.
+pub interface Driver!(C: Conn) {
+    // Opens a new connection using the given data source name (`dsn`).
+    func open(self: in Self, dsn: in str) -> Result!(C, Error);
+}
+
+// Bounded connection pool
+struct PoolInner!(C: Conn + Send) {
+    idle: List!(C),
+    in_use: usize,
+    max_open: usize,
+}
+
+// Thread-safe bounded pool of reusable database connections implementing `Conn + Send`.
+pub struct ConnPool!(C: Conn + Send) {
+    state: Mutex!(PoolInner!(C)),
+    dsn: String,
+    opener: func(in str) -> Result!(C, Error),
+}
+
+// Creates a new `ConnPool` for `dsn` with a maximum of `max_open` simultaneous open connections.
+// Values of `max_open == 0` are clamped to `1`. New connections are created via `opener` on demand.
+pub func connPoolNew!(C: Conn + Send)(dsn: in str, max_open: usize, opener: func(in str) -> Result!(C, Error)) -> ConnPool!(C) {
+    var m = max_open;
+    if m == 0usize { m = 1usize; }
+    return ConnPool!(C) {
+        state: Mutex.new!(PoolInner!(C))(PoolInner!(C) {
+            idle: List.new!(C)(),
+            in_use: 0usize,
+            max_open: m,
+        }),
+        dsn: String.from(dsn),
+        opener: opener,
+    };
+}
+
+// Acquires a connection from the pool, reusing an idle connection (LIFO) if available or opening a new one.
+// Returns `Err(Error.PoolExhausted)` if `max_open` connections are already in use, or propagates any error from `opener`.
+pub func acquire!(C: Conn + Send)(self: in ConnPool!(C)) -> Result!(C, Error) {
+    var cached: Option!(C) = None;
+    var can_open = false;
+    self.state.lock(func(st: inout PoolInner!(C)) {
+        match st.idle.pop() {
+            Some(c) => {
+                st.in_use += 1usize;
+                cached = Some(c);
+            }
+            None => {
+                if st.in_use < st.max_open {
+                    st.in_use += 1usize;
+                    can_open = true;
+                }
+            }
+        }
+    });
+    match cached {
+        Some(c) => { return Ok(c); }
+        None => {}
+    }
+    if !can_open { return Err(Error.PoolExhausted); }
+    match (self.opener)(self.dsn) {
+        Ok(c) => { return Ok(c); }
+        Err(e) => {
+            self.state.lock(func(st: inout PoolInner!(C)) {
+                if st.in_use > 0usize { st.in_use -= 1usize; }
+            });
+            return Err(e);
+        }
+    }
+}
+
+// Returns a previously acquired connection to the pool for reuse.
+// Drops `conn` if the idle pool is already at `max_open` capacity.
+pub func release!(C: Conn + Send)(self: in ConnPool!(C), conn: own C) {
+    var slot: Option!(C) = Some(conn);
+    self.state.lock(func(st: inout PoolInner!(C)) {
+        if st.in_use > 0usize { st.in_use -= 1usize; }
+        var empty_c: Option!(C) = None;
+        match mem.replace!(Option!(C))(slot, empty_c) {
+            Some(c) => {
+                if st.idle.len() < st.max_open {
+                    st.idle.push(c);
+                }
+            }
+            None => {}
+        }
+    });
+}
+
+// Returns the number of idle connections currently cached in the pool.
+pub func idleCount!(C: Conn + Send)(self: in ConnPool!(C)) -> usize {
+    var n: usize = 0usize;
+    self.state.lock(func(st: inout PoolInner!(C)) { n = st.idle.len(); });
+    return n;
+}

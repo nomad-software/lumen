@@ -1,0 +1,50 @@
+// Benchmark: radix_sort
+// 4-pass 8-bit LSD radix sort over 2,000,000 pseudo-random u32 keys.
+
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    let n: usize = 2000000usize;
+    var xs = List.withCap!(u32)(n);
+    var tmp = List.withCap!(u32)(n);
+    var seed: u64 = 0xDEADBEEFCAFEBABEu64;
+    for _ in 0usize..n {
+        seed = seed *% 6364136223846793005u64 +% 1442695040888963407u64;
+        xs.push(cast!(u32)(seed >> 32u64));
+        tmp.push(0u32);
+    }
+
+    var counts: [256]usize = [0usize; 256];
+    let t0 = time.now();
+    for pass in 0u32..4u32 {
+        let shift = pass * 8u32;
+        for i in 0usize..256usize {
+            counts[i] = 0usize;
+        }
+        for i in 0usize..n {
+            let b = cast!(usize)((xs[i] >> shift) & 255u32);
+            counts[b] += 1usize;
+        }
+        var sum: usize = 0usize;
+        for i in 0usize..256usize {
+            let c = counts[i];
+            counts[i] = sum;
+            sum += c;
+        }
+        for i in 0usize..n {
+            let v = xs[i];
+            let b = cast!(usize)((v >> shift) & 255u32);
+            let pos = counts[b];
+            tmp[pos] = v;
+            counts[b] = pos + 1usize;
+        }
+        let sw = xs;
+        xs = tmp;
+        tmp = sw;
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    let chk = cast!(u64)(xs[0usize]) ^ (cast!(u64)(xs[n / 2usize]) << 16u64) ^ cast!(u64)(xs[n - 1usize]);
+    io.printf("BENCH radix_sort %f %u\n", elapsed_ms, chk);
+}

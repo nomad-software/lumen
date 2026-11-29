@@ -1,0 +1,239 @@
+// Byte-slice search, comparison, transformation utilities, and a growable `ByteBuffer`.
+
+import std.ascii;
+import std.cmp.{Ordering, ofBytes};
+
+extern "C" {
+    func lm_rt_memeq(a: *const u8, b: *const u8, n: usize) -> bool;
+    func lm_rt_memchr(h: *const u8, len: usize, b: u8) -> usize;
+    func lm_rt_memfind(h: *const u8, h_len: usize, n: *const u8, n_len: usize) -> usize;
+    func lm_rt_memrfind(h: *const u8, h_len: usize, n: *const u8, n_len: usize) -> usize;
+}
+
+// Reports whether byte slices `a` and `b` have identical length and contents.
+pub func equal(a: in [u8], b: in [u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    if a.len() == 0usize { return true; }
+    return unsafe(lm_rt_memeq(__slicePtr!(u8)(a), __slicePtr!(u8)(b), a.len()));
+}
+
+// Compares byte slices `a` and `b` lexicographically by unsigned byte value.
+pub func compare(a: in [u8], b: in [u8]) -> Ordering {
+    return ofBytes(a, b);
+}
+
+// Returns the index of the first occurrence of `target` in `bs`, or `None` if absent.
+pub func findByte(bs: in [u8], target: u8) -> Option!(usize) {
+    if bs.len() == 0usize { return None; }
+    let idx = unsafe(lm_rt_memchr(__slicePtr!(u8)(bs), bs.len(), target));
+    if idx < bs.len() { return Some(idx); }
+    return None;
+}
+
+// Returns the index of the first occurrence of `needle` in `haystack`, or `None` if absent.
+// Returns `Some(0)` when `needle` is empty.
+pub func find(haystack: in [u8], needle: in [u8]) -> Option!(usize) {
+    if needle.len() == 0usize { return Some(0usize); }
+    if needle.len() > haystack.len() { return None; }
+    let idx = unsafe(lm_rt_memfind(__slicePtr!(u8)(haystack), haystack.len(), __slicePtr!(u8)(needle), needle.len()));
+    if idx < haystack.len() { return Some(idx); }
+    return None;
+}
+
+func findFrom(haystack: in [u8], needle: in [u8], start: usize) -> Option!(usize) {
+    if start > haystack.len() { return None; }
+    if needle.len() == 0usize { return Some(start); }
+    if needle.len() > haystack.len() - start { return None; }
+    match find(haystack[start..haystack.len()], needle) {
+        Some(off) => { return Some(start + off); }
+        None => { return None; }
+    }
+}
+
+// Returns the index of the last occurrence of `needle` in `haystack`, or `None` if absent.
+// Returns `Some(haystack.len())` when `needle` is empty.
+pub func findLast(haystack: in [u8], needle: in [u8]) -> Option!(usize) {
+    if needle.len() == 0usize { return Some(haystack.len()); }
+    if needle.len() > haystack.len() { return None; }
+    let idx = unsafe(lm_rt_memrfind(__slicePtr!(u8)(haystack), haystack.len(), __slicePtr!(u8)(needle), needle.len()));
+    if idx < haystack.len() { return Some(idx); }
+    return None;
+}
+
+// Reports whether `needle` occurs anywhere within `haystack`.
+pub func contains(haystack: in [u8], needle: in [u8]) -> bool {
+    return find(haystack, needle).isSome();
+}
+
+// Counts non-overlapping occurrences of `needle` in `haystack`.
+// When `needle` is empty, returns `haystack.len() + 1`.
+pub func count(haystack: in [u8], needle: in [u8]) -> usize {
+    if needle.len() == 0usize { return haystack.len() + 1usize; }
+    var c: usize = 0usize;
+    var pos: usize = 0usize;
+    while pos + needle.len() <= haystack.len() {
+        match findFrom(haystack, needle, pos) {
+            Some(idx) => { c += 1usize; pos = idx + needle.len(); }
+            None => { break; }
+        }
+    }
+    return c;
+}
+
+// Reports whether `bs` starts with `prefix`.
+pub func startsWith(bs: in [u8], prefix: in [u8]) -> bool {
+    if prefix.len() > bs.len() { return false; }
+    return equal(bs[0usize..prefix.len()], prefix);
+}
+
+// Reports whether `bs` ends with `suffix`.
+pub func endsWith(bs: in [u8], suffix: in [u8]) -> bool {
+    if suffix.len() > bs.len() { return false; }
+    return equal(bs[(bs.len() - suffix.len())..bs.len()], suffix);
+}
+
+// Splits `bs` on the first occurrence of `sep` without allocating, invoking `f(left, right)`
+// and returning `true`. Returns `false` without invoking `f` if `sep` is not found.
+pub func splitOnce(bs: in [u8], sep: in [u8], f: inout func(in [u8], in [u8])) -> bool {
+    match find(bs, sep) {
+        None => { return false; }
+        Some(idx) => {
+            f(bs[0usize..idx], bs[(idx + sep.len())..bs.len()]);
+            return true;
+        }
+    }
+}
+
+// Returns byte bounds `(lo, hi)` for `bs` with leading and trailing ASCII whitespace excluded.
+pub func trimSpaceBounds(bs: in [u8]) -> (usize, usize) {
+    var lo: usize = 0usize;
+    while lo < bs.len() && ascii.isSpace(bs[lo]) { lo += 1usize; }
+    var hi = bs.len();
+    while hi > lo && ascii.isSpace(bs[hi - 1usize]) { hi -= 1usize; }
+    return (lo, hi);
+}
+
+// Returns a newly allocated `List!(u8)` containing `bs` repeated `n` times.
+pub func repeat(bs: in [u8], n: usize) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len() * n);
+    for _ in 0usize..n {
+        for i in 0usize..bs.len() { out.push(bs[i]); }
+    }
+    return out;
+}
+
+// Returns a newly allocated `List!(u8)` with all non-overlapping occurrences of `from` replaced by `to`.
+// Returns a copy of `bs` unchanged if `from` is empty.
+pub func replaceAll(bs: in [u8], from: in [u8], to: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    if from.len() == 0usize {
+        for i in 0usize..bs.len() { out.push(bs[i]); }
+        return out;
+    }
+    var pos: usize = 0usize;
+    while pos < bs.len() {
+        match findFrom(bs, from, pos) {
+            Some(idx) => {
+                for i in pos..idx { out.push(bs[i]); }
+                for i in 0usize..to.len() { out.push(to[i]); }
+                pos = idx + from.len();
+            }
+            None => { break; }
+        }
+    }
+    for i in pos..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Growable in-memory byte buffer supporting sequential writes and cursor-tracked reads.
+pub struct ByteBuffer {
+    data: List!(u8),
+    rpos: usize,
+}
+
+// Creates a new empty `ByteBuffer`.
+pub func byteBufferNew() -> ByteBuffer {
+    return ByteBuffer { data: List.new!(u8)(), rpos: 0usize };
+}
+
+// Creates a new empty `ByteBuffer` with pre-allocated capacity for at least `cap` bytes.
+pub func byteBufferWithCap(cap: usize) -> ByteBuffer {
+    return ByteBuffer { data: List.withCap!(u8)(cap), rpos: 0usize };
+}
+
+// Creates a `ByteBuffer` initialized with a copy of `bs` and read cursor at index `0`.
+pub func byteBufferFromSlice(bs: in [u8]) -> ByteBuffer {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return ByteBuffer { data: out, rpos: 0usize };
+}
+
+// Appends all bytes of `bs` to the end of the buffer.
+pub func writeBytes(self: inout ByteBuffer, bs: in [u8]) {
+    for i in 0usize..bs.len() { self.data.push(bs[i]); }
+}
+
+// Appends a single byte `b` to the end of the buffer.
+pub func writeByte(self: inout ByteBuffer, b: u8) {
+    self.data.push(b);
+}
+
+// Appends the UTF-8 bytes of `s` to the end of the buffer.
+pub func writeStr(self: inout ByteBuffer, s: in str) {
+    self.writeBytes(s.bytes());
+}
+
+// Reads up to `dst.len()` unread bytes into `dst`, advancing the read cursor, and returns the count read.
+// Returns `0` when the buffer is at EOF (`remaining() == 0`).
+pub func readBytes(self: inout ByteBuffer, dst: inout [u8]) -> usize {
+    let avail = self.remaining();
+    var n = dst.len();
+    if avail < n { n = avail; }
+    for i in 0usize..n {
+        dst[i] = self.data[self.rpos + i];
+    }
+    self.rpos += n;
+    return n;
+}
+
+// Reads and consumes the next unread byte, or returns `None` at EOF.
+pub func readByte(self: inout ByteBuffer) -> Option!(u8) {
+    if self.rpos >= self.data.len() { return None; }
+    let b = self.data[self.rpos];
+    self.rpos += 1usize;
+    return Some(b);
+}
+
+// Returns the total number of bytes written to the buffer (ignoring the read cursor).
+pub func len(self: in ByteBuffer) -> usize {
+    return self.data.len();
+}
+
+// Returns the number of unread bytes remaining between the read cursor and the end of the buffer.
+pub func remaining(self: in ByteBuffer) -> usize {
+    if self.rpos >= self.data.len() { return 0usize; }
+    return self.data.len() - self.rpos;
+}
+
+// Clears all buffered data and resets the read cursor to `0`.
+pub func reset(self: inout ByteBuffer) {
+    self.data.clear();
+    self.rpos = 0usize;
+}
+
+// Truncates the buffer to at most `n` total bytes, clamping the read cursor to the new length if needed.
+// Has no effect if `n >= self.len()`.
+pub func truncate(self: inout ByteBuffer, n: usize) {
+    if n < self.data.len() {
+        self.data.truncate(n);
+    }
+    if self.rpos > self.data.len() {
+        self.rpos = self.data.len();
+    }
+}
+
+// Consumes the buffer and returns its underlying byte storage (all written bytes from index `0`).
+pub func intoList(self: own ByteBuffer) -> List!(u8) {
+    let ByteBuffer { data, rpos: _ } = self;
+    return data;
+}

@@ -1,0 +1,68 @@
+// EXPECT_STDOUT: 20 10 14 27 42 5
+import std.io;
+
+struct Pair2 {
+    x: i32,
+    y: i32,
+}
+
+func swapI32(a: inout i32, b: inout i32) {
+    let t = a;
+    a = b;
+    b = t;
+}
+
+func sumSlice(xs: in [i32]) -> i32 {
+    var total: i32 = 0;
+    for v in xs {
+        total += v;
+    }
+    return total;
+}
+
+func incSlice(xs: inout [i32]) {
+    for i in 0usize..xs.len() {
+        xs[i] += 1;
+    }
+}
+
+struct FieldWins {
+    val: i32,
+}
+
+func val(self: in FieldWins) -> i32 {
+    return 999;
+}
+
+func main() -> i32 {
+    // Disjoint struct fields allowed statically (spec §7.4)
+    var p = Pair2 { x: 10, y: 20 };
+    swapI32(p.x, p.y);
+
+    // Slice parameters accepting array, sub-slice, and List
+    var arr: [4]i32 = [1, 2, 3, 4];
+    incSlice(arr);
+    let s1 = sumSlice(arr); // 2+3+4+5 = 14
+
+    // List.splitAt disjoint mutable halves
+    var list = List.new!(i32)();
+    list.push(1);
+    list.push(2);
+    list.push(10);
+    list.push(10);
+    list.splitAt(2usize, func(left: inout [i32], right: inout [i32]) {
+        incSlice(left);   // 2, 3
+        incSlice(right);  // 11, 11
+    });
+    let s2 = sumSlice(list); // 27
+
+    // Field wins over UFCS function of same name (spec §4.3)
+    let fw = FieldWins { val: 42 };
+    let fval = fw.val;
+
+    // Sub-slicing a slice
+    let sub_sum = sumSlice(arr[0usize..2usize]); // 2 + 3 = 5
+
+    io.printf("%d %d %d %d %d %d\n", p.x, p.y, s1, s2, fval, sub_sum);
+    return 0;
+}

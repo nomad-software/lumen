@@ -1,0 +1,523 @@
+// Exhaustive unit tests for std.db (Error, Value, Row, ExecResult, Rows, Stmt, Conn, Driver, ConnPool).
+
+import std.testing.assert;
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+// --- Mock implementations for Rows, Stmt, Conn, Driver ---
+
+struct MockRows {
+    items: List!(Row),
+    cursor: usize,
+    closed: bool,
+}
+
+func cloneValue(v: in Value) -> Value {
+    match v {
+        Value.Null => { return Value.Null; }
+        Value.Bool(b) => { return Value.Bool(b); }
+        Value.Int(n) => { return Value.Int(n); }
+        Value.Float(f) => { return Value.Float(f); }
+        Value.Text(s) => { return Value.Text(s.clone()); }
+        Value.Blob(bs) => {
+            var bcopy = List.withCap!(u8)(bs.len());
+            for j in 0usize..bs.len() { bcopy.push(bs[j]); }
+            return Value.Blob(bcopy);
+        }
+    }
+}
+
+func nextRow(self: inout MockRows) -> Option!(Row) {
+    if self.closed || self.cursor >= self.items.len() {
+        return None;
+    }
+    let idx = self.cursor;
+    self.cursor += 1usize;
+    var vals = List.new!(Value)();
+    for i in 0usize..self.items[idx].values.len() {
+        vals.push(cloneValue(self.items[idx].values[i]));
+    }
+    return Some(Row { values: vals });
+}
+
+func close(self: inout MockRows) {
+    self.closed = true;
+}
+
+impl Rows for MockRows;
+
+struct MockStmt {
+    sql: String,
+    closed: bool,
+    exec_count: u64,
+}
+
+func exec(self: inout MockStmt, params: in [Value]) -> Result!(ExecResult, Error) {
+    if self.closed {
+        return Err(Error.Closed);
+    }
+    if strEq(self.sql, "BAD_SQL") {
+        return Err(Error.QueryFailed(String.from("syntax error")));
+    }
+    self.exec_count += 1u64;
+    return Ok(ExecResult {
+        rows_affected: cast!(u64)(params.len()),
+        last_insert_id: cast!(i64)(self.exec_count),
+    });
+}
+
+func close(self: inout MockStmt) {
+    self.closed = true;
+}
+
+impl Stmt for MockStmt;
+
+struct MockConn {
+    id: i64,
+    dsn: String,
+    closed: bool,
+    unhealthy: bool,
+    exec_calls: u64,
+}
+
+unsafe impl Send for MockConn;
+
+func exec(self: inout MockConn, sql: in str, params: in [Value]) -> Result!(ExecResult, Error) {
+    if self.closed {
+        return Err(Error.Closed);
+    }
+    if sql == "FAIL" {
+        return Err(Error.QueryFailed(String.from("mock query failed")));
+    }
+    self.exec_calls += 1u64;
+    return Ok(ExecResult {
+        rows_affected: cast!(u64)(params.len()) + 1u64,
+        last_insert_id: self.id * 100i64 + cast!(i64)(self.exec_calls),
+    });
+}
+
+func ping(self: inout MockConn) -> Result!(void, Error) {
+    if self.closed {
+        return Err(Error.Closed);
+    }
+    if self.unhealthy {
+        return Err(Error.ConnectionFailed(String.from("connection lost")));
+    }
+    return Ok(());
+}
+
+func close(self: inout MockConn) {
+    self.closed = true;
+}
+
+impl Conn for MockConn;
+
+struct MockDriver {
+    prefix: String,
+}
+
+func open(self: in MockDriver, dsn: in str) -> Result!(MockConn, Error) {
+    if dsn == "" || dsn == "bad://dsn" {
+        return Err(Error.ConnectionFailed(String.from("invalid dsn")));
+    }
+    var full = self.prefix.clone();
+    full.pushStr(dsn);
+    return Ok(MockConn {
+        id: 1i64,
+        dsn: full,
+        closed: false,
+        unhealthy: false,
+        exec_calls: 0u64,
+    });
+}
+
+impl Driver!(MockConn) for MockDriver;
+
+// --- Generic interface dispatch helpers ---
+
+func countRemainingRows!(R: Rows)(rows: inout R) -> usize {
+    var n: usize = 0usize;
+    while true {
+        match rows.nextRow() {
+            Some(_) => { n += 1usize; }
+            None => { break; }
+        }
+    }
+    rows.close();
+    return n;
+}
+
+func runPrepared!(S: Stmt)(st: inout S, params: in [Value]) -> Result!(ExecResult, Error) {
+    return st.exec(params);
+}
+
+func checkConnAlive!(C: Conn)(c: inout C) -> Result!(void, Error) {
+    return c.ping();
+}
+
+func openViaDriver!(C: Conn, D: Driver!(C))(drv: in D, dsn: in str) -> Result!(C, Error) {
+    return drv.open(dsn);
+}
+
+// --- Opener functions for ConnPool tests ---
+
+func okOpener(dsn: in str) -> Result!(MockConn, Error) {
+    return Ok(MockConn {
+        id: cast!(i64)(dsn.len()),
+        dsn: String.from(dsn),
+        closed: false,
+        unhealthy: false,
+        exec_calls: 0u64,
+    });
+}
+
+func failingOpener(dsn: in str) -> Result!(MockConn, Error) {
+    let _ = dsn;
+    return Err(Error.ConnectionFailed(String.from("refused")));
+}
+
+// --- Tests ---
+
+func checkNull(v: in Value) {
+    match v {
+        Value.Null => {}
+        _ => { assert.fail("expected Value.Null"); }
+    }
+}
+
+func checkBool(v: in Value, expected: bool) {
+    match v {
+        Value.Bool(b) => { assert.isTrue(b == expected, "Bool value mismatch"); }
+        _ => { assert.fail("expected Value.Bool"); }
+    }
+}
+
+func checkInt(v: in Value, expected: i64) {
+    match v {
+        Value.Int(n) => { assert.eqI64(n, expected, "Int value mismatch"); }
+        _ => { assert.fail("expected Value.Int"); }
+    }
+}
+
+func checkFloat(v: in Value, expected: f64) {
+    match v {
+        Value.Float(f) => { assert.approxEq(f, expected, 0.00001, "Float value mismatch"); }
+        _ => { assert.fail("expected Value.Float"); }
+    }
+}
+
+func checkText(v: in Value, expected: in str) {
+    match v {
+        Value.Text(s) => { assert.eqStr(s, expected, "Text value mismatch"); }
+        _ => { assert.fail("expected Value.Text"); }
+    }
+}
+
+func checkBlob(v: in Value, expected_len: usize, first: u8, last: u8) {
+    match v {
+        Value.Blob(bs) => {
+            assert.eqUsize(bs.len(), expected_len, "blob len");
+            assert.eqI64(cast!(i64)(bs[0usize]), cast!(i64)(first), "blob first byte");
+            assert.eqI64(cast!(i64)(bs[expected_len - 1usize]), cast!(i64)(last), "blob last byte");
+        }
+        _ => { assert.fail("expected Value.Blob"); }
+    }
+}
+
+@test
+func test_value_variants_and_row() {
+    var blob = List.new!(u8)();
+    blob.push(0xDEu8);
+    blob.push(0xADu8);
+    blob.push(0xBEu8);
+    blob.push(0xEFu8);
+
+    var vals = List.new!(Value)();
+    vals.push(Value.Null);
+    vals.push(Value.Bool(true));
+    vals.push(Value.Bool(false));
+    vals.push(Value.Int(-9876543210i64));
+    vals.push(Value.Float(3.14159));
+    vals.push(Value.Text(String.from("hello λ")));
+    vals.push(Value.Blob(blob));
+
+    let row = Row { values: vals };
+    assert.eqUsize(row.values.len(), 7usize, "row has 7 values");
+
+    checkNull(row.values[0usize]);
+    checkBool(row.values[1usize], true);
+    checkBool(row.values[2usize], false);
+    checkInt(row.values[3usize], -9876543210i64);
+    checkFloat(row.values[4usize], 3.14159);
+    checkText(row.values[5usize], "hello λ");
+    checkBlob(row.values[6usize], 4usize, 0xDEu8, 0xEFu8);
+}
+
+@test
+func test_error_variants_and_exec_result() {
+    let e1 = Error.ConnectionFailed(String.from("dial tcp timeout"));
+    match e1 {
+        Error.ConnectionFailed(msg) => { assert.eqStr(msg, "dial tcp timeout", "ConnectionFailed msg"); }
+        _ => { assert.fail("expected ConnectionFailed"); }
+    }
+
+    let e2 = Error.QueryFailed(String.from("constraint violation"));
+    match e2 {
+        Error.QueryFailed(msg) => { assert.eqStr(msg, "constraint violation", "QueryFailed msg"); }
+        _ => { assert.fail("expected QueryFailed"); }
+    }
+
+    let e3 = Error.PoolExhausted;
+    match e3 {
+        Error.PoolExhausted => {}
+        _ => { assert.fail("expected PoolExhausted"); }
+    }
+
+    let e4 = Error.Closed;
+    match e4 {
+        Error.Closed => {}
+        _ => { assert.fail("expected Closed"); }
+    }
+
+    let res = ExecResult { rows_affected: 42u64, last_insert_id: -7i64 };
+    assert.eqI64(cast!(i64)(res.rows_affected), 42i64, "rows_affected field");
+    assert.eqI64(res.last_insert_id, -7i64, "last_insert_id field");
+}
+
+@test
+func test_rows_stmt_conn_driver_interfaces() {
+    // Rows interface
+    var items = List.new!(Row)();
+    var r1v = List.new!(Value)();
+    r1v.push(Value.Int(1i64));
+    items.push(Row { values: r1v });
+    var r2v = List.new!(Value)();
+    r2v.push(Value.Int(2i64));
+    items.push(Row { values: r2v });
+
+    var rows = MockRows { items: items, cursor: 0usize, closed: false };
+    assert.eqUsize(countRemainingRows!(MockRows)(rows), 2usize, "generic Rows drained 2 rows");
+    assert.isTrue(rows.closed, "Rows.close() called");
+    assert.isNone!(Row)(rows.nextRow(), "nextRow after close returns None");
+
+    // Stmt interface
+    var stmt = MockStmt { sql: String.from("INSERT INTO t VALUES (?)"), closed: false, exec_count: 0u64 };
+    var params = List.new!(Value)();
+    params.push(Value.Text(String.from("alice")));
+    let sr = assert.isOk!(ExecResult, Error)(runPrepared!(MockStmt)(stmt, params), "stmt exec ok");
+    assert.eqI64(cast!(i64)(sr.rows_affected), 1i64, "stmt rows_affected");
+    assert.eqI64(sr.last_insert_id, 1i64, "stmt last_insert_id");
+
+    stmt.close();
+    let closed_err = assert.isErr!(ExecResult, Error)(runPrepared!(MockStmt)(stmt, params), "closed stmt fails");
+    match closed_err {
+        Error.Closed => {}
+        _ => { assert.fail("expected Error.Closed on closed stmt"); }
+    }
+
+    var bad_stmt = MockStmt { sql: String.from("BAD_SQL"), closed: false, exec_count: 0u64 };
+    let bad_err = assert.isErr!(ExecResult, Error)(bad_stmt.exec(params), "bad stmt query fails");
+    match bad_err {
+        Error.QueryFailed(m) => { assert.eqStr(m, "syntax error", "stmt query error message"); }
+        _ => { assert.fail("expected Error.QueryFailed"); }
+    }
+
+    // Driver + Conn interfaces
+    let drv = MockDriver { prefix: String.from("mock:") };
+    let bad_open = assert.isErr!(MockConn, Error)(openViaDriver!(MockConn, MockDriver)(drv, "bad://dsn"), "bad dsn fails");
+    match bad_open {
+        Error.ConnectionFailed(m) => { assert.eqStr(m, "invalid dsn", "driver error message"); }
+        _ => { assert.fail("expected ConnectionFailed"); }
+    }
+
+    var conn = assert.isOk!(MockConn, Error)(openViaDriver!(MockConn, MockDriver)(drv, "localhost/db"), "valid dsn opens");
+    assert.eqStr(conn.dsn, "mock:localhost/db", "driver prefixed dsn");
+    assert.isTrue(checkConnAlive!(MockConn)(conn).isOk(), "ping on open conn succeeds");
+
+    let er = assert.isOk!(ExecResult, Error)(conn.exec("UPDATE t SET x=1", params), "conn exec ok");
+    assert.eqI64(cast!(i64)(er.rows_affected), 2i64, "conn exec rows_affected");
+
+    let qerr = assert.isErr!(ExecResult, Error)(conn.exec("FAIL", params), "conn exec failure");
+    match qerr {
+        Error.QueryFailed(m) => { assert.eqStr(m, "mock query failed", "query failed msg"); }
+        _ => { assert.fail("expected QueryFailed"); }
+    }
+
+    conn.unhealthy = true;
+    let perr = assert.isErr!(void, Error)(conn.ping(), "unhealthy ping fails");
+    match perr {
+        Error.ConnectionFailed(_) => {}
+        _ => { assert.fail("expected ConnectionFailed on unhealthy ping"); }
+    }
+
+    conn.close();
+    let cperr = assert.isErr!(void, Error)(conn.ping(), "closed conn ping fails");
+    match cperr {
+        Error.Closed => {}
+        _ => { assert.fail("expected Closed on ping"); }
+    }
+    let ceerr = assert.isErr!(ExecResult, Error)(conn.exec("SELECT 1", params), "closed conn exec fails");
+    match ceerr {
+        Error.Closed => {}
+        _ => { assert.fail("expected Closed on exec"); }
+    }
+}
+
+@test
+func test_conn_pool_acquire_release_reuse_and_exhaustion() {
+    let pool = connPoolNew!(MockConn)("postgres://test", 2usize, okOpener);
+    assert.eqUsize(pool.idleCount(), 0usize, "initial idleCount is 0");
+
+    // Acquire up to max_open = 2
+    var c1 = assert.isOk!(MockConn, Error)(pool.acquire(), "acquire c1");
+    c1.id = 101i64;
+    assert.eqUsize(pool.idleCount(), 0usize, "idleCount 0 after 1st acquire");
+
+    var c2 = assert.isOk!(MockConn, Error)(pool.acquire(), "acquire c2");
+    c2.id = 202i64;
+    assert.eqUsize(pool.idleCount(), 0usize, "idleCount 0 after 2nd acquire");
+
+    // 3rd acquire while 2 are in use must return PoolExhausted
+    let exh = assert.isErr!(MockConn, Error)(pool.acquire(), "3rd acquire exhausted");
+    match exh {
+        Error.PoolExhausted => {}
+        _ => { assert.fail("expected Error.PoolExhausted"); }
+    }
+
+    // Release both connections
+    pool.release(c1);
+    assert.eqUsize(pool.idleCount(), 1usize, "idleCount 1 after releasing c1");
+    pool.release(c2);
+    assert.eqUsize(pool.idleCount(), 2usize, "idleCount 2 after releasing c2");
+
+    // Extra release beyond max_open must be dropped (capped at max_open)
+    let extra = MockConn { id: 999i64, dsn: String.from("extra"), closed: false, unhealthy: false, exec_calls: 0u64 };
+    pool.release(extra);
+    assert.eqUsize(pool.idleCount(), 2usize, "idleCount capped at max_open");
+
+    // LIFO reuse: acquires c2 (id 202) then c1 (id 101) without reopening
+    var r1 = assert.isOk!(MockConn, Error)(pool.acquire(), "re-acquire 1");
+    assert.eqI64(r1.id, 202i64, "LIFO reuse returned c2");
+    assert.eqUsize(pool.idleCount(), 1usize, "idleCount 1");
+
+    var r2 = assert.isOk!(MockConn, Error)(pool.acquire(), "re-acquire 2");
+    assert.eqI64(r2.id, 101i64, "LIFO reuse returned c1");
+    assert.eqUsize(pool.idleCount(), 0usize, "idleCount 0");
+
+    // Verify reused connections work
+    assert.isTrue(r1.ping().isOk(), "reused r1 ping ok");
+    let empty_params = List.new!(Value)();
+    assert.isTrue(r2.exec("SELECT 1", empty_params).isOk(), "reused r2 exec ok");
+
+    pool.release(r1);
+    pool.release(r2);
+    assert.eqUsize(pool.idleCount(), 2usize, "both returned to idle pool");
+}
+
+@test
+func test_conn_pool_zero_max_open_clamps_to_one() {
+    let pool = connPoolNew!(MockConn)("sqlite://mem", 0usize, okOpener);
+    var c1 = assert.isOk!(MockConn, Error)(pool.acquire(), "clamped max_open=1 allows 1st acquire");
+    c1.id = 77i64;
+
+    let err = assert.isErr!(MockConn, Error)(pool.acquire(), "clamped max_open=1 rejects 2nd acquire");
+    match err {
+        Error.PoolExhausted => {}
+        _ => { assert.fail("expected PoolExhausted"); }
+    }
+
+    pool.release(c1);
+    assert.eqUsize(pool.idleCount(), 1usize, "idleCount 1");
+
+    let c2 = assert.isOk!(MockConn, Error)(pool.acquire(), "re-acquire after release");
+    assert.eqI64(c2.id, 77i64, "reused connection");
+    pool.release(c2);
+}
+
+@test
+func test_conn_pool_opener_failure_rolls_back_in_use() {
+    let pool = connPoolNew!(MockConn)("unreachable://host", 2usize, failingOpener);
+
+    // Fail 5 times (more than max_open=2): every attempt must see ConnectionFailed, NOT PoolExhausted
+    for _ in 0usize..5usize {
+        let e = assert.isErr!(MockConn, Error)(pool.acquire(), "failing opener returns Err");
+        match e {
+            Error.ConnectionFailed(m) => { assert.eqStr(m, "refused", "propagated opener error"); }
+            _ => { assert.fail("expected ConnectionFailed, not PoolExhausted"); }
+        }
+    }
+    assert.eqUsize(pool.idleCount(), 0usize, "failed opens add nothing to idle pool");
+}
+
+@test
+func test_conn_pool_closed_conn_and_concurrent_use() {
+    // Closed connection handling
+    let pool1 = connPoolNew!(MockConn)("test://closed", 2usize, okOpener);
+    var c = assert.isOk!(MockConn, Error)(pool1.acquire(), "acquire conn");
+    c.close();
+    assert.isTrue(c.ping().isErr(), "closed conn ping fails");
+    let no_params = List.new!(Value)();
+    assert.isTrue(c.exec("SELECT 1", no_params).isErr(), "closed conn exec fails");
+    pool1.release(c);
+    assert.eqUsize(pool1.idleCount(), 1usize, "released conn returned to pool");
+
+    // Concurrent acquire/ping/exec/release across 4 tasks with max_open = 4
+    let pool = connPoolNew!(MockConn)("test://concurrent", 4usize, okOpener);
+    let ok_ops = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            for _ in 0usize..5usize {
+                var cn = assert.isOk!(MockConn, Error)(pool.acquire(), "t1 acquire");
+                if cn.ping().isOk() {
+                    let ps = List.new!(Value)();
+                    if cn.exec("SELECT 1", ps).isOk() {
+                        let _ = ok_ops.fetchAdd(1i64);
+                    }
+                }
+                pool.release(cn);
+            }
+        }
+        spawn {
+            for _ in 0usize..5usize {
+                var cn = assert.isOk!(MockConn, Error)(pool.acquire(), "t2 acquire");
+                if cn.ping().isOk() {
+                    let ps = List.new!(Value)();
+                    if cn.exec("SELECT 1", ps).isOk() {
+                        let _ = ok_ops.fetchAdd(1i64);
+                    }
+                }
+                pool.release(cn);
+            }
+        }
+        spawn {
+            for _ in 0usize..5usize {
+                var cn = assert.isOk!(MockConn, Error)(pool.acquire(), "t3 acquire");
+                if cn.ping().isOk() {
+                    let ps = List.new!(Value)();
+                    if cn.exec("SELECT 1", ps).isOk() {
+                        let _ = ok_ops.fetchAdd(1i64);
+                    }
+                }
+                pool.release(cn);
+            }
+        }
+        spawn {
+            for _ in 0usize..5usize {
+                var cn = assert.isOk!(MockConn, Error)(pool.acquire(), "t4 acquire");
+                if cn.ping().isOk() {
+                    let ps = List.new!(Value)();
+                    if cn.exec("SELECT 1", ps).isOk() {
+                        let _ = ok_ops.fetchAdd(1i64);
+                    }
+                }
+                pool.release(cn);
+            }
+        }
+    }
+
+    assert.eqI64(ok_ops.load(), 20i64, "all 20 concurrent pool operations succeeded");
+    assert.isTrue(pool.idleCount() >= 1usize && pool.idleCount() <= 4usize, "idleCount within [1, 4]");
+}

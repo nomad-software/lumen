@@ -1,0 +1,5 @@
+// EXPECT_ERROR: integer
+func main() {
+    var x = 1.5;
+    x %= 0.5;
+}

@@ -1,0 +1,107 @@
+// Comparison helpers, lexicographical slice comparisons, and Levenshtein edit distance.
+
+import std.cmp.{Eq, Ord, Ordering, isLess, isGreater, isEqual};
+import std.utf8;
+
+// Returns the smaller of `a` and `b` according to `Ord`.
+// If `a` and `b` compare equal, returns `a`.
+pub func min!(T: Ord)(a: own T, b: own T) -> T {
+    if b.cmp(a).isLess() { return b; }
+    return a;
+}
+
+// Returns the larger of `a` and `b` according to `Ord`.
+// If `a` and `b` compare equal, returns `a`.
+pub func max!(T: Ord)(a: own T, b: own T) -> T {
+    if b.cmp(a).isGreater() { return b; }
+    return a;
+}
+
+// Clamps `v` into the inclusive range `[lo, hi]`.
+// Returns `lo` if `v < lo`, `hi` if `v > hi`, and `v` otherwise.
+// Assumes `lo <= hi`.
+pub func clamp!(T: Ord)(v: own T, lo: own T, hi: own T) -> T {
+    if v.cmp(lo).isLess() { return lo; }
+    if v.cmp(hi).isGreater() { return hi; }
+    return v;
+}
+
+// Returns `true` if slices `a` and `b` have the same length and element-wise equal items.
+pub func equal!(T: Eq)(a: in [T], b: in [T]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if !a[i].eq(b[i]) { return false; }
+    }
+    return true;
+}
+
+// Lexicographically compares slices `a` and `b` using `Ord`.
+// If one slice is a prefix of the other, the shorter slice compares `Ordering.Less`.
+pub func compare!(T: Ord)(a: in [T], b: in [T]) -> Ordering {
+    var lim = a.len();
+    if b.len() < lim { lim = b.len(); }
+    for i in 0usize..lim {
+        let o = a[i].cmp(b[i]);
+        if !o.isEqual() { return o; }
+    }
+    if a.len() < b.len() { return Ordering.Less; }
+    if a.len() > b.len() { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+// Returns the first index at which slices `a` and `b` differ, or `None` if they are equal.
+// If one slice is a strict prefix of the other, returns `Some(min(a.len(), b.len()))`.
+pub func mismatch!(T: Eq)(a: in [T], b: in [T]) -> Option!(usize) {
+    var lim = a.len();
+    if b.len() < lim { lim = b.len(); }
+    for i in 0usize..lim {
+        if !a[i].eq(b[i]) { return Some(i); }
+    }
+    if a.len() != b.len() { return Some(lim); }
+    return None;
+}
+
+func strToChars(bs: in [u8]) -> List!(char) {
+    var out = List.new!(char)();
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let (ch, n) = utf8.decodeChar(bs[i..bs.len()]);
+        out.push(ch);
+        i += n;
+    }
+    return out;
+}
+
+// Computes the Levenshtein edit distance (insertions, deletions, substitutions)
+// between UTF-8 strings `a` and `b` measured in Unicode scalar values (`char`).
+pub func editDistance(a: in str, b: in str) -> usize {
+    let ca = strToChars(a.bytes());
+    let cb = strToChars(b.bytes());
+    let m = ca.len();
+    let n = cb.len();
+    if m == 0usize { return n; }
+    if n == 0usize { return m; }
+    var prev = List.withCap!(usize)(n + 1usize);
+    var curr = List.withCap!(usize)(n + 1usize);
+    for j in 0usize..(n + 1usize) {
+        prev.push(j);
+        curr.push(0usize);
+    }
+    for i in 0usize..m {
+        curr[0usize] = i + 1usize;
+        for j in 0usize..n {
+            var cost: usize = 1usize;
+            if ca[i] == cb[j] { cost = 0usize; }
+            var best = prev[j + 1usize] + 1usize;
+            let ins = curr[j] + 1usize;
+            if ins < best { best = ins; }
+            let sub = prev[j] + cost;
+            if sub < best { best = sub; }
+            curr[j + 1usize] = best;
+        }
+        for j in 0usize..(n + 1usize) {
+            prev[j] = curr[j];
+        }
+    }
+    return prev[n];
+}

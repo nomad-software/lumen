@@ -1,0 +1,20 @@
+// EXPECT_ERROR: match
+enum Data {
+    Text(String),
+    Pair(u64, u64),
+}
+
+func confuse(d: inout Data) {
+    match d {
+        Text(s) => {
+            d = Data.Pair(1u64, 2u64);
+            let _ = s.len();
+        }
+        Pair(_, _) => {}
+    }
+}
+
+func main() {
+    var d = Data.Text(String.from("hello"));
+    confuse(d);
+}

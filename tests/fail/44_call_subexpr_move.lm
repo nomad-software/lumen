@@ -1,0 +1,10 @@
+// EXPECT_ERROR: exclusivity
+func dropStr(s: own String) -> i32 { return 0; }
+func useBoth(s: in String, n: i32) {
+    let _ = s.len();
+    let _ = n;
+}
+func main() {
+    let s = String.from("hello");
+    useBoth(s, dropStr(s));
+}

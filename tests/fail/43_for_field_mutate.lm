@@ -1,0 +1,13 @@
+// EXPECT_ERROR: iterated
+struct Holder {
+    items: List!(i32),
+}
+
+func main() {
+    var h = Holder { items: List.new!(i32)() };
+    h.items.push(42);
+    for x in h.items {
+        h = Holder { items: List.new!(i32)() };
+        let _ = x;
+    }
+}

@@ -1,0 +1,152 @@
+// Exhaustive unit tests for std.mem.
+
+import std.ptr;
+import std.testing.assert;
+
+struct Padded {
+    a: u8,
+    b: u64,
+    c: u8,
+}
+
+func genericClone!(T: Clone)(x: in T) -> T {
+    return x.clone();
+}
+
+@test
+func testSizeOfAndAlignOf() {
+    assert.eqUsize(sizeOf!(u8)(), 1usize, "sizeOf u8");
+    assert.eqUsize(alignOf!(u8)(), 1usize, "alignOf u8");
+    assert.eqUsize(sizeOf!(u16)(), 2usize, "sizeOf u16");
+    assert.eqUsize(sizeOf!(u32)(), 4usize, "sizeOf u32");
+    assert.eqUsize(sizeOf!(u64)(), 8usize, "sizeOf u64");
+    assert.eqUsize(sizeOf!(i64)(), 8usize, "sizeOf i64");
+    assert.eqUsize(sizeOf!(f32)(), 4usize, "sizeOf f32");
+    assert.eqUsize(sizeOf!(f64)(), 8usize, "sizeOf f64");
+    assert.isTrue(sizeOf!(bool)() >= 1usize, "sizeOf bool");
+    assert.isTrue(alignOf!(u64)() >= 1usize, "alignOf u64");
+
+    let ps = sizeOf!(Padded)();
+    let pa = alignOf!(Padded)();
+    assert.isTrue(ps >= 16usize, "Padded size includes padding");
+    assert.isTrue(pa >= alignOf!(u64)(), "Padded align >= u64 align");
+    assert.eqUsize(ps % pa, 0usize, "size is multiple of align");
+}
+
+@test
+func testForgetReplaceAndSwap() {
+    // forget on primitive and heap-owning move type
+    forget!(i64)(123i64);
+    let leaked = String.from("intentionally leaked");
+    forget!(String)(leaked);
+
+    // replace on primitive
+    var n: i64 = 10i64;
+    let old_n = replace!(i64)(n, 99i64);
+    assert.eqI64(old_n, 10i64, "replace returns old i64");
+    assert.eqI64(n, 99i64, "replace stores new i64");
+
+    // replace on move type
+    var s = String.from("first");
+    let old_s = replace!(String)(s, String.from("second"));
+    assert.eqStr(old_s, "first", "replace returns old String");
+    assert.eqStr(s, "second", "replace stores new String");
+
+    // swap on primitives
+    var a: i64 = 1i64;
+    var b: i64 = 2i64;
+    swap!(i64)(a, b);
+    assert.eqI64(a, 2i64, "swap a");
+    assert.eqI64(b, 1i64, "swap b");
+
+    // swap on move types
+    var sa = String.from("hello");
+    var sb = String.from("world");
+    swap!(String)(sa, sb);
+    assert.eqStr(sa, "world", "swap String a");
+    assert.eqStr(sb, "hello", "swap String b");
+}
+
+@test
+func testMaybeUninitInitializedPaths() {
+    // maybeUninitNew -> assumeInit
+    let m1 = maybeUninitNew!(i64)(42i64);
+    assert.eqI64(m1.assumeInit(), 42i64, "maybeUninitNew i64");
+
+    let m2 = maybeUninitNew!(String)(String.from("ready"));
+    let s2 = m2.assumeInit();
+    assert.eqStr(s2, "ready", "maybeUninitNew String");
+
+    // uninit -> write -> overwrite -> assumeInit
+    var m3 = uninit!(i64)();
+    m3.write(7i64);
+    m3.write(77i64);
+    assert.eqI64(m3.assumeInit(), 77i64, "uninit write overwrite");
+
+    // uninit -> asMutPtr -> raw ptr.write -> assumeInit (primitive)
+    var m4 = uninit!(u64)();
+    let p4 = m4.asMutPtr();
+    ptr.write!(u64)(p4, 0xCAFEBABEu64);
+    assert.isTrue(m4.assumeInit() == 0xCAFEBABEu64, "asMutPtr init u64");
+
+    // uninit -> asMutPtr -> raw ptr.write -> assumeInit (padded struct)
+    var m5 = uninit!(Padded)();
+    let p5 = m5.asMutPtr();
+    ptr.write!(Padded)(p5, Padded { a: 3u8, b: 9001u64, c: 9u8 });
+    let v5 = m5.assumeInit();
+    assert.isTrue(v5.a == 3u8 && v5.b == 9001u64 && v5.c == 9u8, "asMutPtr init Padded");
+
+    // asMutPtr on already-initialized MaybeUninit modifies in place
+    var m6 = maybeUninitNew!(i64)(100i64);
+    let p6 = m6.asMutPtr();
+    ptr.write!(i64)(p6, 200i64);
+    assert.eqI64(m6.assumeInit(), 200i64, "asMutPtr mutate existing");
+}
+
+@test(shouldPanic)
+func testMaybeUninitAssumeInitPanicsWhenUninit() {
+    let m = uninit!(i64)();
+    let _ = m.assumeInit();
+}
+
+@test
+func testUnsafeCell() {
+    let cell = unsafeCellNew!(i64)(10i64);
+    let p = cell.get();
+    assert.eqI64(ptr.read!(i64)(unsafe(cast!(*const i64)(p))), 10i64, "UnsafeCell initial read");
+    ptr.write!(i64)(p, 55i64);
+    assert.eqI64(ptr.read!(i64)(unsafe(cast!(*const i64)(cell.get()))), 55i64, "UnsafeCell mutated read");
+    assert.eqI64(cell.intoInner(), 55i64, "UnsafeCell intoInner");
+
+    let scell = unsafeCellNew!(String)(String.from("alpha"));
+    let sp = scell.get();
+    let old = ptr.read!(String)(unsafe(cast!(*const String)(sp)));
+    ptr.write!(String)(sp, String.from("omega"));
+    assert.eqStr(old, "alpha", "UnsafeCell String old");
+    let final_s = scell.intoInner();
+    assert.eqStr(final_s, "omega", "UnsafeCell String intoInner");
+}
+
+@test
+func testCloneConformances() {
+    assert.isTrue(genericClone!(bool)(true) == true, "clone bool");
+    assert.isTrue(genericClone!(char)('Z') == 'Z', "clone char");
+    assert.isTrue(genericClone!(i8)(-42i8) == -42i8, "clone i8");
+    assert.isTrue(genericClone!(i16)(-1000i16) == -1000i16, "clone i16");
+    assert.isTrue(genericClone!(i32)(123456i32) == 123456i32, "clone i32");
+    assert.eqI64(genericClone!(i64)(-9876543210i64), -9876543210i64, "clone i64");
+    assert.isTrue(genericClone!(isize)(-7isize) == -7isize, "clone isize");
+    assert.isTrue(genericClone!(u8)(200u8) == 200u8, "clone u8");
+    assert.isTrue(genericClone!(u16)(50000u16) == 50000u16, "clone u16");
+    assert.isTrue(genericClone!(u32)(3000000000u32) == 3000000000u32, "clone u32");
+    assert.isTrue(genericClone!(u64)(999999999999u64) == 999999999999u64, "clone u64");
+    assert.eqUsize(genericClone!(usize)(4096usize), 4096usize, "clone usize");
+    assert.approxEq(cast!(f64)(genericClone!(f32)(3.25f32)), 3.25, 1e-6, "clone f32");
+    assert.approxEq(genericClone!(f64)(-2.75), -2.75, 1e-12, "clone f64");
+
+    var orig = String.from("lumen");
+    let dup = genericClone!(String)(orig);
+    orig.push('!');
+    assert.eqStr(orig, "lumen!", "orig mutated");
+    assert.eqStr(dup, "lumen", "clone String is independent");
+}

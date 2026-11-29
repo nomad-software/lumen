@@ -1,0 +1,160 @@
+// Unit tests for std.uuid (fromBytes, version, v4, v5 RFC vectors, v7, v8Sha256, formatInto, format, parse).
+
+import std.testing.assert;
+
+func errTag(e: Error) -> i32 {
+    return match e {
+        Error.InvalidLength => 1,
+        Error.InvalidFormat => 2,
+        Error.BufferTooSmall => 3,
+    };
+}
+
+func uuidEq(a: Uuid, b: Uuid) -> bool {
+    for i in 0usize..16usize {
+        if a.bytes[i] != b.bytes[i] { return false; }
+    }
+    return true;
+}
+
+@test
+func test_from_bytes_version_and_format() {
+    var b: [16]u8 = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8,
+        0x89u8, 0xABu8, 0x4Cu8, 0xDEu8,
+        0x8Fu8, 0x10u8, 0x20u8, 0x30u8,
+        0x40u8, 0x50u8, 0x60u8, 0x70u8,
+    ];
+    let u = fromBytes(b);
+    assert.eqI64(cast!(i64)(u.version()), 4i64, "version 4 from high nibble of byte 6");
+    assert.eqStr(u.format(), "01234567-89ab-4cde-8f10-203040506070", "canonical lowercase formatting");
+
+    // Test all version nibbles 0..=15
+    for v in 0u8..16u8 {
+        b[6usize] = (v << 4u8) | 0x05u8;
+        let uv = fromBytes(b);
+        assert.eqI64(cast!(i64)(uv.version()), cast!(i64)(v), "version nibble matches");
+    }
+
+    // formatInto happy and BufferTooSmall
+    var small0: [0]u8 = [];
+    var small35: [35]u8 = [0u8; 35];
+    var exact36: [36]u8 = [0u8; 36];
+    var big40: [40]u8 = [0u8; 40];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(u.formatInto(small0), "len 0"))), 3i64, "BufferTooSmall 0");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(u.formatInto(small35), "len 35"))), 3i64, "BufferTooSmall 35");
+    assert.eqUsize(assert.isOk(u.formatInto(exact36), "len 36"), 36usize, "exact 36");
+    assert.eqUsize(assert.isOk(u.formatInto(big40), "len 40"), 36usize, "oversized 40 writes 36");
+    assert.eqStr(String.fromUtf8(exact36).orPanic("utf8"), "01234567-89ab-4cde-8f10-203040506070", "formatInto output");
+}
+
+@test
+func test_parse_valid_and_invalid() {
+    // Nil and Max UUIDs
+    let nil_u = assert.isOk(parse("00000000-0000-0000-0000-000000000000"), "nil uuid");
+    assert.eqStr(nil_u.format(), "00000000-0000-0000-0000-000000000000", "nil roundtrip");
+    assert.eqI64(cast!(i64)(nil_u.version()), 0i64, "nil version 0");
+
+    let max_u = assert.isOk(parse("FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"), "max uuid uppercase");
+    assert.eqStr(max_u.format(), "ffffffff-ffff-ffff-ffff-ffffffffffff", "max canonical lowercase");
+    assert.eqI64(cast!(i64)(max_u.version()), 15i64, "max version 15");
+
+    // Mixed case
+    let mixed = assert.isOk(parse("6ba7b810-9DAD-11d1-80B4-00c04fd430C8"), "mixed case");
+    assert.eqStr(mixed.format(), "6ba7b810-9dad-11d1-80b4-00c04fd430c8", "mixed case canonicalized");
+
+    // InvalidLength
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse(""), "empty"))), 1i64, "empty -> InvalidLength");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad-11d1-80b4-00c04fd430c"), "35 chars"))), 1i64, "35 -> InvalidLength");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad-11d1-80b4-00c04fd430c80"), "37 chars"))), 1i64, "37 -> InvalidLength");
+
+    // InvalidFormat: wrong hyphen at each of the 4 positions (8, 13, 18, 23)
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810_9dad-11d1-80b4-00c04fd430c8"), "bad hyphen 8"))), 2i64, "bad hyphen 8");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad_11d1-80b4-00c04fd430c8"), "bad hyphen 13"))), 2i64, "bad hyphen 13");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad-11d1_80b4-00c04fd430c8"), "bad hyphen 18"))), 2i64, "bad hyphen 18");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad-11d1-80b4_00c04fd430c8"), "bad hyphen 23"))), 2i64, "bad hyphen 23");
+
+    // InvalidFormat: non-hex chars in high nibble and low nibble
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("gba7b810-9dad-11d1-80b4-00c04fd430c8"), "bad hi hex 'g'"))), 2i64, "bad hi hex");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6Ga7b810-9dad-11d1-80b4-00c04fd430c8"), "bad lo hex 'G'"))), 2i64, "bad lo hex");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(parse("6ba7b810-9dad-11d1-80b4-00c04fd430c/"), "bad char '/'"))), 2i64, "bad char /");
+}
+
+@test
+func test_v4_generation() {
+    let u1 = assert.isOk(v4(), "v4 #1");
+    let u2 = assert.isOk(v4(), "v4 #2");
+    assert.eqI64(cast!(i64)(u1.version()), 4i64, "v4 version == 4");
+    assert.eqI64(cast!(i64)(u1.bytes[8usize] & 0xC0u8), 0x80i64, "v4 RFC variant 10xx");
+    assert.eqI64(cast!(i64)(u2.version()), 4i64, "v4 #2 version == 4");
+    assert.eqI64(cast!(i64)(u2.bytes[8usize] & 0xC0u8), 0x80i64, "v4 #2 RFC variant");
+    assert.isFalse(uuidEq(u1, u2), "two random v4 UUIDs differ");
+
+    // Round-trip format and parse
+    let s = u1.format();
+    assert.eqUsize(s.len(), 36usize, "v4 formatted len 36");
+    let p = assert.isOk(parse(s), "parse formatted v4");
+    assert.isTrue(uuidEq(u1, p), "v4 format/parse roundtrip");
+}
+
+@test
+func test_v5_rfc9562_vectors() {
+    // RFC 9562 / RFC 4122 DNS namespace: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
+    let ns_dns = assert.isOk(parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), "DNS namespace");
+
+    // Official RFC 9562 Appendix A.4 vector: v5(DNS, "www.example.com")
+    let u_ex = v5(ns_dns, "www.example.com".bytes());
+    assert.eqI64(cast!(i64)(u_ex.version()), 5i64, "v5 version == 5");
+    assert.eqI64(cast!(i64)(u_ex.bytes[8usize] & 0xC0u8), 0x80i64, "v5 RFC variant");
+    assert.eqStr(u_ex.format(), "2ed6657d-e927-568b-95e1-2665a8aea6a2", "RFC 9562 v5(DNS, www.example.com)");
+
+    // Second well-known vector: v5(DNS, "python.org")
+    let u_py = v5(ns_dns, "python.org".bytes());
+    assert.eqStr(u_py.format(), "886313e1-3b8a-5372-9b90-0c9aee199e5d", "v5(DNS, python.org)");
+
+    // Deterministic & distinct on empty name
+    let u_e1 = v5(ns_dns, "".bytes());
+    let u_e2 = v5(ns_dns, "".bytes());
+    assert.isTrue(uuidEq(u_e1, u_e2), "v5 deterministic");
+    assert.isFalse(uuidEq(u_e1, u_ex), "different names yield different UUIDs");
+}
+
+@test
+func test_v7_time_ordered() {
+    let u1 = assert.isOk(v7(), "v7 #1");
+    let u2 = assert.isOk(v7(), "v7 #2");
+    assert.eqI64(cast!(i64)(u1.version()), 7i64, "v7 version == 7");
+    assert.eqI64(cast!(i64)(u1.bytes[8usize] & 0xC0u8), 0x80i64, "v7 RFC variant");
+    assert.eqI64(cast!(i64)(u2.version()), 7i64, "v7 #2 version == 7");
+    assert.isFalse(uuidEq(u1, u2), "two v7 UUIDs differ in random bits");
+
+    // Extract 48-bit millisecond timestamps
+    let ts1 = (cast!(u64)(u1.bytes[0usize]) << 40u64) | (cast!(u64)(u1.bytes[1usize]) << 32u64) |
+              (cast!(u64)(u1.bytes[2usize]) << 24u64) | (cast!(u64)(u1.bytes[3usize]) << 16u64) |
+              (cast!(u64)(u1.bytes[4usize]) << 8u64) | cast!(u64)(u1.bytes[5usize]);
+    let ts2 = (cast!(u64)(u2.bytes[0usize]) << 40u64) | (cast!(u64)(u2.bytes[1usize]) << 32u64) |
+              (cast!(u64)(u2.bytes[2usize]) << 24u64) | (cast!(u64)(u2.bytes[3usize]) << 16u64) |
+              (cast!(u64)(u2.bytes[4usize]) << 8u64) | cast!(u64)(u2.bytes[5usize]);
+    assert.isTrue(ts1 > 1577836800000u64, "v7 timestamp after 2020-01-01");
+    assert.isTrue(ts2 >= ts1, "v7 timestamps non-decreasing");
+
+    let s = u1.format();
+    assert.isTrue(uuidEq(u1, assert.isOk(parse(s), "parse v7")), "v7 format/parse roundtrip");
+}
+
+@test
+func test_v8_sha256_deterministic() {
+    let ns1 = assert.isOk(parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), "ns1");
+    let ns2 = assert.isOk(parse("6ba7b811-9dad-11d1-80b4-00c04fd430c8"), "ns2");
+
+    let a1 = v8Sha256(ns1, "lumen-resource".bytes());
+    let a2 = v8Sha256(ns1, "lumen-resource".bytes());
+    let b = v8Sha256(ns1, "other-resource".bytes());
+    let c = v8Sha256(ns2, "lumen-resource".bytes());
+
+    assert.eqI64(cast!(i64)(a1.version()), 8i64, "v8 version == 8");
+    assert.eqI64(cast!(i64)(a1.bytes[8usize] & 0xC0u8), 0x80i64, "v8 RFC variant");
+    assert.isTrue(uuidEq(a1, a2), "v8Sha256 deterministic");
+    assert.isFalse(uuidEq(a1, b), "v8Sha256 sensitive to name");
+    assert.isFalse(uuidEq(a1, c), "v8Sha256 sensitive to namespace");
+}

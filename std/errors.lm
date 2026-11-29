@@ -1,0 +1,50 @@
+// Composable error context wrapping.
+
+import std.fmt;
+
+// Common interface for error types that can format a human-readable description.
+pub interface Error {
+    // Returns a human-readable description of this error.
+    func message(self: in Self) -> String;
+}
+
+// Structured error wrapper pairing a contextual message with an underlying cause string.
+pub struct ErrorContext {
+    // High-level description of the operation that failed.
+    pub context: String,
+    // Description of the underlying cause, or empty if none.
+    pub cause: String,
+}
+
+// Creates an `ErrorContext` with the given `context` and `cause` descriptions.
+pub func wrap(context: in str, cause: in str) -> ErrorContext {
+    return ErrorContext {
+        context: String.from(context),
+        cause: String.from(cause),
+    };
+}
+
+// Wraps any error implementing `Error` with additional `context`.
+pub func wrapError!(E: Error)(context: in str, err: in E) -> ErrorContext {
+    return ErrorContext {
+        context: String.from(context),
+        cause: err.message(),
+    };
+}
+
+// Formats this error context as `"context: cause"`, or just `"context"` if `cause` is empty.
+pub func message(self: in ErrorContext) -> String {
+    if self.cause.len() == 0usize {
+        return self.context.clone();
+    }
+    return fmt.sprintf("%s: %s", self.context, self.cause);
+}
+
+// Writes `self.message()` to the given `fmt.Writer`.
+pub func format!(W: fmt.Writer)(self: in ErrorContext, w: inout W) -> Result!(void, fmt.Error) {
+    let m = self.message();
+    return w.writeStr(m);
+}
+
+impl Error for ErrorContext;
+impl fmt.Format for ErrorContext;

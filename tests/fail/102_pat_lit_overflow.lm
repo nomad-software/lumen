@@ -1,0 +1,9 @@
+// EXPECT_ERROR: range
+func main() {
+    let x: u8 = 1u8;
+    let y = match x {
+        256 => 1,
+        _ => 2,
+    };
+    let _ = y;
+}

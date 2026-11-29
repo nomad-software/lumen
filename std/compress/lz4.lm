@@ -1,0 +1,141 @@
+// Fast LZ4 raw block compression and decompression with a caller-enforced output cap.
+
+// Errors returned by LZ4 block decompression.
+pub enum Error {
+    UnexpectedEof,       // Block ended while reading extended lengths, literals, or a 2-byte match offset.
+    InvalidOffset,       // Match back-reference offset was `0` or exceeded the bytes decoded so far.
+    OutputLimitExceeded, // Decompressing the next literal run or match would exceed `maxOutputBytes`.
+}
+
+func hash4(src: in [u8], pos: usize) -> usize {
+    let v = cast!(u32)(src[pos]) |
+            (cast!(u32)(src[pos + 1usize]) << 8u32) |
+            (cast!(u32)(src[pos + 2usize]) << 16u32) |
+            (cast!(u32)(src[pos + 3usize]) << 24u32);
+    return cast!(usize)(((v *% 2654435761u32) >> 18u32) & 0x3FFFu32);
+}
+
+func emitExtraLen(out: inout List!(u8), rem_in: usize) {
+    var rem = rem_in;
+    while rem >= 255usize {
+        out.push(255u8);
+        rem -= 255usize;
+    }
+    out.push(cast!(u8)(rem));
+}
+
+// Compresses `src` into an LZ4 raw block byte stream.
+// Returns an empty list if `src` is empty.
+pub func compress(src: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(src.len() + 16usize);
+    if src.len() == 0usize { return out; }
+
+    var table = List.withCap!(i32)(16384usize);
+    for _ in 0usize..16384usize { table.push(-1i32); }
+
+    var anchor: usize = 0usize;
+    var pos: usize = 0usize;
+    var mflimit: usize = 0usize;
+    if src.len() > 12usize { mflimit = src.len() - 12usize; }
+    var match_limit: usize = 0usize;
+    if src.len() > 5usize { match_limit = src.len() - 5usize; }
+
+    while pos < mflimit {
+        let h = hash4(src, pos);
+        let prev = table[h];
+        table[h] = cast!(i32)(pos);
+        var matched = false;
+        var match_pos: usize = 0usize;
+        if prev >= 0i32 {
+            let p = cast!(usize)(prev);
+            let dist = pos - p;
+            if dist > 0usize && dist <= 65535usize &&
+               src[p] == src[pos] && src[p + 1usize] == src[pos + 1usize] &&
+               src[p + 2usize] == src[pos + 2usize] && src[p + 3usize] == src[pos + 3usize] {
+                matched = true;
+                match_pos = p;
+            }
+        }
+        if !matched {
+            pos += 1usize;
+            continue;
+        }
+        // Extend match
+        var mlen: usize = 4usize;
+        while pos + mlen < match_limit && src[match_pos + mlen] == src[pos + mlen] {
+            mlen += 1usize;
+        }
+        let lit_len = pos - anchor;
+        let m_enc = mlen - 4usize;
+        var tok_lit: u8 = 15u8;
+        if lit_len < 15usize { tok_lit = cast!(u8)(lit_len); }
+        var tok_m: u8 = 15u8;
+        if m_enc < 15usize { tok_m = cast!(u8)(m_enc); }
+        out.push((tok_lit << 4u8) | tok_m);
+        if lit_len >= 15usize { emitExtraLen(out, lit_len - 15usize); }
+        for i in anchor..pos { out.push(src[i]); }
+        let dist = cast!(u16)(pos - match_pos);
+        out.push(cast!(u8)(dist & 0xFFu16));
+        out.push(cast!(u8)(dist >> 8u16));
+        if m_enc >= 15usize { emitExtraLen(out, m_enc - 15usize); }
+        pos += mlen;
+        anchor = pos;
+    }
+
+    // Emit final literals sequence
+    let rem_lit = src.len() - anchor;
+    var tok_lit: u8 = 15u8;
+    if rem_lit < 15usize { tok_lit = cast!(u8)(rem_lit); }
+    out.push(tok_lit << 4u8);
+    if rem_lit >= 15usize { emitExtraLen(out, rem_lit - 15usize); }
+    for i in anchor..src.len() { out.push(src[i]); }
+    return out;
+}
+
+// Decompresses an LZ4 raw block `src`, refusing to produce more than `maxOutputBytes` bytes.
+// Returns `Error.UnexpectedEof`, `Error.InvalidOffset`, or `Error.OutputLimitExceeded` on invalid or oversized blocks.
+pub func decompress(src: in [u8], maxOutputBytes: usize) -> Result!(List!(u8), Error) {
+    var out = List.new!(u8)();
+    var pos: usize = 0usize;
+    while pos < src.len() {
+        let token = src[pos];
+        pos += 1usize;
+        var lit_len = cast!(usize)(token >> 4u8);
+        if lit_len == 15usize {
+            while true {
+                if pos >= src.len() { return Err(Error.UnexpectedEof); }
+                let b = src[pos];
+                pos += 1usize;
+                lit_len += cast!(usize)(b);
+                if b < 255u8 { break; }
+            }
+        }
+        if pos + lit_len > src.len() { return Err(Error.UnexpectedEof); }
+        if out.len() + lit_len > maxOutputBytes { return Err(Error.OutputLimitExceeded); }
+        for i in 0usize..lit_len { out.push(src[pos + i]); }
+        pos += lit_len;
+        if pos >= src.len() { break; }
+
+        if pos + 2usize > src.len() { return Err(Error.UnexpectedEof); }
+        let offset = cast!(usize)(src[pos]) | (cast!(usize)(src[pos + 1usize]) << 8usize);
+        pos += 2usize;
+        if offset == 0usize || offset > out.len() { return Err(Error.InvalidOffset); }
+
+        var match_len = cast!(usize)(token & 0x0Fu8) + 4usize;
+        if (token & 0x0Fu8) == 15u8 {
+            while true {
+                if pos >= src.len() { return Err(Error.UnexpectedEof); }
+                let b = src[pos];
+                pos += 1usize;
+                match_len += cast!(usize)(b);
+                if b < 255u8 { break; }
+            }
+        }
+        if out.len() + match_len > maxOutputBytes { return Err(Error.OutputLimitExceeded); }
+        for _ in 0usize..match_len {
+            let b = out[out.len() - offset];
+            out.push(b);
+        }
+    }
+    return Ok(out);
+}

@@ -1,0 +1,1315 @@
+// Type system, symbol table definitions, type interning, properties, substitution, and mangling.
+
+import common.{Span, StrId, StrPool, SliceRange, emptyRange, spanZero, strPushTo};
+import ast.{AstStore, MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN};
+import std.fmt;
+
+// TypeKind
+pub const TY_ERROR: i32 = 0;
+pub const TY_VOID: i32 = 1;
+pub const TY_NEVER: i32 = 2;
+pub const TY_BOOL: i32 = 3;
+pub const TY_CHAR: i32 = 4;
+pub const TY_I8: i32 = 5;
+pub const TY_I16: i32 = 6;
+pub const TY_I32: i32 = 7;
+pub const TY_I64: i32 = 8;
+pub const TY_ISIZE: i32 = 9;
+pub const TY_U8: i32 = 10;
+pub const TY_U16: i32 = 11;
+pub const TY_U32: i32 = 12;
+pub const TY_U64: i32 = 13;
+pub const TY_USIZE: i32 = 14;
+pub const TY_F32: i32 = 15;
+pub const TY_F64: i32 = 16;
+pub const TY_STR: i32 = 17;
+pub const TY_CSTR: i32 = 18;
+pub const TY_INT_LIT: i32 = 19;
+pub const TY_FLOAT_LIT: i32 = 20;
+pub const TY_ARRAY: i32 = 21;
+pub const TY_SLICE: i32 = 22;
+pub const TY_PTR: i32 = 23;
+pub const TY_TUPLE: i32 = 24;
+pub const TY_FUNC: i32 = 25;
+pub const TY_STRUCT: i32 = 26;
+pub const TY_ENUM: i32 = 27;
+pub const TY_RANGE: i32 = 28;
+pub const TY_PARAM: i32 = 29;
+pub const TY_IFACE: i32 = 30;
+pub const TY_SELF: i32 = 31;
+
+// BuiltinTypeId
+pub const BTY_NONE: i32 = 0;
+pub const BTY_OPTION: i32 = 1;
+pub const BTY_RESULT: i32 = 2;
+pub const BTY_STRING: i32 = 3;
+pub const BTY_LIST: i32 = 4;
+pub const BTY_ALLOC: i32 = 5;
+pub const BTY_RC: i32 = 6;
+pub const BTY_ALLOCATOR: i32 = 7;
+pub const BTY_ARENA: i32 = 8;
+pub const BTY_ATOMIC: i32 = 9;
+pub const BTY_MUTEX: i32 = 10;
+pub const BTY_SENDER: i32 = 11;
+pub const BTY_RECEIVER: i32 = 12;
+pub const BTY_SEND_IFACE: i32 = 13;
+pub const BTY_ITERABLE_IFACE: i32 = 14;
+pub const BTY_FMT_WRITER_IFACE: i32 = 15;
+pub const BTY_FORMAT_IFACE: i32 = 16;
+pub const BTY_FMT_ERROR: i32 = 17;
+pub const BTY_ALLOC_ERROR: i32 = 18;
+pub const BTY_SEND_ERROR: i32 = 19;
+pub const BTY_TRY_SEND_ERROR: i32 = 20;
+pub const BTY_TRY_RECV_ERROR: i32 = 21;
+pub const BTY_UTF8_ERROR: i32 = 22;
+
+// SymbolKind
+pub const SYM_VAR: i32 = 0;
+pub const SYM_PARAM: i32 = 1;
+pub const SYM_FUNC: i32 = 2;
+pub const SYM_EXTERN_FUNC: i32 = 3;
+pub const SYM_STRUCT: i32 = 4;
+pub const SYM_ENUM: i32 = 5;
+pub const SYM_INTERFACE: i32 = 6;
+pub const SYM_TYPE_ALIAS: i32 = 7;
+pub const SYM_CONST: i32 = 8;
+pub const SYM_MODULE: i32 = 9;
+pub const SYM_TYPE_PARAM: i32 = 10;
+
+pub type TypeId = i32;
+pub type SymId = i32;
+
+pub struct ResolvedField {
+    pub name_id: StrId,
+    pub is_pub: bool,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+pub struct ResolvedVariant {
+    pub name_id: StrId,
+    pub payloads: SliceRange, // TypeIds in tc.ints
+    pub span: Span,
+}
+
+pub struct ConstVal {
+    pub is_eval: bool,
+    pub is_evaluating: bool,
+    pub is_float: bool,
+    pub is_bool: bool,
+    pub is_char: bool,
+    pub is_str: bool,
+    pub is_cstr: bool,
+    pub is_unsigned: bool,
+    pub ival: i64,
+    pub uval: u64,
+    pub fval: f64,
+    pub bval: bool,
+    pub str_id: StrId,
+    pub ty: TypeId,
+}
+
+pub func constValZero() -> ConstVal {
+    return ConstVal {
+        is_eval: false,
+        is_evaluating: false,
+        is_float: false,
+        is_bool: false,
+        is_char: false,
+        is_str: false,
+        is_cstr: false,
+        is_unsigned: false,
+        ival: 0i64,
+        uval: 0u64,
+        fval: 0.0,
+        bval: false,
+        str_id: -1,
+        ty: -1,
+    };
+}
+
+pub struct SymInfo {
+    pub kind: i32,
+    pub id: SymId,
+    pub name_id: StrId,
+    pub mod_id: i32,   // AstMod id, or -1
+    pub decl_id: i32,  // Decl id, or -1
+    pub span: Span,
+    pub is_pub: bool,
+    pub is_var: bool,
+    pub is_builtin: bool,
+    pub builtin_id: i32,
+
+    pub param_mode: i32,
+    pub ty: TypeId,
+    pub alias_state: i32, // 0=unresolved, 1=resolving, 2=resolved
+    pub const_val: ConstVal,
+
+    // For functions & generic nominal types
+    pub type_params: SliceRange,  // TypeIds (TY_PARAM) in tc.ints
+    pub param_modes: SliceRange,  // ParamMode ints in tc.ints
+    pub param_types: SliceRange,  // TypeIds in tc.ints
+    pub param_names: SliceRange,  // StrIds in tc.ints
+    pub ret_ty: TypeId,
+    pub is_drop_fn: bool,
+    pub is_export_c: bool,
+    pub extern_abi: StrId,
+
+    // For structs
+    pub fields: SliceRange,       // indices into tc.fields
+    pub fields_resolved: bool,
+    pub layout_c: bool,
+    pub drop_fn: SymId,
+    pub has_unsafe_send: bool,
+
+    // For enums
+    pub variants: SliceRange,     // indices into tc.variants
+    pub variants_resolved: bool,
+
+    // For interfaces
+    pub iface_methods: SliceRange, // SymIds in tc.ints
+}
+
+pub func symInfoNew(kind: i32, id: SymId, name_id: StrId, mod_id: i32, decl_id: i32, span: Span) -> SymInfo {
+    return SymInfo {
+        kind: kind,
+        id: id,
+        name_id: name_id,
+        mod_id: mod_id,
+        decl_id: decl_id,
+        span: span,
+        is_pub: false,
+        is_var: false,
+        is_builtin: false,
+        builtin_id: BTY_NONE,
+        param_mode: MODE_COPY,
+        ty: 0,
+        alias_state: 0,
+        const_val: constValZero(),
+        type_params: emptyRange(),
+        param_modes: emptyRange(),
+        param_types: emptyRange(),
+        param_names: emptyRange(),
+        ret_ty: 1,
+        is_drop_fn: false,
+        is_export_c: false,
+        extern_abi: -1,
+        fields: emptyRange(),
+        fields_resolved: false,
+        layout_c: false,
+        drop_fn: -1,
+        has_unsafe_send: false,
+        variants: emptyRange(),
+        variants_resolved: false,
+        iface_methods: emptyRange(),
+    };
+}
+
+pub struct TypeInfo {
+    pub kind: i32,
+    pub id: TypeId,
+    // Shared fields across type kinds
+    pub elem: TypeId,             // TY_ARRAY, TY_SLICE, TY_PTR, TY_RANGE, TY_FUNC (ret)
+    pub arr_len: u64,             // TY_ARRAY
+    pub is_mut: bool,             // TY_PTR
+    pub is_closure: bool,         // TY_FUNC
+    pub closure_mode: i32,        // TY_FUNC
+    pub sym: SymId,               // TY_STRUCT, TY_ENUM, TY_IFACE, TY_PARAM (owner)
+    pub name_id: StrId,           // TY_PARAM
+    pub param_idx: i32,           // TY_PARAM
+    pub items: SliceRange,        // TY_TUPLE (elems), TY_FUNC (param_types), TY_STRUCT/ENUM/IFACE (targs), TY_PARAM (bounds)
+    pub modes: SliceRange,        // TY_FUNC (param_modes)
+}
+
+pub func typeInfoZero(kind: i32, id: TypeId) -> TypeInfo {
+    return TypeInfo {
+        kind: kind,
+        id: id,
+        elem: 0,
+        arr_len: 0u64,
+        is_mut: false,
+        is_closure: false,
+        closure_mode: MODE_COPY,
+        sym: -1,
+        name_id: -1,
+        param_idx: 0,
+        items: emptyRange(),
+        modes: emptyRange(),
+    };
+}
+
+pub struct UnsafeSendImpl {
+    pub target_sym: SymId,
+    pub target_ty: TypeId,
+    pub impl_tparams: SliceRange, // TypeIds (TY_PARAM) in tc.ints
+}
+
+pub struct TypeCtx {
+    pub types: List!(TypeInfo),
+    pub syms: List!(SymInfo),
+    pub fields: List!(ResolvedField),
+    pub variants: List!(ResolvedVariant),
+    pub ints: List!(i32),
+    pub unsafe_send_impls: List!(UnsafeSendImpl),
+
+    pub ty_error: TypeId,
+    pub ty_void: TypeId,
+    pub ty_never: TypeId,
+    pub ty_bool: TypeId,
+    pub ty_char: TypeId,
+    pub ty_i8: TypeId,
+    pub ty_i16: TypeId,
+    pub ty_i32: TypeId,
+    pub ty_i64: TypeId,
+    pub ty_isize: TypeId,
+    pub ty_u8: TypeId,
+    pub ty_u16: TypeId,
+    pub ty_u32: TypeId,
+    pub ty_u64: TypeId,
+    pub ty_usize: TypeId,
+    pub ty_f32: TypeId,
+    pub ty_f64: TypeId,
+    pub ty_str: TypeId,
+    pub ty_cstr: TypeId,
+    pub ty_int_lit: TypeId,
+    pub ty_float_lit: TypeId,
+    pub ty_self: TypeId,
+}
+
+func allocTy(tc: inout TypeCtx, kind: i32) -> TypeId {
+    let id = cast!(TypeId)(tc.types.len());
+    tc.types.push(typeInfoZero(kind, id));
+    return id;
+}
+
+pub func tyCtxNew() -> TypeCtx {
+    var tc = TypeCtx {
+        types: List.new!(TypeInfo)(),
+        syms: List.new!(SymInfo)(),
+        fields: List.new!(ResolvedField)(),
+        variants: List.new!(ResolvedVariant)(),
+        ints: List.new!(i32)(),
+        unsafe_send_impls: List.new!(UnsafeSendImpl)(),
+        ty_error: 0,
+        ty_void: 0,
+        ty_never: 0,
+        ty_bool: 0,
+        ty_char: 0,
+        ty_i8: 0,
+        ty_i16: 0,
+        ty_i32: 0,
+        ty_i64: 0,
+        ty_isize: 0,
+        ty_u8: 0,
+        ty_u16: 0,
+        ty_u32: 0,
+        ty_u64: 0,
+        ty_usize: 0,
+        ty_f32: 0,
+        ty_f64: 0,
+        ty_str: 0,
+        ty_cstr: 0,
+        ty_int_lit: 0,
+        ty_float_lit: 0,
+        ty_self: 0,
+    };
+    let t_err = allocTy(tc, TY_ERROR); tc.ty_error = t_err;
+    let t_void = allocTy(tc, TY_VOID); tc.ty_void = t_void;
+    let t_never = allocTy(tc, TY_NEVER); tc.ty_never = t_never;
+    let t_bool = allocTy(tc, TY_BOOL); tc.ty_bool = t_bool;
+    let t_char = allocTy(tc, TY_CHAR); tc.ty_char = t_char;
+    let t_i8 = allocTy(tc, TY_I8); tc.ty_i8 = t_i8;
+    let t_i16 = allocTy(tc, TY_I16); tc.ty_i16 = t_i16;
+    let t_i32 = allocTy(tc, TY_I32); tc.ty_i32 = t_i32;
+    let t_i64 = allocTy(tc, TY_I64); tc.ty_i64 = t_i64;
+    let t_isize = allocTy(tc, TY_ISIZE); tc.ty_isize = t_isize;
+    let t_u8 = allocTy(tc, TY_U8); tc.ty_u8 = t_u8;
+    let t_u16 = allocTy(tc, TY_U16); tc.ty_u16 = t_u16;
+    let t_u32 = allocTy(tc, TY_U32); tc.ty_u32 = t_u32;
+    let t_u64 = allocTy(tc, TY_U64); tc.ty_u64 = t_u64;
+    let t_usize = allocTy(tc, TY_USIZE); tc.ty_usize = t_usize;
+    let t_f32 = allocTy(tc, TY_F32); tc.ty_f32 = t_f32;
+    let t_f64 = allocTy(tc, TY_F64); tc.ty_f64 = t_f64;
+    let t_str = allocTy(tc, TY_STR); tc.ty_str = t_str;
+    let t_cstr = allocTy(tc, TY_CSTR); tc.ty_cstr = t_cstr;
+    let t_il = allocTy(tc, TY_INT_LIT); tc.ty_int_lit = t_il;
+    let t_fl = allocTy(tc, TY_FLOAT_LIT); tc.ty_float_lit = t_fl;
+    let t_self = allocTy(tc, TY_SELF); tc.ty_self = t_self;
+    return tc;
+}
+
+pub func tyCtxPushInts(tc: inout TypeCtx, vals: in List!(i32)) -> SliceRange {
+    let start = cast!(i32)(tc.ints.len());
+    for i in 0usize..vals.len() {
+        tc.ints.push(vals[i]);
+    }
+    return SliceRange { start: start, count: cast!(i32)(vals.len()) };
+}
+
+pub func tyCtxAllocSym(tc: inout TypeCtx, kind: i32, name_id: StrId, mod_id: i32, decl_id: i32, span: Span) -> SymId {
+    let id = cast!(SymId)(tc.syms.len());
+    tc.syms.push(symInfoNew(kind, id, name_id, mod_id, decl_id, span));
+    return id;
+}
+
+pub func typeEq(tc: in TypeCtx, a_id: TypeId, b_id: TypeId) -> bool {
+    if a_id == b_id { return true; }
+    if a_id < 0 || b_id < 0 { return false; }
+    let a = tc.types[cast!(usize)(a_id)];
+    let b = tc.types[cast!(usize)(b_id)];
+    if a.kind != b.kind { return false; }
+    if a.kind == TY_ARRAY {
+        return a.arr_len == b.arr_len && typeEq(tc, a.elem, b.elem);
+    }
+    if a.kind == TY_SLICE || a.kind == TY_RANGE {
+        return typeEq(tc, a.elem, b.elem);
+    }
+    if a.kind == TY_PTR {
+        return a.is_mut == b.is_mut && typeEq(tc, a.elem, b.elem);
+    }
+    if a.kind == TY_TUPLE {
+        if a.items.count != b.items.count { return false; }
+        for i in 0..a.items.count {
+            if !typeEq(tc, tc.ints[cast!(usize)(a.items.start + i)], tc.ints[cast!(usize)(b.items.start + i)]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if a.kind == TY_FUNC {
+        if a.items.count != b.items.count ||
+           a.is_closure != b.is_closure ||
+           a.closure_mode != b.closure_mode ||
+           !typeEq(tc, a.elem, b.elem) {
+            return false;
+        }
+        for i in 0..a.items.count {
+            if tc.ints[cast!(usize)(a.modes.start + i)] != tc.ints[cast!(usize)(b.modes.start + i)] ||
+               !typeEq(tc, tc.ints[cast!(usize)(a.items.start + i)], tc.ints[cast!(usize)(b.items.start + i)]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if a.kind == TY_STRUCT || a.kind == TY_ENUM || a.kind == TY_IFACE {
+        if a.sym != b.sym || a.items.count != b.items.count { return false; }
+        for i in 0..a.items.count {
+            if !typeEq(tc, tc.ints[cast!(usize)(a.items.start + i)], tc.ints[cast!(usize)(b.items.start + i)]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if a.kind == TY_PARAM {
+        return a.sym == b.sym && a.param_idx == b.param_idx;
+    }
+    return true;
+}
+
+pub func tyArray(tc: inout TypeCtx, elem: TypeId, len: u64) -> TypeId {
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_ARRAY && t.arr_len == len && typeEq(tc, t.elem, elem) {
+            return t.id;
+        }
+    }
+    let id = allocTy(tc, TY_ARRAY);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.elem = elem;
+    ti.arr_len = len;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tySlice(tc: inout TypeCtx, elem: TypeId) -> TypeId {
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_SLICE && typeEq(tc, t.elem, elem) {
+            return t.id;
+        }
+    }
+    let id = allocTy(tc, TY_SLICE);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.elem = elem;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tyPtr(tc: inout TypeCtx, elem: TypeId, is_mut: bool) -> TypeId {
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_PTR && t.is_mut == is_mut && typeEq(tc, t.elem, elem) {
+            return t.id;
+        }
+    }
+    let id = allocTy(tc, TY_PTR);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.elem = elem;
+    ti.is_mut = is_mut;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tyRange(tc: inout TypeCtx, elem: TypeId) -> TypeId {
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_RANGE && typeEq(tc, t.elem, elem) {
+            return t.id;
+        }
+    }
+    let id = allocTy(tc, TY_RANGE);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.elem = elem;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tyTuple(tc: inout TypeCtx, elems: in List!(TypeId)) -> TypeId {
+    if elems.len() == 0usize { return tc.ty_void; }
+    let count = cast!(i32)(elems.len());
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_TUPLE && t.items.count == count {
+            var same = true;
+            for j in 0..count {
+                if !typeEq(tc, tc.ints[cast!(usize)(t.items.start + j)], elems[cast!(usize)(j)]) {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return t.id; }
+        }
+    }
+    let range = tyCtxPushInts(tc, elems);
+    let id = allocTy(tc, TY_TUPLE);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.items = range;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tyFunc(tc: inout TypeCtx, modes: in List!(i32), params: in List!(TypeId),
+                ret: TypeId, is_closure: bool, closure_mode: i32) -> TypeId {
+    var ret_id = ret;
+    if ret_id < 0 { ret_id = tc.ty_void; }
+    let count = cast!(i32)(params.len());
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == TY_FUNC && t.items.count == count &&
+           t.is_closure == is_closure &&
+           t.closure_mode == closure_mode &&
+           typeEq(tc, t.elem, ret_id) {
+            var same = true;
+            for j in 0..count {
+                if tc.ints[cast!(usize)(t.modes.start + j)] != modes[cast!(usize)(j)] ||
+                   !typeEq(tc, tc.ints[cast!(usize)(t.items.start + j)], params[cast!(usize)(j)]) {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return t.id; }
+        }
+    }
+    let m_range = tyCtxPushInts(tc, modes);
+    let p_range = tyCtxPushInts(tc, params);
+    let id = allocTy(tc, TY_FUNC);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.elem = ret_id;
+    ti.items = p_range;
+    ti.modes = m_range;
+    ti.is_closure = is_closure;
+    ti.closure_mode = closure_mode;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+func tyNominal(tc: inout TypeCtx, kind: i32, sym: SymId, targs: in List!(TypeId)) -> TypeId {
+    let count = cast!(i32)(targs.len());
+    for i in 0usize..tc.types.len() {
+        let t = tc.types[i];
+        if t.kind == kind && t.sym == sym && t.items.count == count {
+            var same = true;
+            for j in 0..count {
+                if !typeEq(tc, tc.ints[cast!(usize)(t.items.start + j)], targs[cast!(usize)(j)]) {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return t.id; }
+        }
+    }
+    let range = tyCtxPushInts(tc, targs);
+    let id = allocTy(tc, kind);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.sym = sym;
+    ti.items = range;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func tyStruct(tc: inout TypeCtx, sym: SymId, targs: in List!(TypeId)) -> TypeId {
+    return tyNominal(tc, TY_STRUCT, sym, targs);
+}
+
+pub func tyEnum(tc: inout TypeCtx, sym: SymId, targs: in List!(TypeId)) -> TypeId {
+    return tyNominal(tc, TY_ENUM, sym, targs);
+}
+
+pub func tyIface(tc: inout TypeCtx, sym: SymId, targs: in List!(TypeId)) -> TypeId {
+    return tyNominal(tc, TY_IFACE, sym, targs);
+}
+
+pub func tyParam(tc: inout TypeCtx, name_id: StrId, index: i32, owner: SymId) -> TypeId {
+    let id = allocTy(tc, TY_PARAM);
+    var ti = tc.types[cast!(usize)(id)];
+    ti.name_id = name_id;
+    ti.param_idx = index;
+    ti.sym = owner;
+    tc.types[cast!(usize)(id)] = ti;
+    return id;
+}
+
+pub func typeIsSigned(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    return k >= TY_I8 && k <= TY_ISIZE;
+}
+
+pub func typeIsUnsigned(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    return k >= TY_U8 && k <= TY_USIZE;
+}
+
+pub func typeIsInt(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    return typeIsSigned(tc, tid) || typeIsUnsigned(tc, tid) || tc.types[cast!(usize)(tid)].kind == TY_INT_LIT;
+}
+
+pub func typeIsFloat(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    return k == TY_F32 || k == TY_F64 || k == TY_FLOAT_LIT;
+}
+
+pub func typeIsNumeric(tc: in TypeCtx, tid: TypeId) -> bool {
+    return typeIsInt(tc, tid) || typeIsFloat(tc, tid);
+}
+
+pub func typeIntBits(tc: in TypeCtx, tid: TypeId) -> i32 {
+    if tid < 0 { return 0; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    if k == TY_I8 || k == TY_U8 { return 8; }
+    if k == TY_I16 || k == TY_U16 { return 16; }
+    if k == TY_I32 || k == TY_U32 || k == TY_INT_LIT { return 32; }
+    if k == TY_I64 || k == TY_U64 || k == TY_ISIZE || k == TY_USIZE { return 64; }
+    return 0;
+}
+
+pub func typeIsAtomicElem(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    return k == TY_BOOL || typeIsSigned(tc, tid) || typeIsUnsigned(tc, tid) || k == TY_PTR;
+}
+
+pub func typeSubst(tc: inout TypeCtx, tid: TypeId, from: in List!(TypeId), to: in List!(TypeId)) -> TypeId {
+    if tid < 0 || from.len() == 0usize { return tid; }
+    for i in 0usize..from.len() {
+        if typeEq(tc, tid, from[i]) { return to[i]; }
+    }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_ARRAY {
+        let ne = typeSubst(tc, t.elem, from, to);
+        return tyArray(tc, ne, t.arr_len);
+    }
+    if t.kind == TY_SLICE {
+        let ne = typeSubst(tc, t.elem, from, to);
+        return tySlice(tc, ne);
+    }
+    if t.kind == TY_PTR {
+        let ne = typeSubst(tc, t.elem, from, to);
+        return tyPtr(tc, ne, t.is_mut);
+    }
+    if t.kind == TY_RANGE {
+        let ne = typeSubst(tc, t.elem, from, to);
+        return tyRange(tc, ne);
+    }
+    if t.kind == TY_TUPLE {
+        var elems = List.new!(TypeId)();
+        for i in 0..t.items.count {
+            let e = tc.ints[cast!(usize)(t.items.start + i)];
+            elems.push(typeSubst(tc, e, from, to));
+        }
+        return tyTuple(tc, elems);
+    }
+    if t.kind == TY_FUNC {
+        var ps = List.new!(TypeId)();
+        var ms = List.new!(i32)();
+        for i in 0..t.items.count {
+            let p = tc.ints[cast!(usize)(t.items.start + i)];
+            let m = tc.ints[cast!(usize)(t.modes.start + i)];
+            ps.push(typeSubst(tc, p, from, to));
+            ms.push(m);
+        }
+        let nr = typeSubst(tc, t.elem, from, to);
+        return tyFunc(tc, ms, ps, nr, t.is_closure, t.closure_mode);
+    }
+    if t.kind == TY_STRUCT || t.kind == TY_ENUM || t.kind == TY_IFACE {
+        if t.items.count == 0 { return tid; }
+        var ta = List.new!(TypeId)();
+        for i in 0..t.items.count {
+            let a = tc.ints[cast!(usize)(t.items.start + i)];
+            ta.push(typeSubst(tc, a, from, to));
+        }
+        if t.kind == TY_STRUCT { return tyStruct(tc, t.sym, ta); }
+        if t.kind == TY_ENUM { return tyEnum(tc, t.sym, ta); }
+        return tyIface(tc, t.sym, ta);
+    }
+    return tid;
+}
+
+pub func typeSubstRange(tc: inout TypeCtx, tid: TypeId, from_r: SliceRange, to_r: SliceRange) -> TypeId {
+    if from_r.count == 0 || from_r.count != to_r.count { return tid; }
+    var from_l = List.new!(TypeId)();
+    var to_l = List.new!(TypeId)();
+    for i in 0..from_r.count {
+        from_l.push(tc.ints[cast!(usize)(from_r.start + i)]);
+        to_l.push(tc.ints[cast!(usize)(to_r.start + i)]);
+    }
+    return typeSubst(tc, tid, from_l, to_l);
+}
+
+pub func typeSubstSelf(tc: inout TypeCtx, tid: TypeId, self_ty: TypeId) -> TypeId {
+    var f = List.new!(TypeId)();
+    var to = List.new!(TypeId)();
+    f.push(tc.ty_self);
+    to.push(self_ty);
+    return typeSubst(tc, tid, f, to);
+}
+
+pub func typeResolveDefault(tc: inout TypeCtx, tid: TypeId) -> TypeId {
+    if tid < 0 { return tc.ty_void; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_INT_LIT { return tc.ty_i32; }
+    if t.kind == TY_FLOAT_LIT { return tc.ty_f64; }
+    if t.kind == TY_RANGE {
+        let e = typeResolveDefault(tc, t.elem);
+        return tyRange(tc, e);
+    }
+    if t.kind == TY_ARRAY {
+        let e = typeResolveDefault(tc, t.elem);
+        return tyArray(tc, e, t.arr_len);
+    }
+    if t.kind == TY_TUPLE {
+        var elems = List.new!(TypeId)();
+        for i in 0..t.items.count {
+            let e = tc.ints[cast!(usize)(t.items.start + i)];
+            elems.push(typeResolveDefault(tc, e));
+        }
+        return tyTuple(tc, elems);
+    }
+    return tid;
+}
+
+func typeIsCopyRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
+    if tid < 0 || depth > 64 { return false; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_ERROR || t.kind == TY_VOID || t.kind == TY_NEVER ||
+       t.kind == TY_BOOL || t.kind == TY_CHAR ||
+       (t.kind >= TY_I8 && t.kind <= TY_FLOAT_LIT) ||
+       t.kind == TY_PTR || t.kind == TY_RANGE {
+        return true;
+    }
+    if t.kind == TY_FUNC {
+        return !t.is_closure;
+    }
+    if t.kind == TY_SLICE || t.kind == TY_PARAM || t.kind == TY_IFACE || t.kind == TY_SELF {
+        return false;
+    }
+    if t.kind == TY_ARRAY {
+        return typeIsCopyRec(tc, t.elem, depth + 1);
+    }
+    if t.kind == TY_TUPLE {
+        for i in 0..t.items.count {
+            let e = tc.ints[cast!(usize)(t.items.start + i)];
+            if !typeIsCopyRec(tc, e, depth + 1) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_STRUCT {
+        if t.sym < 0 { return false; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin {
+            if sym.builtin_id == BTY_ALLOC_ERROR || sym.builtin_id == BTY_SEND_ERROR {
+                if t.items.count == 1 {
+                    let ta0 = tc.ints[cast!(usize)(t.items.start)];
+                    return typeIsCopyRec(tc, ta0, depth + 1);
+                }
+                return false;
+            }
+            return false;
+        }
+        if sym.drop_fn >= 0 { return false; }
+        for i in 0..sym.fields.count {
+            var ft = tc.fields[cast!(usize)(sym.fields.start + i)].ty;
+            if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
+                ft = typeSubstRange(tc, ft, sym.type_params, t.items);
+            }
+            if !typeIsCopyRec(tc, ft, depth + 1) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_ENUM {
+        if t.sym < 0 { return false; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.drop_fn >= 0 { return false; }
+        if sym.is_builtin {
+            if sym.builtin_id == BTY_FMT_ERROR || sym.builtin_id == BTY_TRY_RECV_ERROR || sym.builtin_id == BTY_UTF8_ERROR {
+                return true;
+            }
+            for i in 0..t.items.count {
+                let ta = tc.ints[cast!(usize)(t.items.start + i)];
+                if !typeIsCopyRec(tc, ta, depth + 1) { return false; }
+            }
+            return true;
+        }
+        for i in 0..sym.variants.count {
+            let v = tc.variants[cast!(usize)(sym.variants.start + i)];
+            for j in 0..v.payloads.count {
+                var pt = tc.ints[cast!(usize)(v.payloads.start + j)];
+                if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
+                    pt = typeSubstRange(tc, pt, sym.type_params, t.items);
+                }
+                if !typeIsCopyRec(tc, pt, depth + 1) { return false; }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+pub func typeIsCopy(tc: inout TypeCtx, tid: TypeId) -> bool {
+    return typeIsCopyRec(tc, tid, 0);
+}
+
+pub func matchPatternType(tc: in TypeCtx, pat: TypeId, concrete: TypeId,
+                            params: SliceRange, bindings: inout List!(TypeId)) -> bool {
+    if pat < 0 || concrete < 0 { return false; }
+    let pt = tc.types[cast!(usize)(pat)];
+    let ct = tc.types[cast!(usize)(concrete)];
+    if pt.kind == TY_ERROR || ct.kind == TY_ERROR { return true; }
+    if pt.kind == TY_PARAM {
+        for i in 0..params.count {
+            let pid = tc.ints[cast!(usize)(params.start + i)];
+            if pid == pat {
+                let idx = cast!(usize)(i);
+                if bindings[idx] < 0 {
+                    bindings[idx] = concrete;
+                    return true;
+                }
+                return typeEq(tc, bindings[idx], concrete);
+            }
+        }
+        return typeEq(tc, pat, concrete);
+    }
+    if pt.kind != ct.kind { return false; }
+    if pt.kind == TY_ARRAY {
+        return pt.arr_len == ct.arr_len && matchPatternType(tc, pt.elem, ct.elem, params, bindings);
+    }
+    if pt.kind == TY_SLICE || pt.kind == TY_RANGE {
+        return matchPatternType(tc, pt.elem, ct.elem, params, bindings);
+    }
+    if pt.kind == TY_PTR {
+        return pt.is_mut == ct.is_mut && matchPatternType(tc, pt.elem, ct.elem, params, bindings);
+    }
+    if pt.kind == TY_TUPLE {
+        if pt.items.count != ct.items.count { return false; }
+        for i in 0..pt.items.count {
+            if !matchPatternType(tc, tc.ints[cast!(usize)(pt.items.start + i)],
+                                 tc.ints[cast!(usize)(ct.items.start + i)], params, bindings) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pt.kind == TY_FUNC {
+        if pt.is_closure != ct.is_closure || pt.closure_mode != ct.closure_mode || pt.items.count != ct.items.count {
+            return false;
+        }
+        if !matchPatternType(tc, pt.elem, ct.elem, params, bindings) { return false; }
+        for i in 0..pt.items.count {
+            if tc.ints[cast!(usize)(pt.modes.start + i)] != tc.ints[cast!(usize)(ct.modes.start + i)] {
+                return false;
+            }
+            if !matchPatternType(tc, tc.ints[cast!(usize)(pt.items.start + i)],
+                                 tc.ints[cast!(usize)(ct.items.start + i)], params, bindings) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pt.kind == TY_STRUCT || pt.kind == TY_ENUM || pt.kind == TY_IFACE {
+        if pt.sym != ct.sym || pt.items.count != ct.items.count { return false; }
+        for i in 0..pt.items.count {
+            if !matchPatternType(tc, tc.ints[cast!(usize)(pt.items.start + i)],
+                                 tc.ints[cast!(usize)(ct.items.start + i)], params, bindings) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return typeEq(tc, pat, concrete);
+}
+
+func checkUnsafeSendImpls(tc: inout TypeCtx, tid: TypeId, sym_id: SymId, depth: i32) -> bool {
+    let n = tc.unsafe_send_impls.len();
+    for i in 0usize..n {
+        let u = tc.unsafe_send_impls[i];
+        if u.target_sym != sym_id { continue; }
+        var binds = List.new!(TypeId)();
+        for _ in 0..u.impl_tparams.count { binds.push(-1); }
+        if !matchPatternType(tc, u.target_ty, tid, u.impl_tparams, binds) { continue; }
+        var ok = true;
+        for k in 0..u.impl_tparams.count {
+            let arg_ty = binds[cast!(usize)(k)];
+            if arg_ty < 0 { ok = false; break; }
+            let tp_id = tc.ints[cast!(usize)(u.impl_tparams.start + k)];
+            let tpi = tc.types[cast!(usize)(tp_id)];
+            for b in 0..tpi.items.count {
+                let bt = tc.types[cast!(usize)(tc.ints[cast!(usize)(tpi.items.start + b)])];
+                if bt.kind == TY_IFACE && bt.sym >= 0 && tc.syms[cast!(usize)(bt.sym)].builtin_id == BTY_SEND_IFACE {
+                    if !typeIsSendRec(tc, arg_ty, depth + 1) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok { break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
+    if tid < 0 || depth > 64 { return false; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_ERROR || t.kind == TY_VOID || t.kind == TY_NEVER ||
+       t.kind == TY_BOOL || t.kind == TY_CHAR ||
+       (t.kind >= TY_I8 && t.kind <= TY_FLOAT_LIT) ||
+       t.kind == TY_RANGE {
+        return true;
+    }
+    if t.kind == TY_PTR { return false; }
+    if t.kind == TY_FUNC { return !t.is_closure; }
+    if t.kind == TY_SLICE || t.kind == TY_ARRAY {
+        return typeIsSendRec(tc, t.elem, depth + 1);
+    }
+    if t.kind == TY_TUPLE {
+        for i in 0..t.items.count {
+            let e = tc.ints[cast!(usize)(t.items.start + i)];
+            if !typeIsSendRec(tc, e, depth + 1) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_PARAM {
+        for i in 0..t.items.count {
+            let bt = tc.types[cast!(usize)(tc.ints[cast!(usize)(t.items.start + i)])];
+            if bt.kind == TY_IFACE && bt.sym >= 0 {
+                if tc.syms[cast!(usize)(bt.sym)].builtin_id == BTY_SEND_IFACE {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if t.kind == TY_STRUCT {
+        if t.sym < 0 { return false; }
+        if checkUnsafeSendImpls(tc, tid, t.sym, depth) { return true; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin {
+            let bid = sym.builtin_id;
+            if bid == BTY_STRING || bid == BTY_ALLOCATOR || bid == BTY_ARENA { return true; }
+            if bid == BTY_RC { return false; }
+            if bid == BTY_ATOMIC {
+                if t.items.count == 1 {
+                    let ta0 = tc.ints[cast!(usize)(t.items.start)];
+                    return typeIsSendRec(tc, ta0, depth + 1);
+                }
+                return false;
+            }
+            if bid == BTY_ALLOC || bid == BTY_LIST || bid == BTY_MUTEX ||
+               bid == BTY_SENDER || bid == BTY_RECEIVER ||
+               bid == BTY_ALLOC_ERROR || bid == BTY_SEND_ERROR {
+                if t.items.count == 1 {
+                    let ta0 = tc.ints[cast!(usize)(t.items.start)];
+                    return typeIsSendRec(tc, ta0, depth + 1);
+                }
+                return false;
+            }
+            return false;
+        }
+        for i in 0..sym.fields.count {
+            var ft = tc.fields[cast!(usize)(sym.fields.start + i)].ty;
+            if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
+                ft = typeSubstRange(tc, ft, sym.type_params, t.items);
+            }
+            if !typeIsSendRec(tc, ft, depth + 1) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_ENUM {
+        if t.sym < 0 { return false; }
+        if checkUnsafeSendImpls(tc, tid, t.sym, depth) { return true; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin {
+            for i in 0..t.items.count {
+                let ta = tc.ints[cast!(usize)(t.items.start + i)];
+                if !typeIsSendRec(tc, ta, depth + 1) { return false; }
+            }
+            return true;
+        }
+        for i in 0..sym.variants.count {
+            let v = tc.variants[cast!(usize)(sym.variants.start + i)];
+            for j in 0..v.payloads.count {
+                var pt = tc.ints[cast!(usize)(v.payloads.start + j)];
+                if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
+                    pt = typeSubstRange(tc, pt, sym.type_params, t.items);
+                }
+                if !typeIsSendRec(tc, pt, depth + 1) { return false; }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+pub func typeIsSend(tc: inout TypeCtx, tid: TypeId) -> bool {
+    return typeIsSendRec(tc, tid, 0);
+}
+
+pub func typeHasDrop(tc: inout TypeCtx, tid: TypeId) -> bool {
+    return !typeIsCopy(tc, tid);
+}
+
+pub func typeIsZst(tc: inout TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return true; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_VOID || t.kind == TY_NEVER { return true; }
+    if t.kind == TY_ARRAY {
+        return t.arr_len == 0u64 || typeIsZst(tc, t.elem);
+    }
+    if t.kind == TY_TUPLE {
+        for i in 0..t.items.count {
+            let e = tc.ints[cast!(usize)(t.items.start + i)];
+            if !typeIsZst(tc, e) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_STRUCT {
+        if t.sym < 0 { return false; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin { return false; }
+        for i in 0..sym.fields.count {
+            var ft = tc.fields[cast!(usize)(sym.fields.start + i)].ty;
+            if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
+                ft = typeSubstRange(tc, ft, sym.type_params, t.items);
+            }
+            if !typeIsZst(tc, ft) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+pub func typeIsSecondClass(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_SLICE || (t.kind == TY_FUNC && t.is_closure) { return true; }
+    if t.kind == TY_ARRAY || t.kind == TY_PTR {
+        return typeIsSecondClass(tc, t.elem);
+    }
+    if t.kind == TY_TUPLE || t.kind == TY_STRUCT || t.kind == TY_ENUM {
+        for i in 0..t.items.count {
+            if typeIsSecondClass(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return true; }
+        }
+    }
+    return false;
+}
+
+pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_BOOL ||
+       (t.kind >= TY_I8 && t.kind <= TY_F64) ||
+       t.kind == TY_CSTR {
+        return true;
+    }
+    if t.kind == TY_PTR {
+        return !typeIsSecondClass(tc, t.elem);
+    }
+    if t.kind == TY_FUNC {
+        if t.is_closure { return false; }
+        if !typeIsCAbiSafe(tc, t.elem) { return false; }
+        for i in 0..t.items.count {
+            let pm = tc.ints[cast!(usize)(t.modes.start + i)];
+            if pm == MODE_IN || pm == MODE_INOUT { return false; }
+            if !typeIsCAbiSafeParam(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return false; }
+        }
+        return true;
+    }
+    if t.kind == TY_STRUCT {
+        if t.sym < 0 { return false; }
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin || !sym.layout_c || sym.type_params.count > 0 { return false; }
+        for i in 0..sym.fields.count {
+            if !typeIsCAbiSafeParam(tc, tc.fields[cast!(usize)(sym.fields.start + i)].ty) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+pub func typeIsCAbiSafe(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    if tc.types[cast!(usize)(tid)].kind == TY_VOID { return true; }
+    return typeIsCAbiSafeParam(tc, tid);
+}
+
+pub func typeContainsGeneric(tc: in TypeCtx, tid: TypeId) -> bool {
+    if tid < 0 { return false; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_PARAM || t.kind == TY_SELF { return true; }
+    if t.kind == TY_ARRAY || t.kind == TY_SLICE || t.kind == TY_PTR || t.kind == TY_RANGE {
+        return typeContainsGeneric(tc, t.elem);
+    }
+    if t.kind == TY_TUPLE {
+        for i in 0..t.items.count {
+            if typeContainsGeneric(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return true; }
+        }
+        return false;
+    }
+    if t.kind == TY_FUNC {
+        for i in 0..t.items.count {
+            if typeContainsGeneric(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return true; }
+        }
+        return typeContainsGeneric(tc, t.elem);
+    }
+    if t.kind == TY_STRUCT || t.kind == TY_ENUM || t.kind == TY_IFACE {
+        for i in 0..t.items.count {
+            if typeContainsGeneric(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return true; }
+        }
+        return false;
+    }
+    return false;
+}
+
+pub func typeToStr(tc: in TypeCtx, pool: in StrPool, tid: TypeId, out: inout String) {
+    if tid < 0 { out.pushStr("<null>"); return; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_ERROR { out.pushStr("<error>"); return; }
+    if t.kind == TY_VOID { out.pushStr("void"); return; }
+    if t.kind == TY_NEVER { out.pushStr("never"); return; }
+    if t.kind == TY_BOOL { out.pushStr("bool"); return; }
+    if t.kind == TY_CHAR { out.pushStr("char"); return; }
+    if t.kind == TY_I8 { out.pushStr("i8"); return; }
+    if t.kind == TY_I16 { out.pushStr("i16"); return; }
+    if t.kind == TY_I32 { out.pushStr("i32"); return; }
+    if t.kind == TY_I64 { out.pushStr("i64"); return; }
+    if t.kind == TY_ISIZE { out.pushStr("isize"); return; }
+    if t.kind == TY_U8 { out.pushStr("u8"); return; }
+    if t.kind == TY_U16 { out.pushStr("u16"); return; }
+    if t.kind == TY_U32 { out.pushStr("u32"); return; }
+    if t.kind == TY_U64 { out.pushStr("u64"); return; }
+    if t.kind == TY_USIZE { out.pushStr("usize"); return; }
+    if t.kind == TY_F32 { out.pushStr("f32"); return; }
+    if t.kind == TY_F64 { out.pushStr("f64"); return; }
+    if t.kind == TY_STR { out.pushStr("str"); return; }
+    if t.kind == TY_CSTR { out.pushStr("cstr"); return; }
+    if t.kind == TY_INT_LIT { out.pushStr("{integer}"); return; }
+    if t.kind == TY_FLOAT_LIT { out.pushStr("{float}"); return; }
+    if t.kind == TY_SELF { out.pushStr("Self"); return; }
+    if t.kind == TY_ARRAY {
+        let pre = fmt.sprintf("[%u]", t.arr_len);
+        out.pushStr(pre);
+        typeToStr(tc, pool, t.elem, out);
+        return;
+    }
+    if t.kind == TY_SLICE {
+        out.push('[');
+        typeToStr(tc, pool, t.elem, out);
+        out.push(']');
+        return;
+    }
+    if t.kind == TY_PTR {
+        if t.is_mut { out.pushStr("*inout "); } else { out.pushStr("*const "); }
+        typeToStr(tc, pool, t.elem, out);
+        return;
+    }
+    if t.kind == TY_TUPLE {
+        out.push('(');
+        for i in 0..t.items.count {
+            if i > 0 { out.pushStr(", "); }
+            typeToStr(tc, pool, tc.ints[cast!(usize)(t.items.start + i)], out);
+        }
+        out.push(')');
+        return;
+    }
+    if t.kind == TY_FUNC {
+        if t.is_closure {
+            if t.closure_mode == MODE_INOUT { out.pushStr("inout "); } else { out.pushStr("in "); }
+        }
+        out.pushStr("func(");
+        for i in 0..t.items.count {
+            if i > 0 { out.pushStr(", "); }
+            let m = tc.ints[cast!(usize)(t.modes.start + i)];
+            if m == MODE_IN { out.pushStr("in "); }
+            else if m == MODE_INOUT { out.pushStr("inout "); }
+            else if m == MODE_OWN { out.pushStr("own "); }
+            typeToStr(tc, pool, tc.ints[cast!(usize)(t.items.start + i)], out);
+        }
+        out.push(')');
+        if t.elem >= 0 && tc.types[cast!(usize)(t.elem)].kind != TY_VOID {
+            out.pushStr(" -> ");
+            typeToStr(tc, pool, t.elem, out);
+        }
+        return;
+    }
+    if t.kind == TY_STRUCT || t.kind == TY_ENUM || t.kind == TY_IFACE {
+        if t.sym >= 0 {
+            strPushTo(pool, tc.syms[cast!(usize)(t.sym)].name_id, out);
+        } else {
+            out.pushStr("<anon>");
+        }
+        if t.items.count > 0 {
+            out.pushStr("!(");
+            for i in 0..t.items.count {
+                if i > 0 { out.pushStr(", "); }
+                typeToStr(tc, pool, tc.ints[cast!(usize)(t.items.start + i)], out);
+            }
+            out.push(')');
+        }
+        return;
+    }
+    if t.kind == TY_RANGE {
+        out.pushStr("Range!(");
+        typeToStr(tc, pool, t.elem, out);
+        out.push(')');
+        return;
+    }
+    if t.kind == TY_PARAM {
+        strPushTo(pool, t.name_id, out);
+        return;
+    }
+}
+
+func mangleIdentBytes(bs: in [u8], out: inout String) {
+    for i in 0usize..bs.len() {
+        let c = bs[i];
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            out.push(cast!(char)(c));
+        } else {
+            out.push('_');
+        }
+    }
+}
+
+pub func mangleIdentStr(s: in str, out: inout String) {
+    mangleIdentBytes(s.bytes(), out);
+}
+
+pub func mangleIdentId(pool: in StrPool, sid: StrId, out: inout String) {
+    if sid < 0 { return; }
+    pool.items.withRef(cast!(usize)(sid), func(s: in String) {
+        mangleIdentBytes(s.bytes(), out);
+    });
+}
+
+pub func typeMangle(tc: in TypeCtx, ast: in AstStore, pool: in StrPool, tid: TypeId, out: inout String) {
+    if tid < 0 { out.pushStr("null"); return; }
+    let t = tc.types[cast!(usize)(tid)];
+    if t.kind == TY_VOID || t.kind == TY_NEVER { out.pushStr("void"); return; }
+    if t.kind == TY_BOOL { out.pushStr("bool"); return; }
+    if t.kind == TY_CHAR { out.pushStr("char"); return; }
+    if t.kind == TY_I8 { out.pushStr("i8"); return; }
+    if t.kind == TY_I16 { out.pushStr("i16"); return; }
+    if t.kind == TY_I32 || t.kind == TY_INT_LIT { out.pushStr("i32"); return; }
+    if t.kind == TY_I64 { out.pushStr("i64"); return; }
+    if t.kind == TY_ISIZE { out.pushStr("isize"); return; }
+    if t.kind == TY_U8 { out.pushStr("u8"); return; }
+    if t.kind == TY_U16 { out.pushStr("u16"); return; }
+    if t.kind == TY_U32 { out.pushStr("u32"); return; }
+    if t.kind == TY_U64 { out.pushStr("u64"); return; }
+    if t.kind == TY_USIZE { out.pushStr("usize"); return; }
+    if t.kind == TY_F32 { out.pushStr("f32"); return; }
+    if t.kind == TY_F64 || t.kind == TY_FLOAT_LIT { out.pushStr("f64"); return; }
+    if t.kind == TY_STR { out.pushStr("str"); return; }
+    if t.kind == TY_CSTR { out.pushStr("cstr"); return; }
+    if t.kind == TY_ARRAY {
+        let pre = fmt.sprintf("arr%u_", t.arr_len);
+        out.pushStr(pre);
+        typeMangle(tc, ast, pool, t.elem, out);
+        return;
+    }
+    if t.kind == TY_SLICE {
+        out.pushStr("sl_");
+        typeMangle(tc, ast, pool, t.elem, out);
+        return;
+    }
+    if t.kind == TY_PTR {
+        if t.is_mut { out.pushStr("pm_"); } else { out.pushStr("pc_"); }
+        typeMangle(tc, ast, pool, t.elem, out);
+        return;
+    }
+    if t.kind == TY_TUPLE {
+        let pre = fmt.sprintf("tup%d", t.items.count);
+        out.pushStr(pre);
+        for i in 0..t.items.count {
+            out.push('_');
+            typeMangle(tc, ast, pool, tc.ints[cast!(usize)(t.items.start + i)], out);
+        }
+        return;
+    }
+    if t.kind == TY_FUNC {
+        let pre = fmt.sprintf("fn%d", t.id);
+        out.pushStr(pre);
+        return;
+    }
+    if t.kind == TY_STRUCT || t.kind == TY_ENUM || t.kind == TY_IFACE {
+        if t.sym >= 0 {
+            let sym = tc.syms[cast!(usize)(t.sym)];
+            if sym.mod_id >= 0 && !sym.is_builtin {
+                mangleIdentId(pool, ast.mods[cast!(usize)(sym.mod_id)].name_id, out);
+                out.pushStr("__");
+            } else if sym.is_builtin {
+                if sym.builtin_id == BTY_FMT_ERROR { out.pushStr("std_fmt__"); }
+                else if sym.builtin_id == BTY_UTF8_ERROR { out.pushStr("std_utf8__"); }
+                else if sym.builtin_id == BTY_ALLOC_ERROR { out.pushStr("std_alloc__"); }
+                else if sym.builtin_id == BTY_SEND_ERROR || sym.builtin_id == BTY_TRY_SEND_ERROR || sym.builtin_id == BTY_TRY_RECV_ERROR {
+                    out.pushStr("std_sync__");
+                }
+            }
+            mangleIdentId(pool, sym.name_id, out);
+        } else {
+            out.pushStr("anon");
+        }
+        if t.items.count > 0 {
+            out.pushStr("_G");
+            for i in 0..t.items.count {
+                out.push('_');
+                typeMangle(tc, ast, pool, tc.ints[cast!(usize)(t.items.start + i)], out);
+            }
+            out.pushStr("_E");
+        }
+        return;
+    }
+    if t.kind == TY_RANGE {
+        out.pushStr("rng_");
+        typeMangle(tc, ast, pool, t.elem, out);
+        return;
+    }
+    let pre = fmt.sprintf("ty%d", t.id);
+    out.pushStr(pre);
+}

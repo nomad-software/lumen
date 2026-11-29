@@ -1,0 +1,346 @@
+// IPv4/IPv6 addresses, socket addresses, and CIDR subnets (freestanding).
+// Supports parsing, formatting, loopback/private classification, and subnet membership tests.
+
+import std.fmt;
+
+// Errors returned when parsing or formatting IP addresses and CIDR prefixes.
+pub enum Error {
+    // The input is not a syntactically valid IPv4 or IPv6 address.
+    InvalidAddr,
+    // The port number is missing, non-numeric, or exceeds 65535.
+    InvalidPort,
+    // The CIDR prefix is missing a slash, non-numeric, or out of range (0..=32 for IPv4, 0..=128 for IPv6).
+    InvalidPrefix,
+    // The destination byte buffer is too small to hold the formatted address.
+    BufferTooSmall,
+}
+
+// An IPv4 address stored as four octets in network byte order.
+pub struct V4 {
+    // The four IPv4 octets (`octets[0].octets[1].octets[2].octets[3]`).
+    pub octets: [4]u8,
+}
+
+// An IPv6 address stored as eight 16-bit segments in network byte order.
+pub struct V6 {
+    // The eight 16-bit IPv6 hextets.
+    pub segments: [8]u16,
+}
+
+// An IP address, either IPv4 or IPv6.
+pub enum Addr {
+    // An IPv4 address.
+    V4(V4),
+    // An IPv6 address.
+    V6(V6),
+}
+
+// An IP address paired with a 16-bit transport-layer port number.
+pub struct SocketAddr {
+    // The IP address component.
+    pub ip: Addr,
+    // The TCP/UDP port number.
+    pub port: u16,
+}
+
+// A CIDR network prefix consisting of a base IP address and prefix bit length.
+pub struct Net {
+    // The network address.
+    pub addr: Addr,
+    // Number of leading network bits (0..=32 for IPv4, 0..=128 for IPv6).
+    pub prefix_len: u8,
+}
+
+// Constructs an IPv4 address from four octets `a.b.c.d`.
+pub func v4(a: u8, b: u8, c: u8, d: u8) -> V4 {
+    return V4 { octets: [a, b, c, d] };
+}
+
+// Converts an IPv4 address into a big-endian 32-bit unsigned integer.
+pub func v4ToU32(self: V4) -> u32 {
+    return (cast!(u32)(self.octets[0usize]) << 24u32) |
+           (cast!(u32)(self.octets[1usize]) << 16u32) |
+           (cast!(u32)(self.octets[2usize]) << 8u32) |
+           cast!(u32)(self.octets[3usize]);
+}
+
+// Returns `true` if `self` is a loopback address (`127.0.0.0/8` for IPv4 or `::1` for IPv6).
+pub func isLoopback(self: Addr) -> bool {
+    match self {
+        Addr.V4(a) => { return a.octets[0usize] == 127u8; }
+        Addr.V6(a) => {
+            for i in 0usize..7usize { if a.segments[i] != 0u16 { return false; } }
+            return a.segments[7usize] == 1u16;
+        }
+    }
+}
+
+// Returns `true` if `self` is a private/unique-local address
+// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` for IPv4, or `fc00::/7` for IPv6).
+pub func isPrivate(self: Addr) -> bool {
+    match self {
+        Addr.V4(a) => {
+            if a.octets[0usize] == 10u8 { return true; }
+            if a.octets[0usize] == 172u8 && a.octets[1usize] >= 16u8 && a.octets[1usize] <= 31u8 { return true; }
+            if a.octets[0usize] == 192u8 && a.octets[1usize] == 168u8 { return true; }
+            return false;
+        }
+        Addr.V6(a) => {
+            return (a.segments[0usize] & 0xFE00u16) == 0xFC00u16; // fc00::/7
+        }
+    }
+}
+
+func parseV4Bytes(bs: in [u8]) -> Result!(V4, Error) {
+    var octs: [4]u8 = [0u8; 4];
+    var part: usize = 0usize;
+    var pos: usize = 0usize;
+    while part < 4usize {
+        if pos >= bs.len() { return Err(Error.InvalidAddr); }
+        var val: u32 = 0u32;
+        var digits: usize = 0usize;
+        while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 {
+            val = val * 10u32 + cast!(u32)(bs[pos] - 48u8);
+            if val > 255u32 { return Err(Error.InvalidAddr); }
+            digits += 1usize;
+            pos += 1usize;
+        }
+        if digits == 0usize { return Err(Error.InvalidAddr); }
+        octs[part] = cast!(u8)(val);
+        part += 1usize;
+        if part < 4usize {
+            if pos >= bs.len() || bs[pos] != 46u8 { return Err(Error.InvalidAddr); }
+            pos += 1usize;
+        }
+    }
+    if pos != bs.len() { return Err(Error.InvalidAddr); }
+    return Ok(V4 { octets: octs });
+}
+
+func parseHex16(bs: in [u8]) -> Option!(u16) {
+    if bs.len() == 0usize || bs.len() > 4usize { return None; }
+    var acc: u32 = 0u32;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        var d: u32 = 0u32;
+        if b >= 48u8 && b <= 57u8 { d = cast!(u32)(b - 48u8); }
+        else if b >= 97u8 && b <= 102u8 { d = cast!(u32)(b - 87u8); }
+        else if b >= 65u8 && b <= 70u8 { d = cast!(u32)(b - 55u8); }
+        else { return None; }
+        acc = (acc << 4u32) | d;
+    }
+    return Some(cast!(u16)(acc));
+}
+
+func parseV6Bytes(bs: in [u8]) -> Result!(V6, Error) {
+    if bs.len() < 2usize { return Err(Error.InvalidAddr); }
+    var left: [8]u16 = [0u16; 8];
+    var left_n: usize = 0usize;
+    var right: [8]u16 = [0u16; 8];
+    var right_n: usize = 0usize;
+    var seen_dc = false;
+    var pos: usize = 0usize;
+
+    if bs[0usize] == 58u8 {
+        if bs[1usize] != 58u8 { return Err(Error.InvalidAddr); }
+        seen_dc = true;
+        pos = 2usize;
+    }
+
+    while pos < bs.len() {
+        let start = pos;
+        while pos < bs.len() && bs[pos] != 58u8 { pos += 1usize; }
+        var seg: u16 = 0u16;
+        match parseHex16(bs[start..pos]) {
+            Some(v) => { seg = v; }
+            None => { return Err(Error.InvalidAddr); }
+        }
+        if !seen_dc {
+            if left_n >= 8usize { return Err(Error.InvalidAddr); }
+            left[left_n] = seg;
+            left_n += 1usize;
+        } else {
+            if right_n >= 8usize { return Err(Error.InvalidAddr); }
+            right[right_n] = seg;
+            right_n += 1usize;
+        }
+        if pos >= bs.len() { break; }
+        pos += 1usize; // skip ':'
+        if pos < bs.len() && bs[pos] == 58u8 {
+            if seen_dc { return Err(Error.InvalidAddr); }
+            seen_dc = true;
+            pos += 1usize;
+        } else if pos >= bs.len() {
+            return Err(Error.InvalidAddr);
+        }
+    }
+
+    var segs: [8]u16 = [0u16; 8];
+    if !seen_dc {
+        if left_n != 8usize { return Err(Error.InvalidAddr); }
+        for i in 0usize..8usize { segs[i] = left[i]; }
+    } else {
+        if left_n + right_n >= 8usize { return Err(Error.InvalidAddr); }
+        for i in 0usize..left_n { segs[i] = left[i]; }
+        let r_start = 8usize - right_n;
+        for i in 0usize..right_n { segs[r_start + i] = right[i]; }
+    }
+    return Ok(V6 { segments: segs });
+}
+
+func parseAddrBytes(bs: in [u8]) -> Result!(Addr, Error) {
+    for i in 0usize..bs.len() {
+        if bs[i] == 58u8 {
+            let v6 = parseV6Bytes(bs)?;
+            return Ok(Addr.V6(v6));
+        }
+    }
+    let v4a = parseV4Bytes(bs)?;
+    return Ok(Addr.V4(v4a));
+}
+
+// Parses an IPv4 dotted-quad or IPv6 colon-hex string (including `::` zero compression).
+// Returns `Err(Error.InvalidAddr)` if `s` is malformed.
+pub func parse(s: in str) -> Result!(Addr, Error) {
+    return parseAddrBytes(s.bytes());
+}
+
+func parseU16Dec(bs: in [u8]) -> Result!(u16, Error) {
+    if bs.len() == 0usize || bs.len() > 5usize { return Err(Error.InvalidPort); }
+    var acc: u32 = 0u32;
+    for i in 0usize..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return Err(Error.InvalidPort); }
+        acc = acc * 10u32 + cast!(u32)(bs[i] - 48u8);
+        if acc > 65535u32 { return Err(Error.InvalidPort); }
+    }
+    return Ok(cast!(u16)(acc));
+}
+
+func parseNetBytes(bs: in [u8]) -> Result!(Net, Error) {
+    var slash: usize = bs.len();
+    for i in 0usize..bs.len() {
+        if bs[i] == 47u8 { slash = i; break; }
+    }
+    if slash == bs.len() { return Err(Error.InvalidPrefix); }
+    let addr = parseAddrBytes(bs[0usize..slash])?;
+    var plen_u16: u16 = 0u16;
+    match parseU16Dec(bs[(slash + 1usize)..bs.len()]) {
+        Ok(v) => { plen_u16 = v; }
+        Err(_) => { return Err(Error.InvalidPrefix); }
+    }
+    var max_p: u16 = 32u16;
+    match addr {
+        Addr.V4(_) => { max_p = 32u16; }
+        Addr.V6(_) => { max_p = 128u16; }
+    }
+    if plen_u16 > max_p { return Err(Error.InvalidPrefix); }
+    return Ok(Net { addr: addr, prefix_len: cast!(u8)(plen_u16) });
+}
+
+// Parses a CIDR subnet string such as `"192.168.1.0/24"` or `"2001:db8::/32"`.
+// Returns `Err(Error.InvalidAddr)` if the address is invalid, or `Err(Error.InvalidPrefix)` if
+// the `/prefix` suffix is missing, non-numeric, or exceeds the address bit width.
+pub func parseNet(s: in str) -> Result!(Net, Error) {
+    return parseNetBytes(s.bytes());
+}
+
+// Returns `true` if `target` belongs to the CIDR subnet `self`.
+// Always returns `false` when `self.addr` and `target` have different IP versions.
+pub func contains(self: Net, target: Addr) -> bool {
+    match self.addr {
+        Addr.V4(na) => {
+            match target {
+                Addr.V4(ta) => {
+                    if self.prefix_len == 0u8 { return true; }
+                    if self.prefix_len >= 32u8 { return v4ToU32(na) == v4ToU32(ta); }
+                    let shift = cast!(u32)(32u8 - self.prefix_len);
+                    let mask = 0xFFFFFFFFu32 << shift;
+                    return (v4ToU32(na) & mask) == (v4ToU32(ta) & mask);
+                }
+                Addr.V6(_) => { return false; }
+            }
+        }
+        Addr.V6(na) => {
+            match target {
+                Addr.V4(_) => { return false; }
+                Addr.V6(ta) => {
+                    var rem = cast!(usize)(self.prefix_len);
+                    for i in 0usize..8usize {
+                        if rem == 0usize { return true; }
+                        if rem >= 16usize {
+                            if na.segments[i] != ta.segments[i] { return false; }
+                            rem -= 16usize;
+                        } else {
+                            let shift = cast!(u16)(16usize - rem);
+                            let mask = 0xFFFFu16 << shift;
+                            return (na.segments[i] & mask) == (ta.segments[i] & mask);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+func appendU64Into(v: u64, dst: inout [u8], pos: inout usize) -> Result!(void, Error) {
+    var tmp: [24]u8 = [0u8; 24];
+    var n: usize = 0usize;
+    match fmt.u64Into(v, tmp) { Ok(k) => { n = k; } Err(_) => { return Err(Error.BufferTooSmall); } }
+    if pos + n > dst.len() { return Err(Error.BufferTooSmall); }
+    for i in 0usize..n { dst[pos] = tmp[i]; pos += 1usize; }
+    return Ok(());
+}
+
+func hexNib(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v; }
+    return 87u8 + v;
+}
+
+// Formats `self` into `dst` without heap allocation, returning the number of bytes written.
+// IPv4 addresses are formatted as dotted decimals; IPv6 addresses are formatted as eight
+// lowercase hexadecimal segments without leading zeros.
+// Returns `Err(Error.BufferTooSmall)` if `dst` cannot hold the full output.
+pub func formatInto(self: Addr, dst: inout [u8]) -> Result!(usize, Error) {
+    var pos: usize = 0usize;
+    match self {
+        Addr.V4(a) => {
+            for i in 0usize..4usize {
+                if i > 0usize {
+                    if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+                    dst[pos] = 46u8; pos += 1usize;
+                }
+                appendU64Into(cast!(u64)(a.octets[i]), dst, pos)?;
+            }
+            return Ok(pos);
+        }
+        Addr.V6(a) => {
+            for i in 0usize..8usize {
+                if i > 0usize {
+                    if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+                    dst[pos] = 58u8; pos += 1usize;
+                }
+                let seg = a.segments[i];
+                var started = false;
+                for nib in 0usize..4usize {
+                    let shift = cast!(u16)((3usize - nib) * 4usize);
+                    let d = cast!(u8)((seg >> shift) & 0xFu16);
+                    if d != 0u8 || started || nib == 3usize {
+                        started = true;
+                        if pos >= dst.len() { return Err(Error.BufferTooSmall); }
+                        dst[pos] = hexNib(d);
+                        pos += 1usize;
+                    }
+                }
+            }
+            return Ok(pos);
+        }
+    }
+}
+
+// Formats `self` as a newly allocated `String`.
+pub func format(self: Addr) -> String {
+    var buf: [64]u8 = [0u8; 64];
+    let n = self.formatInto(buf).orPanic("ip format");
+    return String.fromUtf8(buf[0usize..n]).orPanic("ip utf8");
+}

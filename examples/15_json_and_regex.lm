@@ -1,0 +1,63 @@
+// 15_json_and_regex.lm — JSON parsing, PikeVM regex matching, base64/hex, and SHA-256.
+//
+// Run with:
+//   ./lumen run examples/15_json_and_regex.lm
+
+import std.crypto.sha256;
+import std.encoding.base64;
+import std.io;
+import std.json;
+import std.json.{arrayGet, arrayLen, asStr, getBoolField, getIntField, getStrField, objectGet, root};
+import std.regex;
+import std.regex.{captures, findAll, group, replaceAll};
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func main() -> i32 {
+    // 1. Parse and inspect a JSON document (`std.json`).
+    let payload = "{\"project\":\"Lumen\",\"version\":1,\"safe\":true,\"targets\":[\"c11\",\"posix\"]}";
+    let doc = json.parse(payload).orPanic("valid json");
+    let r = doc.root();
+    let project = doc.getStrField(r, "project").orPanic("project");
+    let version = doc.getIntField(r, "version").orPanic("version");
+    let is_safe = doc.getBoolField(r, "safe").orPanic("safe");
+    let targets = doc.objectGet(r, "targets").orPanic("targets");
+    let first_target = doc.asStr(doc.arrayGet(targets, 0usize).orPanic("t0")).orPanic("str");
+
+    // 2. Compile and run linear-time regular expressions (`std.regex`).
+    let kv_re = regex.compile("([a-z]+)=([0-9]+)").orPanic("compile regex");
+    let line = "job host=web01 retries=3 timeout=45";
+    let caps = kv_re.captures(line).orPanic("captures");
+    let g_key = caps.group(1usize).orPanic("group 1");
+    let g_val = caps.group(2usize).orPanic("group 2");
+    let key_str = line[g_key.start..g_key.end];
+    let val_str = line[g_val.start..g_val.end];
+
+    let all_matches = kv_re.findAll(line);
+    let redacted = kv_re.replaceAll(line, "<kv>");
+
+    // 3. Base64 encoding and SHA-256 digest (`std.encoding.base64`, `std.crypto.sha256`).
+    let b64 = base64.encodeStd("Lumen".bytes());
+    let decoded_bytes = base64.decodeStd(b64).orPanic("base64 decode");
+    let decoded = String.fromUtf8(decoded_bytes).orPanic("utf8");
+    let digest = sha256.hashHex("abc".bytes());
+
+    if !strEq(project, "Lumen") || version != 1i64 || !is_safe || doc.arrayLen(targets) != 2usize || !strEq(first_target, "c11") {
+        return 1;
+    }
+    if key_str != "retries" || val_str != "3" || all_matches.len() != 2usize {
+        return 2;
+    }
+    if !strEq(decoded, "Lumen") || !strEq(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        return 3;
+    }
+
+    io.printf("JSON: project=%s v%d safe=%b first_target=%s\n", project, version, is_safe, first_target);
+    io.printf("Regex first capture: %s -> %s (%u total matches)\n", key_str, val_str, all_matches.len());
+    io.printf("Regex redacted: %s\n", redacted);
+    io.printf("Base64(\"Lumen\") = %s (roundtrip=%s)\n", b64, decoded);
+    io.printf("SHA-256(\"abc\")  = %s\n", digest);
+    return 0;
+}

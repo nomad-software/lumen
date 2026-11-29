@@ -1,0 +1,7 @@
+// EXPECT_ERROR: cannot call 'drop' directly
+struct Foo { x: i32 }
+func drop(self: inout Foo) {}
+func main() {
+    var f = Foo { x: 1 };
+    f.drop();
+}

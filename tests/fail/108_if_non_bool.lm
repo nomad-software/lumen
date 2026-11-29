@@ -1,0 +1,4 @@
+// EXPECT_ERROR: bool
+func main() {
+    if 1 {}
+}

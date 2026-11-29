@@ -1,0 +1,122 @@
+// In-place slice and `List!(T)` mutation algorithms.
+
+import std.cmp.{Eq};
+import std.mem.{Clone};
+import std.mem;
+
+func swapSliceAt!(T)(xs: inout [T], i: usize, j: usize) {
+    if i >= xs.len() || j >= xs.len() { panic("mutate.swapSliceAt index out of bounds"); }
+    if i == j { return; }
+    unsafe {
+        let base = __addrOfMut!(T)(xs[0usize]);
+        let pa = base.offset(cast!(isize)(i));
+        let pb = base.offset(cast!(isize)(j));
+        let tmp = __ptrRead!(T)(pa);
+        let vb = __ptrRead!(T)(pb);
+        __ptrWrite!(T)(pa, vb);
+        __ptrWrite!(T)(pb, tmp);
+    }
+}
+
+// Reverses the elements of `self` in place.
+pub func reverse!(T)(self: inout [T]) {
+    if self.len() <= 1usize { return; }
+    var l: usize = 0usize;
+    var r = self.len() - 1usize;
+    while l < r {
+        swapSliceAt!(T)(self, l, r);
+        l += 1usize;
+        r -= 1usize;
+    }
+}
+
+func reverseSub!(T)(xs: inout [T], lo: usize, hi: usize) {
+    if hi <= lo + 1usize { return; }
+    var l = lo;
+    var r = hi - 1usize;
+    while l < r {
+        swapSliceAt!(T)(xs, l, r);
+        l += 1usize;
+        r -= 1usize;
+    }
+}
+
+// Rotates the elements of `self` left in place so that `self[mid]` moves to index `0`.
+// Does nothing if `self.len() <= 1`, `mid == 0`, or `mid >= self.len()`.
+pub func rotate!(T)(self: inout [T], mid: usize) {
+    let n = self.len();
+    if n <= 1usize || mid == 0usize || mid >= n { return; }
+    reverseSub!(T)(self, 0usize, mid);
+    reverseSub!(T)(self, mid, n);
+    reverseSub!(T)(self, 0usize, n);
+}
+
+// Overwrites every element of `self` with a clone of `val`.
+pub func fill!(T: Clone)(self: inout [T], val: in T) {
+    for i in 0usize..self.len() {
+        self[i] = val.clone();
+    }
+}
+
+// Copies up to `min(self.len(), src.len())` cloned elements from `src` into `self`.
+// Returns the number of elements copied.
+pub func copy!(T: Clone)(self: inout [T], src: in [T]) -> usize {
+    var n = self.len();
+    if src.len() < n { n = src.len(); }
+    for i in 0usize..n {
+        self[i] = src[i].clone();
+    }
+    return n;
+}
+
+// Swaps the first `min(self.len(), b.len())` elements between `self` and `b` in place.
+// Returns the number of elements swapped.
+pub func swapRanges!(T)(self: inout [T], b: inout [T]) -> usize {
+    var n = self.len();
+    if b.len() < n { n = b.len(); }
+    for i in 0usize..n {
+        mem.swap!(T)(self[i], b[i]);
+    }
+    return n;
+}
+
+// Retains only the elements of `self` for which `pred` returns `true`, preserving relative order.
+pub func retain!(T)(self: inout List!(T), pred: inout func(in T) -> bool) {
+    var w: usize = 0usize;
+    let n = self.len();
+    for i in 0usize..n {
+        if pred(self[i]) {
+            if w != i { self.swap(w, i); }
+            w += 1usize;
+        }
+    }
+    while self.len() > w {
+        let _ = self.pop();
+    }
+}
+
+// Removes and returns the element at `idx` in O(1) time by swapping it with the last element.
+// Panics if `idx >= self.len()`.
+pub func removeSwap!(T)(self: inout List!(T), idx: usize) -> T {
+    return self.swapRemove(idx);
+}
+
+func listEqAt!(T: Eq)(xs: in [T], i: usize, j: usize) -> bool {
+    return xs[i].eq(xs[j]);
+}
+
+// Removes consecutive duplicate elements from `self` in place, keeping the first element of each run.
+pub func dedup!(T: Eq)(self: inout List!(T)) {
+    let n = self.len();
+    if n <= 1usize { return; }
+    var w: usize = 1usize;
+    for i in 1usize..n {
+        if !listEqAt!(T)(self, w - 1usize, i) {
+            if w != i { self.swap(w, i); }
+            w += 1usize;
+        }
+    }
+    while self.len() > w {
+        let _ = self.pop();
+    }
+}

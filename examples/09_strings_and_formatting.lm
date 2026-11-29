@@ -1,0 +1,82 @@
+// 09_strings_and_formatting.lm — str vs String, UTF-8, std.fmt, std.strings, and tables.
+//
+// Run with:
+//   ./lumen run examples/09_strings_and_formatting.lm
+
+import std.fmt;
+import std.fmt.table;
+import std.fmt.table.{addRow3, render};
+import std.io;
+import std.strings;
+import std.strings.{toString, writeChar, writeStr};
+
+// Custom `fmt.Writer` sink for `fmt.fprintf`.
+struct LineCollector: fmt.Writer {
+    buf: String,
+}
+
+func writeStr(self: inout LineCollector, s: in str) -> Result!(void, fmt.Error) {
+    self.buf.pushStr(s);
+    return Ok(());
+}
+
+// Any function taking `in str` accepts both `str` literals and borrowed `String` values.
+func greetLen(text: in str) -> usize {
+    return text.len();
+}
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func main() -> i32 {
+    // `str` is a borrowed UTF-8 slice; `String` is an owned, growable UTF-8 buffer.
+    var greeting = String.from("Hello");
+    greeting.pushStr(", Lumen!");
+
+    // Compile-time type-checked formatting into a new `String` (`fmt.sprintf`).
+    let formatted = fmt.sprintf("len=%u msg=%s ok=%b", greetLen(greeting), greeting, true);
+
+    // Formatting into a fixed stack buffer without heap allocation (`fmt.bprintf`).
+    var stack_buf: [64]u8 = [0u8; 64];
+    let written = match fmt.bprintf(stack_buf, "pi=%f", 3.14159) {
+        Ok(n) => n,
+        Err(_) => 0usize,
+    };
+    let stack_str = String.fromUtf8(stack_buf[0usize..written]).orPanic("valid utf8");
+
+    // Formatting into a custom `fmt.Writer` (`fmt.fprintf`).
+    var collector = LineCollector { buf: String.new() };
+    let _ = fmt.fprintf(collector, "[%s:%d]", "worker", 7);
+
+    // String utilities and `StringBuilder` from `std.strings`.
+    let trimmed = strings.trim("   Lumen systems language   ");
+    let parts = strings.split("alpha,beta,gamma", ",");
+    let joined = strings.join(parts, " | ");
+
+    var sb = strings.stringBuilderNew();
+    sb.writeStr("built");
+    sb.writeChar(':');
+    sb.writeStr(strings.toAsciiUpper("ok"));
+    let built = sb.toString();
+
+    // Aligned ASCII table rendering via `std.fmt.table`.
+    var tbl = table.tableWriterNew();
+    tbl.addRow3("Feature", "Type", "Heap?");
+    tbl.addRow3("Literal", "str", "no");
+    tbl.addRow3("Owned", "String", "yes");
+    tbl.addRow3("Stack buf", "[N]u8", "no");
+    let rendered = tbl.render();
+
+    if written == 0usize || !strEq(trimmed, "Lumen systems language") || !strEq(joined, "alpha | beta | gamma") || !strEq(built, "built:OK") {
+        return 1;
+    }
+
+    io.printf("%s\n", formatted);
+    io.printf("bprintf (%u bytes): %s\n", written, stack_str);
+    io.printf("fprintf custom sink: %s\n", collector.buf);
+    io.printf("trimmed: %s\n", trimmed);
+    io.printf("joined:  %s\n", joined);
+    io.printf("builder: %s\n\n%s", built, rendered);
+    return 0;
+}

@@ -1,0 +1,639 @@
+// Files, directory traversal, memory-mapped I/O, and virtual filesystems.
+
+import std.io;
+import std.io.{Reader, Writer, Seeker, Closer, SeekFrom, Error, lastError, writeAll};
+import std.path;
+
+extern "C" {
+    func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
+    func lm_rt_fd_write(fd: i32, data: in [u8]) -> i64;
+    func lm_rt_fd_close(fd: i32) -> i32;
+    func lm_rt_fd_seek(fd: i32, off: i64, whence: i32) -> i64;
+    func lm_rt_fd_sync(fd: i32) -> i32;
+    func lm_rt_fd_truncate(fd: i32, size: u64) -> i32;
+    func lm_rt_fs_open(path: in [u8], mode: i32) -> i32;
+    func lm_rt_fs_stat(path: in [u8], follow: bool,
+                       out_size: inout u64, out_mode: inout u32, out_mtime: inout i64,
+                       out_is_file: inout bool, out_is_dir: inout bool, out_is_symlink: inout bool) -> i32;
+    func lm_rt_fs_fstat(fd: i32,
+                        out_size: inout u64, out_mode: inout u32, out_mtime: inout i64,
+                        out_is_file: inout bool, out_is_dir: inout bool) -> i32;
+    func lm_rt_fs_exists(path: in [u8]) -> bool;
+    func lm_rt_fs_mkdir(path: in [u8], mode: u32) -> i32;
+    func lm_rt_fs_remove(path: in [u8]) -> i32;
+    func lm_rt_fs_rename(old_p: in [u8], new_p: in [u8]) -> i32;
+    func lm_rt_fs_symlink(target: in [u8], link_p: in [u8]) -> i32;
+    func lm_rt_fs_readlink(path: in [u8], out: inout String) -> i32;
+    func lm_rt_fs_chmod(path: in [u8], mode: u32) -> i32;
+    func lm_rt_fs_readdir_nul(path: in [u8], out: inout String) -> i32;
+    func lm_rt_fs_mmap(fd: i32, len: usize, writable: bool) -> *inout u8;
+    func lm_rt_fs_munmap(ptr: *inout u8, len: usize) -> i32;
+    func lm_rt_fs_mktemp(prefix: in [u8], out_path: inout String) -> i32;
+}
+
+// Metadata describing a filesystem entry returned by `stat`, `statNoFollow`, or `fileStat`.
+pub struct FileStat {
+    // Size of the file in bytes.
+    pub size: u64,
+    // POSIX permission and file-type mode bits.
+    pub mode: u32,
+    // Last modification timestamp in Unix seconds.
+    pub mtime: i64,
+    // `true` if the entry is a regular file.
+    pub is_file: bool,
+    // `true` if the entry is a directory.
+    pub is_dir: bool,
+    // `true` if the entry is a symbolic link (only populated by `statNoFollow`).
+    pub is_symlink: bool,
+}
+
+// Owned OS file descriptor implementing `Reader`, `Writer`, `Seeker`, and `Closer`.
+// Automatically closes the descriptor on drop if still open.
+pub struct File {
+    fd: i32,
+}
+
+func drop(self: inout File) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// Opens an existing file at `p` in read-only mode.
+pub func open(p: in str) -> Result!(File, Error) {
+    let fd = unsafe(lm_rt_fs_open(p.bytes(), 0));
+    if fd < 0 { return Err(lastError()); }
+    return Ok(File { fd: fd });
+}
+
+// Creates a new file at `p` (or truncates an existing one) opened for writing.
+pub func create(p: in str) -> Result!(File, Error) {
+    let fd = unsafe(lm_rt_fs_open(p.bytes(), 1));
+    if fd < 0 { return Err(lastError()); }
+    return Ok(File { fd: fd });
+}
+
+// Opens or creates a file at `p` in append mode.
+pub func openAppend(p: in str) -> Result!(File, Error) {
+    let fd = unsafe(lm_rt_fs_open(p.bytes(), 2));
+    if fd < 0 { return Err(lastError()); }
+    return Ok(File { fd: fd });
+}
+
+// Reads up to `buf.len()` bytes from the file, returning `Err(Error.InvalidInput)` if already closed.
+pub func read(self: inout File, buf: inout [u8]) -> Result!(usize, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    let n = unsafe(lm_rt_fd_read(self.fd, buf));
+    if n < 0i64 { return Err(lastError()); }
+    return Ok(cast!(usize)(n));
+}
+
+// Writes up to `data.len()` bytes to the file, returning `Err(Error.InvalidInput)` if already closed.
+pub func write(self: inout File, data: in [u8]) -> Result!(usize, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    let n = unsafe(lm_rt_fd_write(self.fd, data));
+    if n < 0i64 { return Err(lastError()); }
+    return Ok(cast!(usize)(n));
+}
+
+// Repositions the file cursor according to `whence` and returns the resulting byte offset.
+pub func seek(self: inout File, whence: SeekFrom) -> Result!(u64, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    var off: i64 = 0i64;
+    var w: i32 = 0;
+    match whence {
+        SeekFrom.Start(o) => { off = cast!(i64)(o); w = 0; }
+        SeekFrom.Current(o) => { off = o; w = 1; }
+        SeekFrom.End(o) => { off = o; w = 2; }
+    }
+    let pos = unsafe(lm_rt_fd_seek(self.fd, off, w));
+    if pos < 0i64 { return Err(lastError()); }
+    return Ok(cast!(u64)(pos));
+}
+
+// Flushes modified file data and metadata to persistent storage (`fsync`).
+pub func sync(self: inout File) -> Result!(void, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    if unsafe(lm_rt_fd_sync(self.fd)) != 0 { return Err(lastError()); }
+    return Ok(());
+}
+
+// Resizes the open file to `size` bytes (`ftruncate`).
+pub func truncate(self: inout File, size: u64) -> Result!(void, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    if unsafe(lm_rt_fd_truncate(self.fd, size)) != 0 { return Err(lastError()); }
+    return Ok(());
+}
+
+// Queries metadata for the open file descriptor (`fstat`).
+pub func fileStat(self: in File) -> Result!(FileStat, Error) {
+    if self.fd < 0 { return Err(Error.InvalidInput); }
+    var sz: u64 = 0u64;
+    var md: u32 = 0u32;
+    var mt: i64 = 0i64;
+    var is_f = false;
+    var is_d = false;
+    if unsafe(lm_rt_fs_fstat(self.fd, sz, md, mt, is_f, is_d)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(FileStat { size: sz, mode: md, mtime: mt, is_file: is_f, is_dir: is_d, is_symlink: false });
+}
+
+// Closes the underlying file descriptor; idempotent if called more than once.
+pub func close(self: inout File) -> Result!(void, Error) {
+    if self.fd < 0 { return Ok(()); }
+    let rc = unsafe(lm_rt_fd_close(self.fd));
+    self.fd = -1;
+    if rc != 0 { return Err(lastError()); }
+    return Ok(());
+}
+
+impl Reader for File;
+impl Writer for File;
+impl Seeker for File;
+impl Closer for File;
+
+// --- Top-level filesystem functions ---
+
+// Returns `true` if a filesystem entry exists at `p`.
+pub func exists(p: in str) -> bool {
+    return unsafe(lm_rt_fs_exists(p.bytes()));
+}
+
+// Queries metadata for `p`, following symbolic links.
+pub func stat(p: in str) -> Result!(FileStat, Error) {
+    var sz: u64 = 0u64;
+    var md: u32 = 0u32;
+    var mt: i64 = 0i64;
+    var is_f = false;
+    var is_d = false;
+    var is_l = false;
+    if unsafe(lm_rt_fs_stat(p.bytes(), true, sz, md, mt, is_f, is_d, is_l)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(FileStat { size: sz, mode: md, mtime: mt, is_file: is_f, is_dir: is_d, is_symlink: is_l });
+}
+
+// Queries metadata for `p` without following a final symbolic link (`lstat`).
+pub func statNoFollow(p: in str) -> Result!(FileStat, Error) {
+    var sz: u64 = 0u64;
+    var md: u32 = 0u32;
+    var mt: i64 = 0i64;
+    var is_f = false;
+    var is_d = false;
+    var is_l = false;
+    if unsafe(lm_rt_fs_stat(p.bytes(), false, sz, md, mt, is_f, is_d, is_l)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(FileStat { size: sz, mode: md, mtime: mt, is_file: is_f, is_dir: is_d, is_symlink: is_l });
+}
+
+// Returns `true` if `p` exists and resolves to a regular file.
+pub func isFile(p: in str) -> bool {
+    match stat(p) {
+        Ok(st) => { return st.is_file; }
+        Err(_) => { return false; }
+    }
+}
+
+// Returns `true` if `p` exists and resolves to a directory.
+pub func isDir(p: in str) -> bool {
+    match stat(p) {
+        Ok(st) => { return st.is_dir; }
+        Err(_) => { return false; }
+    }
+}
+
+// Reads the entire contents of the file at `p` into a byte list.
+pub func readBytes(p: in str) -> Result!(List!(u8), Error) {
+    var f = open(p)?;
+    return io.readAll!(File)(f);
+}
+
+// Reads the entire file at `p` as a UTF-8 string, returning `Err(Error.InvalidInput)` on invalid UTF-8.
+pub func readToString(p: in str) -> Result!(String, Error) {
+    let bs = readBytes(p)?;
+    match String.fromUtf8(bs[0usize..bs.len()]) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(Error.InvalidInput); }
+    }
+}
+
+// Creates or truncates the file at `p` and writes all bytes of `data` to it.
+pub func writeBytes(p: in str, data: in [u8]) -> Result!(void, Error) {
+    var f = create(p)?;
+    writeAll!(File)(f, data)?;
+    return f.close();
+}
+
+// Creates or truncates the file at `p` and writes the UTF-8 string `content` to it.
+pub func writeFile(p: in str, content: in str) -> Result!(void, Error) {
+    return writeBytes(p, content.bytes());
+}
+
+// Creates a single directory at `p` with mode `0o755`.
+pub func mkdir(p: in str) -> Result!(void, Error) {
+    if unsafe(lm_rt_fs_mkdir(p.bytes(), 493u32)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(());
+}
+
+// Removes a file, symbolic link, or empty directory at `p`.
+pub func remove(p: in str) -> Result!(void, Error) {
+    if unsafe(lm_rt_fs_remove(p.bytes())) != 0 {
+        return Err(lastError());
+    }
+    return Ok(());
+}
+
+// Renames or moves a filesystem entry from `old_p` to `new_p`.
+pub func rename(old_p: in str, new_p: in str) -> Result!(void, Error) {
+    if unsafe(lm_rt_fs_rename(old_p.bytes(), new_p.bytes())) != 0 {
+        return Err(lastError());
+    }
+    return Ok(());
+}
+
+// Creates a symbolic link at `link_p` pointing to `target`.
+pub func symlink(target: in str, link_p: in str) -> Result!(void, Error) {
+    if unsafe(lm_rt_fs_symlink(target.bytes(), link_p.bytes())) != 0 {
+        return Err(lastError());
+    }
+    return Ok(());
+}
+
+// Reads the target path stored in the symbolic link at `p`.
+pub func readLink(p: in str) -> Result!(String, Error) {
+    var out = String.new();
+    if unsafe(lm_rt_fs_readlink(p.bytes(), out)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(out);
+}
+
+// Updates the POSIX permission mode bits of `p` to `mode`.
+pub func chmod(p: in str, mode: u32) -> Result!(void, Error) {
+    if unsafe(lm_rt_fs_chmod(p.bytes(), mode)) != 0 {
+        return Err(lastError());
+    }
+    return Ok(());
+}
+
+func splitNulBytes(s: in str, bs: in [u8], out: inout List!(String)) {
+    var start: usize = 0usize;
+    for i in 0usize..bs.len() {
+        if bs[i] == 0u8 {
+            if i > start {
+                out.push(String.from(s[start..i]));
+            }
+            start = i + 1usize;
+        }
+    }
+}
+
+// Lists the entry names directly inside directory `p` (excluding `.` and `..`).
+pub func readDir(p: in str) -> Result!(List!(String), Error) {
+    var raw = String.new();
+    if unsafe(lm_rt_fs_readdir_nul(p.bytes(), raw)) != 0 {
+        return Err(lastError());
+    }
+    var out = List.new!(String)();
+    splitNulBytes(raw, raw.bytes(), out);
+    return Ok(out);
+}
+
+func walkDirRec(dir: in str, out: inout List!(String)) -> Result!(void, Error) {
+    let entries = readDir(dir)?;
+    for i in 0usize..entries.len() {
+        var name = String.new();
+        entries.withRef(i, func(e: in String) { name = e.clone(); });
+        let full = path.join(dir, name);
+        out.push(full.clone());
+        match statNoFollow(full) {
+            Ok(st) => {
+                if st.is_dir && !st.is_symlink {
+                    walkDirRec(full, out)?;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return Ok(());
+}
+
+// Recursively walks `dir` without following symbolic links, returning all discovered entry paths.
+pub func walkDir(dir: in str) -> Result!(List!(String), Error) {
+    var out = List.new!(String)();
+    walkDirRec(dir, out)?;
+    return Ok(out);
+}
+
+func matchGlobBytes(pat: in [u8], text: in [u8]) -> bool {
+    var pi: usize = 0usize;
+    var ti: usize = 0usize;
+    var star_pi: isize = -1isize;
+    var star_ti: usize = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == 63u8 || pat[pi] == text[ti]) {
+            pi += 1usize;
+            ti += 1usize;
+        } else if pi < pat.len() && pat[pi] == 42u8 {
+            star_pi = cast!(isize)(pi);
+            star_ti = ti;
+            pi += 1usize;
+        } else if star_pi >= 0isize {
+            pi = cast!(usize)(star_pi) + 1usize;
+            star_ti += 1usize;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == 42u8 {
+        pi += 1usize;
+    }
+    return pi == pat.len();
+}
+
+// Matches `text` against a wildcard `pattern` supporting `*` (zero or more bytes) and `?` (any single byte).
+pub func matchGlob(pattern: in str, text: in str) -> bool {
+    return matchGlobBytes(pattern.bytes(), text.bytes());
+}
+
+// Recursively searches `dir` for entries whose file name or full path matches `pattern`.
+pub func glob(dir: in str, pattern: in str) -> Result!(List!(String), Error) {
+    let all = walkDir(dir)?;
+    var out = List.new!(String)();
+    for i in 0usize..all.len() {
+        var item = String.new();
+        all.withRef(i, func(s: in String) { item = s.clone(); });
+        let fname = path.fileName(item);
+        if matchGlob(pattern, fname) || matchGlob(pattern, item) {
+            out.push(item);
+        }
+    }
+    return Ok(out);
+}
+
+// --- Memory-mapped file ---
+
+// Owned memory-mapped view of a file that automatically unmaps on drop.
+pub struct MappedFile {
+    ptr: *inout u8,
+    size: usize,
+}
+
+func drop(self: inout MappedFile) {
+    if unsafe(cast!(usize)(self.ptr) != 0usize) && self.size > 0usize {
+        let _ = unsafe(lm_rt_fs_munmap(self.ptr, self.size));
+        self.ptr = unsafe(cast!(*inout u8)(0usize));
+        self.size = 0usize;
+    }
+}
+
+// Memory-maps the file at `p` in read-only mode.
+pub func mapReadOnly(p: in str) -> Result!(MappedFile, Error) {
+    let fd = unsafe(lm_rt_fs_open(p.bytes(), 0));
+    if fd < 0 { return Err(lastError()); }
+    var sz: u64 = 0u64;
+    var md: u32 = 0u32;
+    var mt: i64 = 0i64;
+    var is_f = false;
+    var is_d = false;
+    if unsafe(lm_rt_fs_fstat(fd, sz, md, mt, is_f, is_d)) != 0 {
+        let _ = unsafe(lm_rt_fd_close(fd));
+        return Err(lastError());
+    }
+    let n = cast!(usize)(sz);
+    var ptr = unsafe(cast!(*inout u8)(0usize));
+    if n > 0usize {
+        ptr = unsafe(lm_rt_fs_mmap(fd, n, false));
+        if unsafe(cast!(usize)(ptr) == 0usize) {
+            let _ = unsafe(lm_rt_fd_close(fd));
+            return Err(lastError());
+        }
+    }
+    let _ = unsafe(lm_rt_fd_close(fd));
+    return Ok(MappedFile { ptr: ptr, size: n });
+}
+
+// Memory-maps the file at `p` in read-write mode.
+pub func mapReadWrite(p: in str) -> Result!(MappedFile, Error) {
+    let fd = unsafe(lm_rt_fs_open(p.bytes(), 4));
+    if fd < 0 { return Err(lastError()); }
+    var sz: u64 = 0u64;
+    var md: u32 = 0u32;
+    var mt: i64 = 0i64;
+    var is_f = false;
+    var is_d = false;
+    if unsafe(lm_rt_fs_fstat(fd, sz, md, mt, is_f, is_d)) != 0 {
+        let _ = unsafe(lm_rt_fd_close(fd));
+        return Err(lastError());
+    }
+    let n = cast!(usize)(sz);
+    var ptr = unsafe(cast!(*inout u8)(0usize));
+    if n > 0usize {
+        ptr = unsafe(lm_rt_fs_mmap(fd, n, true));
+        if unsafe(cast!(usize)(ptr) == 0usize) {
+            let _ = unsafe(lm_rt_fd_close(fd));
+            return Err(lastError());
+        }
+    }
+    let _ = unsafe(lm_rt_fd_close(fd));
+    return Ok(MappedFile { ptr: ptr, size: n });
+}
+
+// Returns the length of the mapped region in bytes.
+pub func len(self: in MappedFile) -> usize {
+    return self.size;
+}
+
+// Borrows the mapped file contents as a byte slice and passes it to `f`.
+pub func withBytes(self: in MappedFile, f: inout func(in [u8])) {
+    if self.size == 0usize {
+        let empty: [0]u8 = [];
+        f(empty);
+        return;
+    }
+    let s = unsafe(__strFromRaw(cast!(*const u8)(self.ptr), self.size));
+    f(s.bytes());
+}
+
+// --- TempFile ---
+
+// Temporary file that is automatically closed and deleted on drop unless `persist` is called.
+pub struct TempFile {
+    // Open file handle for reading and writing the temporary file.
+    pub file: File,
+    // Filesystem path of the temporary file (updated to the destination path after `persist`).
+    pub path_str: String,
+    persisted: bool,
+}
+
+func drop(self: inout TempFile) {
+    let _ = self.file.close();
+    if !self.persisted && self.path_str.len() > 0usize {
+        let _ = remove(self.path_str);
+    }
+}
+
+// Creates a uniquely named temporary file using `prefix`.
+pub func tempFileCreate(prefix: in str) -> Result!(TempFile, Error) {
+    var out_p = String.new();
+    let fd = unsafe(lm_rt_fs_mktemp(prefix.bytes(), out_p));
+    if fd < 0 { return Err(lastError()); }
+    return Ok(TempFile {
+        file: File { fd: fd },
+        path_str: out_p,
+        persisted: false,
+    });
+}
+
+// Closes and atomically renames the temporary file to `dest`, preventing deletion on drop.
+pub func persist(self: inout TempFile, dest: in str) -> Result!(void, Error) {
+    let _ = self.file.close();
+    rename(self.path_str, dest)?;
+    self.persisted = true;
+    self.path_str = String.from(dest);
+    return Ok(());
+}
+
+// --- Filesystem interface, OsFs (confined root), and MemFs ---
+
+// Abstract text-file filesystem interface implemented by `OsFs` and `MemFs`.
+pub interface Filesystem {
+    // Reads the UTF-8 contents of the file at `rel_path`.
+    func readFile(self: in Self, rel_path: in str) -> Result!(String, Error);
+    // Creates or overwrites the file at `rel_path` with `content`.
+    func writeText(self: inout Self, rel_path: in str, content: in str) -> Result!(void, Error);
+    // Returns `true` if a file exists at `rel_path`.
+    func pathExists(self: in Self, rel_path: in str) -> bool;
+}
+
+// OS-backed `Filesystem` confined to a fixed root directory; rejects absolute paths, `..`, and symlinks.
+pub struct OsFs {
+    root: String,
+}
+
+// Creates a new `OsFs` rooted at the normalized path `root`.
+pub func osFsNew(root: in str) -> OsFs {
+    return OsFs { root: path.normalize(root) };
+}
+
+func strEqLocal(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func confinePath(root: in str, rel: in str) -> Result!(String, Error) {
+    if path.isAbsolute(rel) {
+        return Err(Error.InvalidInput);
+    }
+    let comps = path.splitComponents(rel);
+    var cur = String.from(root);
+    for i in 0usize..comps.len() {
+        var seg = String.new();
+        comps.withRef(i, func(s: in String) { seg = s.clone(); });
+        if strEqLocal(seg, "..") {
+            return Err(Error.InvalidInput);
+        }
+        if strEqLocal(seg, ".") || seg.len() == 0usize { continue; }
+        cur = path.join(cur, seg);
+        match statNoFollow(cur) {
+            Ok(st) => {
+                if st.is_symlink {
+                    return Err(Error.InvalidInput);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return Ok(cur);
+}
+
+// Reads the UTF-8 file at `rel_path` within the confined root, returning `Err(Error.InvalidInput)` on traversal attempts.
+pub func readFile(self: in OsFs, rel_path: in str) -> Result!(String, Error) {
+    let full = confinePath(self.root, rel_path)?;
+    return readToString(full);
+}
+
+// Writes `content` to `rel_path` within the confined root, returning `Err(Error.InvalidInput)` on traversal attempts.
+pub func writeText(self: inout OsFs, rel_path: in str, content: in str) -> Result!(void, Error) {
+    let full = confinePath(self.root, rel_path)?;
+    return writeFile(full, content);
+}
+
+// Returns `true` if `rel_path` stays within the confined root and exists on disk.
+pub func pathExists(self: in OsFs, rel_path: in str) -> bool {
+    match confinePath(self.root, rel_path) {
+        Ok(full) => { return exists(full); }
+        Err(_) => { return false; }
+    }
+}
+
+impl Filesystem for OsFs;
+
+struct MemFile {
+    path_str: String,
+    content: String,
+}
+
+// In-memory `Filesystem` implementation useful for testing without touching disk.
+pub struct MemFs {
+    files: List!(MemFile),
+}
+
+// Creates an empty in-memory `MemFs`.
+pub func memFsNew() -> MemFs {
+    return MemFs { files: List.new!(MemFile)() };
+}
+
+// Reads the UTF-8 contents stored at normalized `rel_path`, or returns `Err(Error.Other)` if absent.
+pub func readFile(self: in MemFs, rel_path: in str) -> Result!(String, Error) {
+    let norm = path.normalize(rel_path);
+    var found: Option!(String) = None;
+    for i in 0usize..self.files.len() {
+        self.files.withRef(i, func(mf: in MemFile) {
+            if found.isNone() && strEqLocal(mf.path_str, norm) {
+                found = Some(mf.content.clone());
+            }
+        });
+        if found.isSome() {
+            return Ok(found.orPanic("memfs hit"));
+        }
+    }
+    return Err(Error.Other(String.from("file not found")));
+}
+
+// Stores or overwrites `content` at normalized `rel_path` in memory.
+pub func writeText(self: inout MemFs, rel_path: in str, content: in str) -> Result!(void, Error) {
+    let norm = path.normalize(rel_path);
+    var updated = false;
+    for i in 0usize..self.files.len() {
+        self.files.with(i, func(mf: inout MemFile) {
+            if !updated && strEqLocal(mf.path_str, norm) {
+                mf.content = String.from(content);
+                updated = true;
+            }
+        });
+        if updated { return Ok(()); }
+    }
+    self.files.push(MemFile { path_str: norm, content: String.from(content) });
+    return Ok(());
+}
+
+// Returns `true` if a file exists at normalized `rel_path` in memory.
+pub func pathExists(self: in MemFs, rel_path: in str) -> bool {
+    let norm = path.normalize(rel_path);
+    var ok = false;
+    for i in 0usize..self.files.len() {
+        self.files.withRef(i, func(mf: in MemFile) {
+            if strEqLocal(mf.path_str, norm) { ok = true; }
+        });
+        if ok { return true; }
+    }
+    return false;
+}
+
+impl Filesystem for MemFs;

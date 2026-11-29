@@ -1,0 +1,150 @@
+import std.testing.assert;
+import std.encoding.binary;
+import std.encoding.hex;
+import std.encoding.base64;
+import std.encoding.base32;
+import std.encoding.asn1;
+import std.encoding.csv;
+import std.encoding.csv.{parseAll, writeRecord, toString};
+import std.encoding.toml;
+import std.encoding.toml.{getStr, getInt, getBool, getArray};
+import std.encoding.pem;
+import std.json;
+import std.json.{root, getStrField, getIntField, getBoolField, objectGet, arrayLen, arrayGet, asInt};
+import std.compress.deflate;
+import std.compress.gzip;
+import std.compress.zlib;
+import std.compress.lz4;
+import std.archive.tar;
+import std.archive.tar.{addDir, readAll};
+import std.archive.zip;
+import std.archive.zip.{find};
+
+@test
+func testBinaryHexBase64Base32Asn1() {
+    var buf: [16]u8 = [0u8; 16];
+    let _ = binary.writeU32Be(buf[0usize..4usize], 0x12345678u32);
+    assert.eqUsize(cast!(usize)(binary.readU32Be(buf[0usize..4usize]).orPanic("u32be")), 0x12345678usize, "u32be");
+    let _ = binary.writeF64Le(buf[0usize..8usize], 3.5);
+    assert.approxEq(binary.readF64Le(buf[0usize..8usize]).orPanic("f64le"), 3.5, 1e-12, "f64le");
+    let vn = binary.writeVarI64(buf, -12345i64).orPanic("varint");
+    let (vv, vn2) = binary.readVarI64(buf[0usize..vn]).orPanic("read varint");
+    assert.eqI64(vv, -12345i64, "zigzag varint");
+    assert.eqUsize(vn, vn2, "varint len");
+
+    // RFC 4648 test vectors
+    assert.eqStr(hex.encode("foobar".bytes()), "666f6f626172", "hex encode");
+    let hdec = hex.decode("666f6f626172").orPanic("hex decode");
+    assert.eqStr(String.fromUtf8(hdec).orPanic("u8"), "foobar", "hex decode");
+
+    assert.eqStr(base64.encodeStd("foobar".bytes()), "Zm9vYmFy", "b64 foobar");
+    assert.eqStr(base64.encodeStd("fooba".bytes()), "Zm9vYmE=", "b64 fooba");
+    assert.eqStr(base64.encodeRawUrl("foob".bytes()), "Zm9vYg", "b64 raw url");
+    let b64d = base64.decodeStd("Zm9vYmE=").orPanic("b64 dec");
+    assert.eqStr(String.fromUtf8(b64d).orPanic("u8"), "fooba", "b64 roundtrip");
+
+    assert.eqStr(base32.encodeStd("foobar".bytes()), "MZXW6YTBOI======", "b32 foobar");
+    let b32d = base32.decodeStd("MZXW6YTBOI======").orPanic("b32 dec");
+    assert.eqStr(String.fromUtf8(b32d).orPanic("u8"), "foobar", "b32 roundtrip");
+
+    // ASN.1 DER TLV + OID (1.2.840.113549.1.1.1 = RSA OID)
+    let oid_bytes: [9]u8 = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8];
+    var der = List.new!(u8)();
+    asn1.appendTlv(der, 0x06u8, oid_bytes);
+    let tlv = asn1.expectTlv(der, 0x06u8).orPanic("tlv");
+    let oid_str = asn1.decodeOid(der[tlv.value_start..(tlv.value_start + tlv.value_len)]).orPanic("oid");
+    assert.eqStr(oid_str, "1.2.840.113549.1.1.1", "ASN.1 OID decode");
+}
+
+@test
+func testCsvTomlPemJson() {
+    var cr = csv.readerNew("name,quote\n\"Alice\",\"hi, \"\"world\"\"\"\nBob,42\n");
+    let rows = cr.parseAll().orPanic("csv");
+    assert.eqUsize(rows.len(), 3usize, "csv rows");
+    assert.eqStr(rows[1usize][1usize], "hi, \"world\"", "csv escaped quote");
+
+    var cw = csv.writerNew();
+    cw.writeRecord(rows[1usize]);
+    assert.eqStr(cw.toString(), "Alice,\"hi, \"\"world\"\"\"\n", "csv writer");
+
+    let toml_src = "# comment\nname = \"lumen\"\n[build]\nopt = true\nlevel = 3\ntags = [\"fast\", \"safe\"]\n";
+    let tdoc = toml.parseDoc(toml_src).orPanic("toml");
+    assert.eqStr(tdoc.getStr("name").orPanic("name"), "lumen", "toml str");
+    assert.isTrue(tdoc.getBool("build.opt").orPanic("opt"), "toml bool");
+    assert.eqI64(tdoc.getInt("build.level").orPanic("lvl"), 3i64, "toml int");
+    let tags = tdoc.getArray("build.tags").orPanic("tags");
+    assert.eqUsize(tags.len(), 2usize, "toml array");
+    assert.eqStr(tags[1usize], "safe", "toml array[1]");
+
+    let pem_txt = pem.encode("PUBLIC KEY", "hello-der-bytes".bytes());
+    let blk = pem.decode(pem_txt).orPanic("pem");
+    assert.eqStr(blk.block_type, "PUBLIC KEY", "pem type");
+    assert.eqStr(String.fromUtf8(blk.bytes).orPanic("u8"), "hello-der-bytes", "pem payload");
+
+    let jsrc = "{\"name\":\"Lumen\",\"ver\":2,\"ok\":true,\"nums\":[10,20,30],\"esc\":\"a\\nb\\u0041\"}";
+    let jdoc = json.parse(jsrc).orPanic("json");
+    let r = jdoc.root();
+    assert.eqStr(jdoc.getStrField(r, "name").orPanic("jname"), "Lumen", "json str");
+    assert.eqI64(jdoc.getIntField(r, "ver").orPanic("jver"), 2i64, "json int");
+    assert.isTrue(jdoc.getBoolField(r, "ok").orPanic("jok"), "json bool");
+    assert.eqStr(jdoc.getStrField(r, "esc").orPanic("jesc"), "a\nbA", "json escapes");
+    let arr_id = jdoc.objectGet(r, "nums").orPanic("nums");
+    assert.eqUsize(jdoc.arrayLen(arr_id), 3usize, "json array len");
+    assert.eqI64(jdoc.asInt(jdoc.arrayGet(arr_id, 2usize).orPanic("a2")).orPanic("i2"), 30i64, "json arr[2]");
+    let back = json.stringify(jdoc);
+    let jdoc2 = json.parse(back).orPanic("json roundtrip");
+    assert.eqStr(jdoc2.getStrField(jdoc2.root(), "name").orPanic("n2"), "Lumen", "json roundtrip");
+}
+
+@test
+func testCompressionAndArchives() {
+    let payload = "the quick brown fox jumps over the lazy dog! the quick brown fox jumps over the lazy dog! repeated repeated repeated!";
+    // DEFLATE
+    let d_stored = deflate.compressStored(payload.bytes());
+    assert.eqStr(String.fromUtf8(deflate.decompress(d_stored).orPanic("inf stored")).orPanic("u8"), payload, "deflate stored");
+    let d_comp = deflate.compress(payload.bytes());
+    assert.isTrue(d_comp.len() < payload.len(), "deflate actually compresses");
+    assert.eqStr(String.fromUtf8(deflate.decompress(d_comp).orPanic("inf huff")).orPanic("u8"), payload, "deflate huffman");
+
+    // GZIP
+    let gz = gzip.compress(payload.bytes());
+    assert.eqStr(String.fromUtf8(gzip.decompress(gz).orPanic("gunzip")).orPanic("u8"), payload, "gzip roundtrip");
+
+    // ZLIB
+    let zl = zlib.compress(payload.bytes());
+    assert.eqStr(String.fromUtf8(zlib.decompress(zl).orPanic("unzlib")).orPanic("u8"), payload, "zlib roundtrip");
+
+    // LZ4 + output cap enforcement
+    let l4 = lz4.compress(payload.bytes());
+    assert.isTrue(l4.len() < payload.len(), "lz4 compresses");
+    assert.eqStr(String.fromUtf8(lz4.decompress(l4, 1024usize).orPanic("unlz4")).orPanic("u8"), payload, "lz4 roundtrip");
+    assert.isTrue(lz4.decompress(l4, 10usize).isErr(), "lz4 enforces maxOutputBytes");
+
+    // TAR + zip-slip / symlink traversal protection
+    assert.isTrue(tar.isSafePath("dir/file.txt"), "safe path");
+    assert.isFalse(tar.isSafePath("/etc/passwd"), "reject abs");
+    assert.isFalse(tar.isSafePath("a/../../etc/passwd"), "reject ..");
+    assert.isTrue(tar.isSafeLinkTarget("a/b/link", "../c.txt"), "safe relative symlink");
+    assert.isFalse(tar.isSafeLinkTarget("a/link", "../../escape"), "reject symlink escape");
+
+    var tw = tar.writerNew();
+    let _ = tw.addDir("sub", 493u32).orPanic("addDir");
+    let _ = tar.addFile(tw, "sub/hello.txt", payload.bytes(), 420u32).orPanic("addFile");
+    assert.isTrue(tar.addFile(tw, "../evil.txt", "bad".bytes(), 420u32).isErr(), "tar rejects zip-slip write");
+    let tar_bytes = tar.finish(tw);
+    var tr = tar.fromBytes(tar_bytes);
+    let entries = tr.readAll().orPanic("tar read");
+    assert.eqUsize(entries.len(), 2usize, "tar 2 entries");
+    assert.eqStr(entries[1usize].name, "sub/hello.txt", "tar name");
+    assert.eqStr(String.fromUtf8(entries[1usize].data).orPanic("u8"), payload, "tar data");
+
+    // ZIP (STORE + DEFLATE)
+    var zw = zip.writerNew();
+    let _ = zip.addFile(zw, "stored.txt", "abc".bytes(), false).orPanic("zip store");
+    let _ = zip.addFile(zw, "comp.txt", payload.bytes(), true).orPanic("zip deflate");
+    assert.isTrue(zip.addFile(zw, "../evil", "x".bytes(), false).isErr(), "zip rejects zip-slip");
+    let zip_bytes = zip.finish(zw);
+    let zr = zip.parse(zip_bytes).orPanic("zip parse");
+    let idx = zr.find("comp.txt").orPanic("zip find");
+    assert.eqStr(String.fromUtf8(zr.entries[idx].data).orPanic("u8"), payload, "zip deflate roundtrip");
+}

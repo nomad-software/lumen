@@ -1,0 +1,162 @@
+// 17_pipelines_and_ufcs.lm — D-style UFCS pipelines with std.iter and std.algorithm.
+//
+// Because Lumen resolves `x.f(y)` to `f(x, y)` whenever `f`'s first parameter is `self`
+// (UFCS) and monomorphizes generic iterators statically, you can compose lazy, zero-allocation
+// data pipelines directly from `std.iter` and `std.algorithm`.
+//
+// Run with:
+//   ./lumen run examples/17_pipelines_and_ufcs.lm
+
+import std.algorithm.iter.{filter, filterMap, fold, forEach, intersperse, map, scan, sumI64};
+import std.algorithm.mutate.{dedup, retain, reverse};
+import std.algorithm.search.{all, binarySearch, maxElement};
+import std.algorithm.sets.{intersection};
+import std.algorithm.sort.{ascending, isSorted};
+import std.ascii;
+import std.io;
+import std.iter;
+import std.iter.{collectString, intoIter, skipWhile, takeWhile};
+import std.parse;
+
+// Small reusable predicates and transforms for lazy pull iterators.
+func ltTen(x: in i64) -> bool {
+    return x < 10i64;
+}
+
+func leTwenty(x: in i64) -> bool {
+    return x <= 20i64;
+}
+
+func isEven(x: in i64) -> bool {
+    return x % 2i64 == 0i64;
+}
+
+func square(x: own i64) -> i64 {
+    return x * x;
+}
+
+func isLetter(c: in char) -> bool {
+    let code = cast!(u32)(c);
+    if code >= 128u32 {
+        return false;
+    }
+    return ascii.isAlpha(cast!(u8)(code));
+}
+
+func toLower(c: own char) -> char {
+    let b = cast!(u8)(cast!(u32)(c));
+    return cast!(char)(ascii.toLower(b));
+}
+
+func parsePositiveReading(raw: own String) -> Option!(i64) {
+    match parse.toI64(raw) {
+        Ok(v) => {
+            if v > 0i64 {
+                return Some(v);
+            }
+            return None;
+        }
+        Err(_) => {
+            return None;
+        }
+    }
+}
+
+func runningSum(acc: inout i64, x: own i64) -> Option!(i64) {
+    acc += x;
+    return Some(acc);
+}
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+func main() -> i32 {
+    // 1. Lazy numeric pipeline: range -> skipWhile -> takeWhile -> filter -> map -> sumI64.
+    //    No intermediate Lists are allocated; every stage is monomorphized into one loop.
+    let sum_of_squares = iter.range(1i64, 50i64)
+    .skipWhile(ltTen)
+    .takeWhile(leTwenty)
+    .filter(isEven)
+    .map(square)
+    .sumI64();
+
+    // 2. Character pipeline: strChars -> filter -> map -> intersperse -> collectString.
+    let slug = iter.strChars("Lumen 2026! UFCS")
+    .filter(isLetter)
+    .map(toLower)
+    .intersperse('-')
+    .collectString();
+
+    // 3. Owned collection pipeline: List -> intoIter -> filterMap -> scan -> fold.
+    var raw = List.new!(String)();
+    raw.push(String.from("12"));
+    raw.push(String.from("invalid"));
+    raw.push(String.from("-5"));
+    raw.push(String.from("18"));
+    raw.push(String.from("10"));
+
+    // Valid positive readings are [12, 18, 10]; running sums are [12, 30, 40].
+    let cumulative_total = raw
+    .intoIter()
+    .filterMap(parsePositiveReading)
+    .scan(0i64, runningSum)
+    .fold(0i64, func(acc: own i64, x: own i64) -> i64 {
+            return acc + x;
+    });
+
+    // 4. In-place slice/List algorithm chaining via UFCS (`mutate`, `sort`, `search`).
+    var samples = List.new!(i64)();
+    samples.push(25);
+    samples.push(-4);
+    samples.push(10);
+    samples.push(25);
+    samples.push(0);
+    samples.push(40);
+    samples.push(10);
+
+    samples.retain(func(x: in i64) -> bool {
+            return x > 0;
+    });
+    samples.ascending();
+    samples.dedup();
+
+    let sorted_ok = samples.isSorted();
+    let idx_25 = samples.binarySearch(25i64).orPanic("25 found");
+    let max_idx = samples.maxElement().orPanic("max element");
+    let all_positive = samples.all(func(x: in i64) -> bool {
+            return x > 0i64;
+    });
+    samples.reverse(); // Now descending: [40, 25, 10]
+
+    // 5. Lazy O(N) sorted set intersection piped into `forEach` and `sumI64`.
+    //    Multiples of 2 intersected with multiples of 3 in [0..30) => 0, 6, 12, 18, 24.
+    var mult6_count: usize = 0usize;
+    iter.rangeStep(0i64, 30i64, 2i64)
+    .intersection!(i64, iter.RangeIter, iter.RangeIter)(iter.rangeStep(0i64, 30i64, 3i64))
+    .forEach(func(v: own i64) {
+            let _ = v;
+            mult6_count += 1usize;
+    });
+
+    let mult6_sum = iter.rangeStep(0i64, 30i64, 2i64)
+    .intersection!(i64, iter.RangeIter, iter.RangeIter)(iter.rangeStep(0i64, 30i64, 3i64))
+    .sumI64();
+
+    if sum_of_squares != 1420i64 || !strEq(slug, "l-u-m-e-n-u-f-c-s") || cumulative_total != 82i64 {
+        return 1;
+    }
+    if !sorted_ok || !all_positive || idx_25 != 1usize || max_idx != 2usize || samples[0usize] != 40i64 {
+        return 2;
+    }
+    if mult6_count != 5usize || mult6_sum != 60i64 {
+        return 3;
+    }
+
+    io.printf("1. Numeric pipeline sum of even squares (10..=20): %d\n", sum_of_squares);
+    io.printf("2. Text pipeline slug: %s\n", slug);
+    io.printf("3. Sensor filterMap->scan->fold total: %d\n", cumulative_total);
+    io.printf("4. Cleaned samples (reversed): [%d, %d, %d] (25 was at sorted idx %u)\n", samples[0usize], samples[1usize], samples[2usize], idx_25);
+    io.printf("5. Lazy set intersection (multiples of 6 < 30): count=%u sum=%d\n", mult6_count, mult6_sum);
+    return 0;
+}

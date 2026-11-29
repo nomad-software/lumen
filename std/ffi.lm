@@ -1,0 +1,95 @@
+// Owned and borrowed null-terminated C strings.
+
+// Errors returned when converting between Lumen strings and C null-terminated strings.
+pub enum Error {
+    // Input string contained an interior NUL (`0x00`) byte.
+    InteriorNul,
+    // C string bytes did not form valid UTF-8.
+    InvalidUtf8,
+}
+
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+}
+
+// Owned, heap-allocated, NUL-terminated C string guaranteed to contain no interior NUL bytes.
+pub struct CString {
+    bytes: List!(u8),
+}
+
+func cstringFromBytes(bs: in [u8]) -> Result!(CString, Error) {
+    var out = List.withCap!(u8)(bs.len() + 1usize);
+    for i in 0usize..bs.len() {
+        if bs[i] == 0u8 {
+            return Err(Error.InteriorNul);
+        }
+        out.push(bs[i]);
+    }
+    out.push(0u8);
+    return Ok(CString { bytes: out });
+}
+
+// Creates a NUL-terminated `CString` from `s`.
+// Returns `Err(Error.InteriorNul)` if `s` contains any `0x00` byte.
+pub func cstringNew(s: in str) -> Result!(CString, Error) {
+    return cstringFromBytes(s.bytes());
+}
+
+// Returns a raw pointer to the underlying NUL-terminated byte buffer.
+// The pointer remains valid only while `self` is alive and unmodified.
+pub func asPtr(self: in CString) -> *const u8 {
+    return unsafe(__slicePtr!(u8)(self.bytes));
+}
+
+// Returns the byte length of the string excluding the trailing NUL terminator.
+pub func len(self: in CString) -> usize {
+    if self.bytes.len() == 0usize { return 0usize; }
+    return self.bytes.len() - 1usize;
+}
+
+// Converts the contents of this `CString` (excluding the trailing NUL) into an owned UTF-8 `String`.
+// Returns `Err(Error.InvalidUtf8)` if the bytes are not valid UTF-8.
+pub func toString(self: in CString) -> Result!(String, Error) {
+    let n = self.len();
+    match String.fromUtf8(self.bytes[0usize..n]) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(Error.InvalidUtf8); }
+    }
+}
+
+// Non-owning wrapper around a raw C `const char*` NUL-terminated string pointer.
+pub struct CStr {
+    raw: *const u8,
+}
+
+// Wraps a raw pointer to a NUL-terminated C string (or null pointer) as a `CStr`.
+// Caller must ensure non-null pointers remain valid and NUL-terminated for the lifetime of the `CStr`.
+pub func cstrFromPtr(p: *const u8) -> CStr {
+    return CStr { raw: p };
+}
+
+// Returns the underlying raw pointer held by this `CStr`.
+pub func asPtr(self: CStr) -> *const u8 {
+    return self.raw;
+}
+
+// Returns the byte length of the C string via `strlen`, or `0` if the pointer is null.
+pub func len(self: CStr) -> usize {
+    if unsafe(cast!(usize)(self.raw) == 0usize) { return 0usize; }
+    return unsafe(strlen(self.raw));
+}
+
+// Copies the NUL-terminated C string into an owned UTF-8 `String` (empty string if null).
+// Returns `Err(Error.InvalidUtf8)` if the bytes are not valid UTF-8.
+pub func toString(self: CStr) -> Result!(String, Error) {
+    let n = self.len();
+    var buf = List.withCap!(u8)(n);
+    for i in 0usize..n {
+        let b = unsafe(*(self.raw.offset(cast!(isize)(i))));
+        buf.push(b);
+    }
+    match String.fromUtf8(buf[0usize..n]) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(Error.InvalidUtf8); }
+    }
+}

@@ -1,0 +1,12 @@
+// EXPECT_ERROR: satisfy bound
+interface Tag {
+    func tag(self: in Self) -> i32;
+}
+struct Box!(T) { v: T }
+func tag(self: in Box!(i32)) -> i32 { return self.v; }
+impl Tag for Box!(i32);
+func needTag!(T: Tag)(x: in T) -> i32 { return x.tag(); }
+func main() {
+    let b = Box!(f64) { v: 1.0 };
+    let _ = needTag(b);
+}

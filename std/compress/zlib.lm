@@ -1,0 +1,58 @@
+// RFC 1950 ZLIB compression and decompression with Adler-32 checksum verification.
+
+import std.compress.deflate;
+import std.compress.deflate.{Inflated};
+import std.encoding.binary;
+import std.hash;
+import std.hash.{write, finish};
+
+// Errors returned by ZLIB decompression.
+pub enum Error {
+    InvalidHeader,         // Input is shorter than 6 bytes, CM != 8, or `(CMF*256 + FLG) % 31 != 0`.
+    UnsupportedPresetDict, // ZLIB header set the `FDICT` flag requiring an external preset dictionary.
+    CorruptStream,         // Underlying DEFLATE payload failed to decompress.
+    ChecksumMismatch,      // Decompressed data Adler-32 does not match the big-endian 4-byte trailer.
+}
+
+func adler32Sum(bs: in [u8]) -> u32 {
+    var a = hash.adler32New();
+    a.write(bs);
+    return a.finish();
+}
+
+// Compresses `src` into an RFC 1950 ZLIB stream (`0x78 0x9C` header, DEFLATE body, big-endian Adler-32 trailer).
+pub func compress(src: in [u8]) -> List!(u8) {
+    let body = deflate.compress(src);
+    var out = List.withCap!(u8)(2usize + body.len() + 4usize);
+    out.push(0x78u8); // CMF: CM=8, CINFO=7 (32K window)
+    out.push(0x9Cu8); // FLG: FLEVEL=2, FCHECK so (0x789C % 31 == 0)
+    for i in 0usize..body.len() { out.push(body[i]); }
+    let sum = adler32Sum(src);
+    var tr: [4]u8 = [0u8; 4];
+    let _ = binary.writeU32Be(tr, sum);
+    for i in 0usize..4usize { out.push(tr[i]); }
+    return out;
+}
+
+// Decompresses an RFC 1950 ZLIB stream `src`, validating header FCHECK and trailing Adler-32 checksum.
+pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
+    if src.len() < 6usize { return Err(Error.InvalidHeader); }
+    let cmf = src[0usize];
+    let flg = src[1usize];
+    if (cmf & 0x0Fu8) != 8u8 { return Err(Error.InvalidHeader); }
+    let hdr_u16 = (cast!(u16)(cmf) << 8u16) | cast!(u16)(flg);
+    if (hdr_u16 % 31u16) != 0u16 { return Err(Error.InvalidHeader); }
+    if (flg & 0x20u8) != 0u8 { return Err(Error.UnsupportedPresetDict); }
+    var inf_data = List.new!(u8)();
+    match deflate.decompressPrefix(src[2usize..(src.len() - 4usize)]) {
+        Ok(x) => {
+            let Inflated { data, consumed: _ } = x;
+            inf_data = data;
+        }
+        Err(_) => { return Err(Error.CorruptStream); }
+    }
+    let expect_sum = binary.readU32Be(src[(src.len() - 4usize)..src.len()]).orPanic("adler");
+    let actual_sum = adler32Sum(inf_data);
+    if actual_sum != expect_sum { return Err(Error.ChecksumMismatch); }
+    return Ok(inf_data);
+}

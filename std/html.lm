@@ -1,0 +1,127 @@
+// HTML entity escaping and unescaping for text content and attribute values.
+
+import std.utf8;
+
+func appendBytes(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() { dst.push(bs[i]); }
+}
+
+func escapeBytes(bs: in [u8]) -> String {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 38u8 { appendBytes(out, "&amp;".bytes()); }
+        else if b == 60u8 { appendBytes(out, "&lt;".bytes()); }
+        else if b == 62u8 { appendBytes(out, "&gt;".bytes()); }
+        else if b == 34u8 { appendBytes(out, "&quot;".bytes()); }
+        else if b == 39u8 { appendBytes(out, "&#39;".bytes()); }
+        else { out.push(b); }
+    }
+    return String.fromUtf8(out).orPanic("valid utf8");
+}
+
+// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) into their entity forms
+// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`), preserving all other UTF-8 bytes verbatim.
+pub func escape(s: in str) -> String {
+    return escapeBytes(s.bytes());
+}
+
+func sliceEqStr(bs: in [u8], s: in [u8]) -> bool {
+    if bs.len() != s.len() { return false; }
+    for i in 0usize..bs.len() {
+        if bs[i] != s[i] { return false; }
+    }
+    return true;
+}
+
+func parseHexU32(bs: in [u8]) -> Option!(u32) {
+    if bs.len() == 0usize || bs.len() > 6usize { return None; }
+    var acc: u32 = 0u32;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        var d: u32 = 0u32;
+        if b >= 48u8 && b <= 57u8 { d = cast!(u32)(b - 48u8); }
+        else if b >= 65u8 && b <= 70u8 { d = cast!(u32)(b - 65u8 + 10u8); }
+        else if b >= 97u8 && b <= 102u8 { d = cast!(u32)(b - 97u8 + 10u8); }
+        else { return None; }
+        acc = acc * 16u32 + d;
+    }
+    return Some(acc);
+}
+
+func parseDecU32(bs: in [u8]) -> Option!(u32) {
+    if bs.len() == 0usize || bs.len() > 7usize { return None; }
+    var acc: u32 = 0u32;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b < 48u8 || b > 57u8 { return None; }
+        acc = acc * 10u32 + cast!(u32)(b - 48u8);
+    }
+    return Some(acc);
+}
+
+func decodeEntity(ent: in [u8], out: inout List!(u8)) -> bool {
+    if sliceEqStr(ent, "amp".bytes()) { out.push(38u8); return true; }
+    if sliceEqStr(ent, "lt".bytes()) { out.push(60u8); return true; }
+    if sliceEqStr(ent, "gt".bytes()) { out.push(62u8); return true; }
+    if sliceEqStr(ent, "quot".bytes()) { out.push(34u8); return true; }
+    if sliceEqStr(ent, "apos".bytes()) { out.push(39u8); return true; }
+    if sliceEqStr(ent, "nbsp".bytes()) {
+        var b: [4]u8 = [0u8; 4];
+        let n = utf8.encodeChar(char.fromU32(0xA0u32).orPanic("nbsp"), b);
+        for k in 0usize..n { out.push(b[k]); }
+        return true;
+    }
+    if ent.len() >= 2usize && ent[0usize] == 35u8 { // '#'
+        var cp_opt: Option!(u32) = None;
+        if ent.len() >= 3usize && (ent[1usize] == 120u8 || ent[1usize] == 88u8) {
+            cp_opt = parseHexU32(ent[2usize..ent.len()]);
+        } else {
+            cp_opt = parseDecU32(ent[1usize..ent.len()]);
+        }
+        match cp_opt {
+            Some(cp) => {
+                match char.fromU32(cp) {
+                    Some(ch) => {
+                        var b: [4]u8 = [0u8; 4];
+                        let n = utf8.encodeChar(ch, b);
+                        for k in 0usize..n { out.push(b[k]); }
+                        return true;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return false;
+}
+
+func unescapeBytes(bs: in [u8]) -> String {
+    var out = List.withCap!(u8)(bs.len());
+    var i: usize = 0usize;
+    while i < bs.len() {
+        if bs[i] == 38u8 { // '&'
+            var semi = i + 1usize;
+            while semi < bs.len() && semi < i + 12usize && bs[semi] != 59u8 {
+                semi += 1usize;
+            }
+            if semi < bs.len() && bs[semi] == 59u8 {
+                if decodeEntity(bs[(i + 1usize)..semi], out) {
+                    i = semi + 1usize;
+                    continue;
+                }
+            }
+        }
+        out.push(bs[i]);
+        i += 1usize;
+    }
+    return String.fromUtf8(out).orPanic("valid utf8");
+}
+
+// Decodes named HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`) and
+// decimal (`&#DDD;`) or hexadecimal (`&#xHHH;` / `&#XHHH;`) numeric character references.
+// Unknown, malformed, out-of-range, or unterminated entities are preserved verbatim.
+pub func unescape(s: in str) -> String {
+    return unescapeBytes(s.bytes());
+}

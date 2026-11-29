@@ -1,0 +1,195 @@
+// Exhaustive unit tests for std.net.url.
+
+import std.testing.assert;
+
+@test
+func test_parse_full_url_and_format_roundtrip() {
+    let u = assert.isOk(parse("HTTPS://example.com:8443/api/v1/items?page=2&sort=asc#top"), "parse full URL");
+    assert.eqStr(u.scheme, "https", "scheme lowercased");
+    assert.eqStr(u.host, "example.com", "host");
+    assert.eqStr(u.port, "8443", "port");
+    assert.eqStr(u.path, "/api/v1/items", "path");
+    assert.eqStr(u.query, "page=2&sort=asc", "query");
+    assert.eqStr(u.fragment, "top", "fragment");
+
+    assert.eqStr(u.format(), "https://example.com:8443/api/v1/items?page=2&sort=asc#top", "format round-trip");
+}
+
+@test
+func test_parse_host_without_port_or_path() {
+    let u = assert.isOk(parse("http://example.org"), "host only");
+    assert.eqStr(u.scheme, "http", "scheme");
+    assert.eqStr(u.host, "example.org", "host");
+    assert.eqStr(u.port, "", "empty port");
+    assert.eqStr(u.path, "", "empty path");
+    assert.eqStr(u.query, "", "empty query");
+    assert.eqStr(u.fragment, "", "empty fragment");
+    assert.eqStr(u.format(), "http://example.org", "format host only");
+
+    let u2 = assert.isOk(parse("ws://localhost:9000?token=abc#s"), "query without slash");
+    assert.eqStr(u2.scheme, "ws", "ws scheme");
+    assert.eqStr(u2.host, "localhost", "localhost");
+    assert.eqStr(u2.port, "9000", "port 9000");
+    assert.eqStr(u2.path, "", "no path");
+    assert.eqStr(u2.query, "token=abc", "query");
+    assert.eqStr(u2.fragment, "s", "fragment");
+    assert.eqStr(u2.format(), "ws://localhost:9000?token=abc#s", "format without slash");
+}
+
+@test
+func test_parse_ipv6_host_literals() {
+    let u1 = assert.isOk(parse("http://[::1]:8080/health"), "IPv6 with port");
+    assert.eqStr(u1.scheme, "http", "scheme");
+    assert.eqStr(u1.host, "[::1]", "IPv6 host");
+    assert.eqStr(u1.port, "8080", "IPv6 port");
+    assert.eqStr(u1.path, "/health", "IPv6 path");
+    assert.eqStr(u1.format(), "http://[::1]:8080/health", "IPv6 format round-trip");
+
+    let u2 = assert.isOk(parse("http://[2001:db8::1]/index.html"), "IPv6 without port");
+    assert.eqStr(u2.host, "[2001:db8::1]", "IPv6 host no port");
+    assert.eqStr(u2.port, "", "no port");
+    assert.eqStr(u2.path, "/index.html", "path");
+    assert.eqStr(u2.format(), "http://[2001:db8::1]/index.html", "IPv6 no-port round-trip");
+
+    let u3 = assert.isOk(parse("http://[::1]"), "IPv6 bare");
+    assert.eqStr(u3.host, "[::1]", "bare IPv6");
+    assert.eqStr(u3.port, "", "bare port");
+    assert.eqStr(u3.path, "", "bare path");
+
+    // Unclosed IPv6 literal returns Err
+    let err = assert.isErr(parse("http://[::1:8080/foo"), "unclosed IPv6");
+    assert.contains(err, "unclosed IPv6", "unclosed IPv6 message");
+}
+
+@test
+func test_parse_relative_urls_and_fragment_question_mark() {
+    let r1 = assert.isOk(parse("/a/b/c?x=1#frag?y=2"), "relative with query & ? in fragment");
+    assert.eqStr(r1.scheme, "", "empty scheme");
+    assert.eqStr(r1.host, "", "empty host");
+    assert.eqStr(r1.path, "/a/b/c", "path");
+    assert.eqStr(r1.query, "x=1", "query before #");
+    assert.eqStr(r1.fragment, "frag?y=2", "fragment keeps ?");
+    assert.eqStr(r1.format(), "/a/b/c?x=1#frag?y=2", "relative round-trip");
+
+    let r2 = assert.isOk(parse(""), "empty URL");
+    assert.eqStr(r2.scheme, "", "empty scheme");
+    assert.eqStr(r2.path, "", "empty path");
+    assert.eqStr(r2.format(), "", "empty format");
+
+    let r3 = assert.isOk(parse("#only-frag"), "fragment-only");
+    assert.eqStr(r3.path, "", "no path");
+    assert.eqStr(r3.fragment, "only-frag", "fragment");
+    assert.eqStr(r3.format(), "#only-frag", "format fragment-only");
+}
+
+@test
+func test_encode_and_decode_query_roundtrip() {
+    // Unreserved characters remain unchanged
+    let unres = "AZaz09-._~";
+    assert.eqStr(encodeQuery(unres), unres, "unreserved unchanged");
+    assert.eqStr(assert.isOk(decodeQuery(unres), "decode unreserved"), unres, "decode unreserved");
+
+    // Space -> '+', special bytes -> %XX uppercase
+    assert.eqStr(encodeQuery("hello world!"), "hello+world%21", "space and !");
+    assert.eqStr(encodeQuery("a+b=c&d/e?f#g%h"), "a%2Bb%3Dc%26d%2Fe%3Ff%23g%25h", "reserved chars");
+    assert.eqStr(encodeQuery(""), "", "empty string");
+
+    // Multi-byte UTF-8 round-trip
+    let utf8_in = "café 🚀 日本語";
+    let enc = encodeQuery(utf8_in);
+    assert.eqStr(enc, "caf%C3%A9+%F0%9F%9A%80+%E6%97%A5%E6%9C%AC%E8%AA%9E", "UTF-8 percent encoding");
+    let dec = assert.isOk(decodeQuery(enc), "decode UTF-8");
+    assert.eqStr(dec, utf8_in, "UTF-8 round-trip");
+
+    // Lowercase hex digits accepted by decodeQuery
+    assert.eqStr(assert.isOk(decodeQuery("caf%c3%a9+100%25"), "decode lowercase hex"), "café 100%", "lowercase hex");
+}
+
+@test
+func test_decode_query_errors() {
+    let e1 = assert.isErr(decodeQuery("abc%"), "trailing %");
+    assert.contains(e1, "truncated", "trailing % error");
+
+    let e2 = assert.isErr(decodeQuery("abc%2"), "single hex digit");
+    assert.contains(e2, "truncated", "single hex digit error");
+
+    let e3 = assert.isErr(decodeQuery("abc%ZZ"), "invalid hex high/low");
+    assert.contains(e3, "invalid hex", "%ZZ error");
+
+    let e4 = assert.isErr(decodeQuery("abc%2G"), "invalid hex low nibble");
+    assert.contains(e4, "invalid hex", "%2G error");
+
+    let e5 = assert.isErr(decodeQuery("%FF%FE"), "invalid UTF-8 bytes");
+    assert.contains(e5, "utf8", "invalid UTF-8 error");
+}
+
+@test
+func test_parse_query_pairs_and_errors() {
+    let empty = assert.isOk(parseQuery(""), "empty query");
+    assert.eqUsize(empty.len(), 0usize, "0 pairs for empty");
+
+    let pairs = assert.isOk(parseQuery("a=1&b=hello+world&flag&&eq=x=y&empty=&k%201=%C3%A9"), "complex query");
+    assert.eqUsize(pairs.len(), 6usize, "6 pairs (empty segment skipped)");
+
+    pairs.withRef(0usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "a", "p0 key");
+        assert.eqStr(p.value, "1", "p0 val");
+    });
+    pairs.withRef(1usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "b", "p1 key");
+        assert.eqStr(p.value, "hello world", "p1 val");
+    });
+    pairs.withRef(2usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "flag", "p2 key");
+        assert.eqStr(p.value, "", "p2 empty val");
+    });
+    pairs.withRef(3usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "eq", "p3 key");
+        assert.eqStr(p.value, "x=y", "p3 val keeps =");
+    });
+    pairs.withRef(4usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "empty", "p4 key");
+        assert.eqStr(p.value, "", "p4 empty val");
+    });
+    pairs.withRef(5usize, func(p: in QueryPair) {
+        assert.eqStr(p.key, "k 1", "p5 decoded key");
+        assert.eqStr(p.value, "é", "p5 decoded val");
+    });
+
+    // Invalid escapes propagate Err
+    let _ = assert.isErr(parseQuery("good=1&bad=%ZZ"), "invalid value escape");
+    let _ = assert.isErr(parseQuery("bad%2=1"), "invalid key escape");
+}
+
+@test
+func test_resolve_relative_and_absolute() {
+    let base = assert.isOk(parse("https://example.com:8443/docs/guide/intro.html?lang=en#s1"), "parse base");
+
+    // Absolute reference replaces everything
+    let r_abs = assert.isOk(resolve(base, "http://other.org/x"), "resolve absolute");
+    assert.eqStr(r_abs.format(), "http://other.org/x", "absolute override");
+
+    // Root-relative path
+    let r_root = assert.isOk(resolve(base, "/api/v2?k=v#h"), "resolve root-relative");
+    assert.eqStr(r_root.format(), "https://example.com:8443/api/v2?k=v#h", "root-relative");
+
+    // Sibling relative path
+    let r_sib = assert.isOk(resolve(base, "next.html"), "resolve sibling");
+    assert.eqStr(r_sib.format(), "https://example.com:8443/docs/guide/next.html", "sibling path");
+
+    // Query-only reference keeps base path, replaces query
+    let r_q = assert.isOk(resolve(base, "?lang=fr"), "resolve query-only");
+    assert.eqStr(r_q.format(), "https://example.com:8443/docs/guide/intro.html?lang=fr", "query-only");
+
+    // Fragment-only reference keeps base path and query
+    let r_f = assert.isOk(resolve(base, "#section2"), "resolve fragment-only");
+    assert.eqStr(r_f.format(), "https://example.com:8443/docs/guide/intro.html?lang=en#section2", "fragment-only");
+
+    // Base with no slash in path
+    let base_noslash = assert.isOk(parse("http://example.com"), "base without slash");
+    let r_ns = assert.isOk(resolve(base_noslash, "page.html"), "resolve against empty path");
+    assert.eqStr(r_ns.format(), "http://example.com/page.html", "prepends slash");
+
+    // Invalid relative URL propagates error
+    let _ = assert.isErr(resolve(base, "http://[::1/bad"), "resolve invalid ref");
+}

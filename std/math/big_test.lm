@@ -1,0 +1,225 @@
+// Unit tests for std.math.big (BigInt construction, arithmetic, shifts, divRem, modPow, gcd, decimal parsing/formatting).
+
+import std.cmp.{Ordering, isLess, isEqual, isGreater};
+import std.testing.assert;
+
+@test
+func test_constructors_predicates_and_sign_ops() {
+    let z = zero();
+    assert.isTrue(z.isZero(), "zero isZero");
+    assert.isFalse(z.isNeg(), "zero not neg");
+    assert.eqUsize(z.bitWidth(), 0usize, "zero bitWidth 0");
+    assert.eqStr(z.toStr(), "0", "zero toStr");
+
+    let nz = z.neg();
+    assert.isTrue(nz.isZero(), "-0 isZero");
+    assert.isFalse(nz.isNeg(), "-0 canonical not neg");
+
+    let u_max = fromU64(18446744073709551615u64);
+    assert.eqUsize(u_max.bitWidth(), 64usize, "u64 max bitWidth");
+    assert.eqStr(u_max.toStr(), "18446744073709551615", "u64 max toStr");
+
+    let i_min = fromI64(-9223372036854775807i64 - 1i64);
+    assert.isTrue(i_min.isNeg(), "i64 min isNeg");
+    assert.eqUsize(i_min.bitWidth(), 64usize, "i64 min bitWidth");
+    assert.eqStr(i_min.toStr(), "-9223372036854775808", "i64 min toStr");
+
+    let i_max = fromI64(9223372036854775807i64);
+    assert.isFalse(i_max.isNeg(), "i64 max not neg");
+    assert.eqUsize(i_max.bitWidth(), 63usize, "i64 max bitWidth");
+    assert.eqStr(i_max.toStr(), "9223372036854775807", "i64 max toStr");
+
+    let p = fromI64(-42i64);
+    let p_abs = p.abs();
+    let p_neg = p.neg();
+    let p_clone = p.clone();
+    assert.eqStr(p_abs.toStr(), "42", "abs(-42)");
+    assert.eqStr(p_neg.toStr(), "42", "neg(-42)");
+    assert.eqStr(p_clone.toStr(), "-42", "clone(-42)");
+    assert.eqUsize(fromU64(1u64).bitWidth(), 1usize, "bitWidth(1)");
+    assert.eqUsize(fromU64(255u64).bitWidth(), 8usize, "bitWidth(255)");
+    assert.eqUsize(fromU64(256u64).bitWidth(), 9usize, "bitWidth(256)");
+}
+
+@test
+func test_cmp_and_add_sub_multi_limb() {
+    let n10 = fromI64(-10i64);
+    let n5 = fromI64(-5i64);
+    let z = zero();
+    let p5 = fromI64(5i64);
+    let p10 = fromI64(10i64);
+
+    assert.isTrue(z.cmp(z).isEqual(), "0 == 0");
+    assert.isTrue(n10.cmp(n5).isLess(), "-10 < -5");
+    assert.isTrue(n5.cmp(n10).isGreater(), "-5 > -10");
+    assert.isTrue(n5.cmp(z).isLess(), "-5 < 0");
+    assert.isTrue(z.cmp(n5).isGreater(), "0 > -5");
+    assert.isTrue(n5.cmp(p5).isLess(), "-5 < 5");
+    assert.isTrue(p10.cmp(p5).isGreater(), "10 > 5");
+
+    // Sign combinations in add/sub
+    assert.eqStr(n10.add(p10).toStr(), "0", "-10 + 10 == 0");
+    assert.isFalse(n10.add(p10).isNeg(), "-10 + 10 not negative");
+    assert.eqStr(n10.add(p5).toStr(), "-5", "-10 + 5 == -5");
+    assert.eqStr(p10.add(n5).toStr(), "5", "10 + -5 == 5");
+    assert.eqStr(n10.add(n5).toStr(), "-15", "-10 + -5 == -15");
+    assert.eqStr(p5.sub(p10).toStr(), "-5", "5 - 10 == -5");
+    assert.eqStr(n5.sub(n10).toStr(), "5", "-5 - -10 == 5");
+
+    // Multi-limb carry/borrow across 128 bits: (2^128 - 1) + 1 = 2^128
+    let two128 = fromU64(1u64).shiftLeft(128usize);
+    let one = fromU64(1u64);
+    let max128 = two128.sub(one);
+    assert.eqUsize(max128.bitWidth(), 128usize, "2^128 - 1 has 128 bits");
+    assert.eqStr(max128.toStr(), "340282366920938463463374607431768211455", "2^128 - 1 decimal");
+    let back = max128.add(one);
+    assert.isTrue(back.cmp(two128).isEqual(), "(2^128 - 1) + 1 == 2^128");
+    assert.eqUsize(back.bitWidth(), 129usize, "2^128 has 129 bits");
+}
+
+@test
+func test_mul_and_shifts() {
+    let z = zero();
+    let a = assert.isSome(fromStr("123456789012345678901234567890"), "parse a");
+    let b = assert.isSome(fromStr("-987654321098765432109876543210"), "parse b");
+
+    assert.isTrue(a.mul(z).isZero(), "a * 0 == 0");
+    assert.isTrue(z.mul(b).isZero(), "0 * b == 0");
+
+    let prod = a.mul(b);
+    assert.eqStr(prod.toStr(), "-121932631137021795226185032733622923332237463801111263526900", "large signed mul");
+
+    // Negative * negative = positive
+    let neg_prod = b.mul(b);
+    assert.isFalse(neg_prod.isNeg(), "(-b)*(-b) positive");
+
+    // (2^64 - 1)^2 = 2^128 - 2^65 + 1
+    let m64 = fromU64(18446744073709551615u64);
+    assert.eqStr(m64.mul(m64).toStr(), "340282366920938463426481119284349108225", "(2^64 - 1)^2");
+
+    // Shifts: 0, sub-word, exact word (32), multi-word + bit (67), huge right shift to zero
+    let x = fromI64(-0x12345678i64);
+    assert.isTrue(x.shiftLeft(0usize).cmp(x).isEqual(), "shl 0");
+    assert.isTrue(x.shiftRight(0usize).cmp(x).isEqual(), "shr 0");
+    assert.isTrue(z.shiftLeft(100usize).isZero(), "0 << 100 == 0");
+    assert.isTrue(z.shiftRight(100usize).isZero(), "0 >> 100 == 0");
+
+    let shl = x.shiftLeft(67usize);
+    assert.isTrue(shl.isNeg(), "shl preserves sign");
+    let round = shl.shiftRight(67usize);
+    assert.isTrue(round.cmp(x).isEqual(), "shl then shr roundtrip");
+
+    let shl32 = fromU64(1u64).shiftLeft(32usize);
+    assert.eqStr(shl32.toStr(), "4294967296", "1 << 32");
+    assert.eqStr(shl32.shiftRight(32usize).toStr(), "1", "(1 << 32) >> 32");
+
+    let wiped = x.shiftRight(1000usize);
+    assert.isTrue(wiped.isZero(), "shiftRight past width -> 0");
+    assert.isFalse(wiped.isNeg(), "shiftRight to 0 is non-negative");
+}
+
+@test
+func test_div_rem_all_sign_combinations_and_large() {
+    let z = zero();
+    let p7 = fromI64(7i64);
+    let n7 = fromI64(-7i64);
+    let p3 = fromI64(3i64);
+    let n3 = fromI64(-3i64);
+
+    // Divide by zero -> None
+    assert.isNone(p7.divRem(z), "7 / 0 -> None");
+    assert.isNone(z.divRem(z), "0 / 0 -> None");
+
+    // Zero dividend
+    let (qz, rz) = assert.isSome(z.divRem(n3), "0 / -3");
+    assert.isTrue(qz.isZero() && rz.isZero(), "0 / -3 == (0, 0)");
+
+    // |a| < |d|
+    let (qs, rs) = assert.isSome(fromI64(-2i64).divRem(fromI64(5i64)), "-2 / 5");
+    assert.isTrue(qs.isZero(), "-2 / 5 q=0");
+    assert.eqStr(rs.toStr(), "-2", "-2 / 5 r=-2");
+
+    // All 4 sign combinations (truncating toward zero)
+    let (q1, r1) = assert.isSome(p7.divRem(p3), "7 / 3");
+    assert.eqStr(q1.toStr(), "2", "7 / 3 q");
+    assert.eqStr(r1.toStr(), "1", "7 / 3 r");
+
+    let (q2, r2) = assert.isSome(n7.divRem(p3), "-7 / 3");
+    assert.eqStr(q2.toStr(), "-2", "-7 / 3 q");
+    assert.eqStr(r2.toStr(), "-1", "-7 / 3 r");
+
+    let (q3, r3) = assert.isSome(p7.divRem(n3), "7 / -3");
+    assert.eqStr(q3.toStr(), "-2", "7 / -3 q");
+    assert.eqStr(r3.toStr(), "1", "7 / -3 r");
+
+    let (q4, r4) = assert.isSome(n7.divRem(n3), "-7 / -3");
+    assert.eqStr(q4.toStr(), "2", "-7 / -3 q");
+    assert.eqStr(r4.toStr(), "-1", "-7 / -3 r");
+
+    // Multi-limb exact invariant: a == q * d + r
+    let big_a = assert.isSome(fromStr("1234567890123456789012345678901234567890"), "big_a");
+    let big_d = assert.isSome(fromStr("98765432109876543210987"), "big_d");
+    let (bq, br) = assert.isSome(big_a.divRem(big_d), "big divRem");
+    let recon = bq.mul(big_d).add(br);
+    assert.isTrue(recon.cmp(big_a).isEqual(), "q * d + r == a");
+    assert.isTrue(br.abs().cmp(big_d.abs()).isLess(), "|r| < |d|");
+}
+
+@test
+func test_mod_pow_and_gcd() {
+    let z = zero();
+    let one = fromU64(1u64);
+
+    // Invalid modPow args -> None
+    assert.isNone(modPow(fromU64(2u64), fromU64(3u64), z), "mod 0 -> None");
+    assert.isNone(modPow(fromU64(2u64), fromU64(3u64), fromI64(-5i64)), "neg mod -> None");
+    assert.isNone(modPow(fromU64(2u64), fromI64(-1i64), fromU64(5u64)), "neg exp -> None");
+
+    // Edge case: mod 1 always 0 (including exp == 0!)
+    assert.eqStr(assert.isSome(modPow(fromU64(5u64), z, one), "5^0 mod 1").toStr(), "0", "x^0 mod 1 == 0");
+    assert.eqStr(assert.isSome(modPow(fromU64(5u64), fromU64(7u64), one), "5^7 mod 1").toStr(), "0", "x^k mod 1 == 0");
+
+    // exp == 0 with modulus > 1
+    assert.eqStr(assert.isSome(modPow(fromU64(5u64), z, fromU64(13u64)), "5^0 mod 13").toStr(), "1", "5^0 mod 13 == 1");
+
+    // Negative base modular reduction
+    // (-3)^3 mod 5 = -27 mod 5 = 3
+    assert.eqStr(assert.isSome(modPow(fromI64(-3i64), fromU64(3u64), fromU64(5u64)), "(-3)^3 mod 5").toStr(), "3", "(-3)^3 mod 5 == 3");
+
+    // Classic RSA-style textbook example: 4^13 mod 497 = 445
+    assert.eqStr(assert.isSome(modPow(fromU64(4u64), fromU64(13u64), fromU64(497u64)), "4^13 mod 497").toStr(), "445", "4^13 mod 497 == 445");
+
+    // Fermat's Little Theorem with large prime p = 2^61 - 1 (Mersenne prime)
+    let p = fromU64(2305843009213693951u64);
+    let p_minus_1 = p.sub(one);
+    let flt = assert.isSome(modPow(fromU64(123456789u64), p_minus_1, p), "FLT");
+    assert.eqStr(flt.toStr(), "1", "a^(p-1) mod p == 1");
+
+    // GCD tests
+    assert.eqStr(gcd(z, z).toStr(), "0", "gcd(0, 0)");
+    assert.eqStr(gcd(z, fromI64(-42i64)).toStr(), "42", "gcd(0, -42)");
+    assert.eqStr(gcd(fromI64(-48i64), fromI64(18i64)).toStr(), "6", "gcd(-48, 18)");
+    assert.eqStr(gcd(fromU64(17u64), fromU64(13u64)).toStr(), "1", "coprime gcd");
+
+    // Multi-limb GCD: gcd(k*7, k*11) == k
+    let k = assert.isSome(fromStr("999999999999999999999999999999"), "k");
+    let g = gcd(k.mul(fromU64(7u64)), k.mul(fromU64(11u64)));
+    assert.isTrue(g.cmp(k).isEqual(), "large gcd(7k, 11k) == k");
+}
+
+@test
+func test_from_str_and_to_str_edge_cases() {
+    assert.isNone(fromStr(""), "empty");
+    assert.isNone(fromStr("-"), "bare minus");
+    assert.isNone(fromStr("+"), "bare plus");
+    assert.isNone(fromStr("12a3"), "non-digit");
+    assert.isNone(fromStr(" 42"), "leading space");
+
+    let z1 = assert.isSome(fromStr("-0"), "-0");
+    assert.isTrue(z1.isZero() && !z1.isNeg(), "-0 is canonical zero");
+    let z2 = assert.isSome(fromStr("+0000"), "+0000");
+    assert.isTrue(z2.isZero(), "+0000 is zero");
+
+    let pos = assert.isSome(fromStr("+00012345678901234567890123456789"), "+leading zeros");
+    assert.eqStr(pos.toStr(), "12345678901234567890123456789", "canonical decimal string");
+}

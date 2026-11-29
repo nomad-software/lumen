@@ -1,0 +1,11 @@
+// EXPECT_ERROR: satisfy bound
+interface Foo {
+    func foo(self: in Self) -> i32;
+}
+struct NeedFoo!(T: Foo) {
+    x: T,
+}
+func main() {
+    let n = NeedFoo!(i32) { x: 1 };
+    let _ = n;
+}

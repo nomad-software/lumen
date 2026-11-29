@@ -1,0 +1,259 @@
+// Exhaustive unit tests for std.encoding.binary.
+
+import std.testing.assert;
+import std.math;
+
+func isBufTooSmall(e: Error) -> bool {
+    return match e {
+        BufferTooSmall => true,
+        _ => false,
+    };
+}
+
+func isVarintOverflow(e: Error) -> bool {
+    return match e {
+        VarintOverflow => true,
+        _ => false,
+    };
+}
+
+@test
+func testU16ReadWriteLeBe() {
+    var buf: [2]u8 = [0u8; 2];
+    let _ = assert.isOk(writeU16Le(buf, 0x1234u16), "writeU16Le");
+    let exp_le: [2]u8 = [0x34u8, 0x12u8];
+    assert.eqBytes(buf, exp_le, "u16 le bytes");
+    let v_le = assert.isOk(readU16Le(buf), "readU16Le");
+    assert.isTrue(v_le == 0x1234u16, "u16 le roundtrip");
+
+    let _ = assert.isOk(writeU16Be(buf, 0x1234u16), "writeU16Be");
+    let exp_be: [2]u8 = [0x12u8, 0x34u8];
+    assert.eqBytes(buf, exp_be, "u16 be bytes");
+    let v_be = assert.isOk(readU16Be(buf), "readU16Be");
+    assert.isTrue(v_be == 0x1234u16, "u16 be roundtrip");
+
+    // Boundaries: 0 and 0xFFFF
+    let _ = assert.isOk(writeU16Le(buf, 0u16), "u16 min");
+    assert.isTrue(assert.isOk(readU16Le(buf), "read 0") == 0u16, "u16 min rt");
+    let _ = assert.isOk(writeU16Be(buf, 0xFFFFu16), "u16 max");
+    assert.isTrue(assert.isOk(readU16Be(buf), "read max") == 0xFFFFu16, "u16 max rt");
+
+    // Trailing bytes ignored
+    let extra: [4]u8 = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8];
+    assert.isTrue(assert.isOk(readU16Le(extra), "u16 le extra") == 0xBBAAu16, "u16 le prefix");
+    assert.isTrue(assert.isOk(readU16Be(extra), "u16 be extra") == 0xAABBu16, "u16 be prefix");
+}
+
+@test
+func testU32ReadWriteLeBe() {
+    var buf: [4]u8 = [0u8; 4];
+    let val: u32 = 0x12345678u32;
+    let _ = assert.isOk(writeU32Le(buf, val), "writeU32Le");
+    let exp_le: [4]u8 = [0x78u8, 0x56u8, 0x34u8, 0x12u8];
+    assert.eqBytes(buf, exp_le, "u32 le bytes");
+    assert.isTrue(assert.isOk(readU32Le(buf), "readU32Le") == val, "u32 le rt");
+
+    let _ = assert.isOk(writeU32Be(buf, val), "writeU32Be");
+    let exp_be: [4]u8 = [0x12u8, 0x34u8, 0x56u8, 0x78u8];
+    assert.eqBytes(buf, exp_be, "u32 be bytes");
+    assert.isTrue(assert.isOk(readU32Be(buf), "readU32Be") == val, "u32 be rt");
+
+    let _ = assert.isOk(writeU32Le(buf, 0xFFFFFFFFu32), "u32 max");
+    assert.isTrue(assert.isOk(readU32Le(buf), "u32 max rd") == 0xFFFFFFFFu32, "u32 max rt");
+}
+
+@test
+func testU64ReadWriteLeBe() {
+    var buf: [8]u8 = [0u8; 8];
+    let val: u64 = 0x0123456789ABCDEFu64;
+    let _ = assert.isOk(writeU64Le(buf, val), "writeU64Le");
+    let exp_le: [8]u8 = [0xEFu8, 0xCDu8, 0xABu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8];
+    assert.eqBytes(buf, exp_le, "u64 le bytes");
+    assert.isTrue(assert.isOk(readU64Le(buf), "readU64Le") == val, "u64 le rt");
+
+    let _ = assert.isOk(writeU64Be(buf, val), "writeU64Be");
+    let exp_be: [8]u8 = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8];
+    assert.eqBytes(buf, exp_be, "u64 be bytes");
+    assert.isTrue(assert.isOk(readU64Be(buf), "readU64Be") == val, "u64 be rt");
+
+    let _ = assert.isOk(writeU64Be(buf, 0xFFFFFFFFFFFFFFFFu64), "u64 max");
+    assert.isTrue(assert.isOk(readU64Be(buf), "u64 max rd") == 0xFFFFFFFFFFFFFFFFu64, "u64 max rt");
+}
+
+@test
+func testSignedIntegersLeBe() {
+    var b2: [2]u8 = [0u8; 2];
+    let _ = assert.isOk(writeU16Le(b2, cast!(u16)(-12345i16)), "w i16 le");
+    assert.isTrue(assert.isOk(readI16Le(b2), "r i16 le") == -12345i16, "i16 le");
+    let _ = assert.isOk(writeU16Be(b2, 0x8000u16), "w i16 min");
+    assert.isTrue(assert.isOk(readI16Be(b2), "r i16 min") == -32768i16, "i16 min be");
+    let _ = assert.isOk(writeU16Le(b2, 0x7FFFu16), "w i16 max");
+    assert.isTrue(assert.isOk(readI16Le(b2), "r i16 max") == 32767i16, "i16 max le");
+
+    var b4: [4]u8 = [0u8; 4];
+    let _ = assert.isOk(writeU32Le(b4, cast!(u32)(-1000000i32)), "w i32 le");
+    assert.isTrue(assert.isOk(readI32Le(b4), "r i32 le") == -1000000i32, "i32 le");
+    let _ = assert.isOk(writeU32Be(b4, 0x80000000u32), "w i32 min");
+    assert.isTrue(assert.isOk(readI32Be(b4), "r i32 min") == -2147483648i32, "i32 min be");
+
+    var b8: [8]u8 = [0u8; 8];
+    let _ = assert.isOk(writeU64Le(b8, cast!(u64)(-9876543210123i64)), "w i64 le");
+    assert.eqI64(assert.isOk(readI64Le(b8), "r i64 le"), -9876543210123i64, "i64 le");
+    let _ = assert.isOk(writeU64Be(b8, 0x8000000000000000u64), "w i64 min");
+    assert.eqI64(assert.isOk(readI64Be(b8), "r i64 min"), -9223372036854775807i64 - 1i64, "i64 min be");
+    let _ = assert.isOk(writeU64Be(b8, 0x7FFFFFFFFFFFFFFFu64), "w i64 max");
+    assert.eqI64(assert.isOk(readI64Be(b8), "r i64 max"), 9223372036854775807i64, "i64 max be");
+}
+
+@test
+func testFloatsLeBe() {
+    var b4: [4]u8 = [0u8; 4];
+    // IEEE 754 f32 for 1.0f32 is 0x3F800000
+    let _ = assert.isOk(writeF32Be(b4, 1.0f32), "w f32 be");
+    let f32_one_be: [4]u8 = [0x3Fu8, 0x80u8, 0x00u8, 0x00u8];
+    assert.eqBytes(b4, f32_one_be, "f32 1.0 be bytes");
+    assert.approxEq(cast!(f64)(assert.isOk(readF32Be(b4), "r f32 be")), 1.0, 1e-6, "f32 1.0 be rt");
+
+    let _ = assert.isOk(writeF32Le(b4, -3.5f32), "w f32 le");
+    assert.approxEq(cast!(f64)(assert.isOk(readF32Le(b4), "r f32 le")), -3.5, 1e-6, "f32 -3.5 le rt");
+
+    // IEEE 754 f64 for -2.5 is 0xC004000000000000
+    var b8: [8]u8 = [0u8; 8];
+    let _ = assert.isOk(writeF64Be(b8, -2.5), "w f64 be");
+    let f64_be: [8]u8 = [0xC0u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    assert.eqBytes(b8, f64_be, "f64 -2.5 be bytes");
+    assert.approxEq(assert.isOk(readF64Be(b8), "r f64 be"), -2.5, 1e-12, "f64 -2.5 be rt");
+
+    let _ = assert.isOk(writeF64Le(b8, 3.141592653589793), "w f64 le");
+    assert.approxEq(assert.isOk(readF64Le(b8), "r f64 le"), 3.141592653589793, 1e-15, "f64 pi le rt");
+
+    // NaN and infinity bit preservation
+    let _ = assert.isOk(writeF64Le(b8, math.inf()), "w f64 inf");
+    assert.isTrue(math.isInf(assert.isOk(readF64Le(b8), "r f64 inf")), "f64 inf rt");
+    let _ = assert.isOk(writeF64Be(b8, math.nan()), "w f64 nan");
+    assert.isTrue(math.isNaN(assert.isOk(readF64Be(b8), "r f64 nan")), "f64 nan rt");
+}
+
+@test
+func testFixedWidthBufferTooSmall() {
+    var empty: [0]u8 = [];
+    var b1: [1]u8 = [0u8; 1];
+    var b3: [3]u8 = [0u8; 3];
+    var b7: [7]u8 = [0u8; 7];
+
+    assert.isTrue(isBufTooSmall(assert.isErr(readU16Le(b1), "u16le short")), "readU16Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readU16Be(empty), "u16be empty")), "readU16Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI16Le(b1), "i16le short")), "readI16Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI16Be(b1), "i16be short")), "readI16Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU16Le(b1, 1u16), "wu16le")), "writeU16Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU16Be(b1, 1u16), "wu16be")), "writeU16Be");
+
+    assert.isTrue(isBufTooSmall(assert.isErr(readU32Le(b3), "u32le short")), "readU32Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readU32Be(b3), "u32be short")), "readU32Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI32Le(b3), "i32le short")), "readI32Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI32Be(b3), "i32be short")), "readI32Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(readF32Le(b3), "f32le short")), "readF32Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readF32Be(b3), "f32be short")), "readF32Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU32Le(b3, 1u32), "wu32le")), "writeU32Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU32Be(b3, 1u32), "wu32be")), "writeU32Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeF32Le(b3, 1.0f32), "wf32le")), "writeF32Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeF32Be(b3, 1.0f32), "wf32be")), "writeF32Be");
+
+    assert.isTrue(isBufTooSmall(assert.isErr(readU64Le(b7), "u64le short")), "readU64Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readU64Be(b7), "u64be short")), "readU64Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI64Le(b7), "i64le short")), "readI64Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readI64Be(b7), "i64be short")), "readI64Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(readF64Le(b7), "f64le short")), "readF64Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(readF64Be(b7), "f64be short")), "readF64Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU64Le(b7, 1u64), "wu64le")), "writeU64Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeU64Be(b7, 1u64), "wu64be")), "writeU64Be");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeF64Le(b7, 1.0), "wf64le")), "writeF64Le");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeF64Be(b7, 1.0), "wf64be")), "writeF64Be");
+}
+
+@test
+func testVarU64RoundTrips() {
+    var buf: [16]u8 = [0u8; 16];
+    let cases: [9]u64 = [
+        0u64,
+        1u64,
+        127u64,
+        128u64,
+        300u64,
+        16383u64,
+        16384u64,
+        0x7FFFFFFFFFFFFFFFu64,
+        0xFFFFFFFFFFFFFFFFu64,
+    ];
+    let exp_lens: [9]usize = [1usize, 1usize, 1usize, 2usize, 2usize, 2usize, 3usize, 9usize, 10usize];
+    for i in 0usize..cases.len() {
+        let wn = assert.isOk(writeVarU64(buf, cases[i]), "writeVarU64");
+        assert.eqUsize(wn, exp_lens[i], "varu64 len");
+        let (rv, rn) = assert.isOk(readVarU64(buf[0usize..wn]), "readVarU64");
+        assert.isTrue(rv == cases[i], "varu64 val");
+        assert.eqUsize(rn, wn, "varu64 consumed");
+    }
+    // Verify canonical encoding of 300 = 0xAC 0x02
+    let n300 = assert.isOk(writeVarU64(buf, 300u64), "w 300");
+    assert.eqUsize(n300, 2usize, "300 len");
+    assert.isTrue(buf[0usize] == 0xACu8 && buf[1usize] == 0x02u8, "300 bytes");
+}
+
+@test
+func testVarI64ZigZagRoundTrips() {
+    var buf: [16]u8 = [0u8; 16];
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+    let i64_max: i64 = 9223372036854775807i64;
+    let cases: [10]i64 = [
+        0i64,
+        -1i64,
+        1i64,
+        -2i64,
+        2i64,
+        -64i64,
+        63i64,
+        -1000000i64,
+        i64_max,
+        i64_min,
+    ];
+    for i in 0usize..cases.len() {
+        let wn = assert.isOk(writeVarI64(buf, cases[i]), "writeVarI64");
+        let (rv, rn) = assert.isOk(readVarI64(buf[0usize..wn]), "readVarI64");
+        assert.eqI64(rv, cases[i], "vari64 rt");
+        assert.eqUsize(rn, wn, "vari64 consumed");
+    }
+    // ZigZag wire values: 0->0, -1->1, 1->2, -2->3
+    let _ = assert.isOk(writeVarI64(buf, -1i64), "zz -1");
+    assert.isTrue(buf[0usize] == 1u8, "zz -1 byte");
+    let _ = assert.isOk(writeVarI64(buf, 1i64), "zz 1");
+    assert.isTrue(buf[0usize] == 2u8, "zz 1 byte");
+    let _ = assert.isOk(writeVarI64(buf, -2i64), "zz -2");
+    assert.isTrue(buf[0usize] == 3u8, "zz -2 byte");
+}
+
+@test
+func testVarintErrors() {
+    // Empty and truncated
+    let empty: [0]u8 = [];
+    assert.isTrue(isBufTooSmall(assert.isErr(readVarU64(empty), "varu64 empty")), "empty u64");
+    assert.isTrue(isBufTooSmall(assert.isErr(readVarI64(empty), "vari64 empty")), "empty i64");
+
+    let trunc: [2]u8 = [0x80u8, 0x80u8];
+    assert.isTrue(isBufTooSmall(assert.isErr(readVarU64(trunc), "varu64 trunc")), "trunc u64");
+
+    // 10th byte > 1 overflows u64
+    let ovf1: [10]u8 = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8];
+    assert.isTrue(isVarintOverflow(assert.isErr(readVarU64(ovf1), "ovf 10th > 1")), "ovf1");
+
+    // 11 bytes (continuation set on 10th byte)
+    let ovf2: [11]u8 = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x81u8, 0x00u8];
+    assert.isTrue(isVarintOverflow(assert.isErr(readVarU64(ovf2), "ovf 11 bytes")), "ovf2");
+    assert.isTrue(isVarintOverflow(assert.isErr(readVarI64(ovf2), "ovf i64")), "ovf i64");
+
+    // Destination buffer too small for writeVarU64 / writeVarI64
+    var small: [1]u8 = [0u8; 1];
+    assert.isTrue(isBufTooSmall(assert.isErr(writeVarU64(small, 128u64), "w varu64 small")), "w small u64");
+    assert.isTrue(isBufTooSmall(assert.isErr(writeVarI64(small, -100i64), "w vari64 small")), "w small i64");
+    var zero_buf: [0]u8 = [];
+    assert.isTrue(isBufTooSmall(assert.isErr(writeVarU64(zero_buf, 0u64), "w varu64 0")), "w zero buf");
+}

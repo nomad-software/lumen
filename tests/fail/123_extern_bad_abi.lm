@@ -1,0 +1,5 @@
+// EXPECT_ERROR: C
+extern "Rust" {
+    func foo();
+}
+func main() {}

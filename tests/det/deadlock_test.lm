@@ -1,0 +1,41 @@
+// Deterministic scheduler deadlock detection tests (run with `--deterministic`).
+
+@test(shouldPanic)
+func channelDeadlockDetectedImmediately() {
+    let (tx, rx) = channel!(i32)();
+    // Keep sender alive while receiver blocks forever with no runnable tasks -> instant deadlock report
+    scope {
+        spawn {
+            let _ = rx.recv();
+        }
+    }
+    dispose(tx);
+}
+
+@test(shouldPanic)
+func mutexAbBaDeadlockDetected() {
+    let m1 = Mutex.new!(i32)(1);
+    let m2 = Mutex.new!(i32)(2);
+    let ready = Atomic.new!(i32)(0);
+
+    scope {
+        spawn {
+            m1.lock(func(a: inout i32) {
+                let _ = ready.fetchAdd(1);
+                while ready.load() < 2 {}
+                m2.lock(func(b: inout i32) {
+                    a += b;
+                });
+            });
+        }
+        spawn {
+            m2.lock(func(b: inout i32) {
+                let _ = ready.fetchAdd(1);
+                while ready.load() < 2 {}
+                m1.lock(func(a: inout i32) {
+                    b += a;
+                });
+            });
+        }
+    }
+}

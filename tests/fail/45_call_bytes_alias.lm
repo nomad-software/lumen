@@ -1,0 +1,9 @@
+// EXPECT_ERROR: exclusivity
+func aliasBytes(s: inout String, bs: in [u8]) {
+    s.pushStr("more data");
+    let _ = bs[0usize];
+}
+func main() {
+    var s = String.from("hello");
+    aliasBytes(s, s.bytes());
+}

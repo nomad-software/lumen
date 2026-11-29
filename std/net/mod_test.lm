@@ -1,0 +1,127 @@
+// Exhaustive loopback unit tests for std.net.
+
+import std.fmt;
+import std.net.ip;
+import std.testing.assert;
+
+@test
+func testResolveHostLoopback() {
+    let addrs = assert.isOk!(List!(ip.Addr), String)(resolveHost("127.0.0.1"), "resolve 127.0.0.1");
+    assert.isTrue(addrs.len() >= 1usize, "at least 1 resolved addr");
+    assert.isTrue(ip.isLoopback(addrs[0usize]), "resolved addr is loopback");
+}
+
+@test
+func testTcpLoopbackEchoAndReadAll() {
+    let listener = assert.isOk!(TcpListener, String)(tcpBind("127.0.0.1", 0u16), "tcpBind");
+    let port = listener.localPort();
+    assert.isTrue(port > 0u16, "ephemeral port assigned");
+
+    var srv_received = String.new();
+    var cli_received = String.new();
+
+    scope {
+        spawn {
+            var conn = listener.accept().orPanic("accept");
+            conn.setTimeoutMs(3000u64).orPanic("srv timeout");
+            var buf: [64]u8 = [0u8; 64];
+            let n = conn.read(buf).orPanic("srv read");
+            srv_received = String.fromUtf8(buf[0usize..n]).orPanic("srv utf8");
+            conn.writeAll("pong-from-server".bytes()).orPanic("srv writeAll");
+            conn.close();
+        }
+        spawn {
+            var cli = tcpConnect("127.0.0.1", port).orPanic("tcpConnect");
+            cli.setTimeoutMs(3000u64).orPanic("cli timeout");
+            cli.writeAll("ping-from-client".bytes()).orPanic("cli writeAll");
+            let resp = cli.readAll().orPanic("cli readAll");
+            cli_received = String.fromUtf8(resp).orPanic("cli utf8");
+            cli.close();
+        }
+    }
+
+    assert.eqStr(srv_received, "ping-from-client", "server received ping");
+    assert.eqStr(cli_received, "pong-from-server", "client received pong");
+}
+
+@test
+func testUdpLoopbackSendRecv() {
+    var srv = assert.isOk!(UdpSocket, String)(udpBind("127.0.0.1", 0u16), "udpBind srv");
+    var cli = assert.isOk!(UdpSocket, String)(udpBind("127.0.0.1", 0u16), "udpBind cli");
+    let srv_port = srv.localPort();
+    let cli_port = cli.localPort();
+    assert.isTrue(srv_port > 0u16 && cli_port > 0u16, "udp ephemeral ports");
+
+    srv.setTimeoutMs(3000u64).orPanic("udp timeout");
+    let sent = cli.sendTo("hello-udp".bytes(), "127.0.0.1", srv_port).orPanic("sendTo");
+    assert.eqUsize(sent, 9usize, "sent 9 bytes");
+
+    var buf: [64]u8 = [0u8; 64];
+    let (n, peer_host, peer_port) = srv.recvFrom(buf).orPanic("recvFrom");
+    assert.eqUsize(n, 9usize, "recv 9 bytes");
+    assert.eqStr(String.fromUtf8(buf[0usize..n]).orPanic("utf8"), "hello-udp", "udp payload");
+    assert.eqStr(peer_host, "127.0.0.1", "udp peer host");
+    assert.eqUsize(cast!(usize)(peer_port), cast!(usize)(cli_port), "udp peer port");
+
+    srv.close();
+    cli.close();
+    assert.eqUsize(cast!(usize)(srv.localPort()), 0usize, "closed udp localPort == 0");
+    assert.isTrue(srv.sendTo("x".bytes(), "127.0.0.1", cli_port).isErr(), "closed udp sendTo errs");
+    assert.isTrue(srv.recvFrom(buf).isErr(), "closed udp recvFrom errs");
+    assert.isTrue(srv.setTimeoutMs(100u64).isErr(), "closed udp setTimeoutMs errs");
+}
+
+@test
+func testClosedTcpAndListenerErrors() {
+    var listener = assert.isOk!(TcpListener, String)(tcpBind("127.0.0.1", 0u16), "bind");
+    listener.setTimeoutMs(500u64).orPanic("listener timeout");
+    listener.close();
+    listener.close(); // idempotent
+    assert.eqUsize(cast!(usize)(listener.localPort()), 0usize, "closed listener port == 0");
+    assert.isTrue(listener.accept().isErr(), "closed listener accept errs");
+    assert.isTrue(listener.setTimeoutMs(100u64).isErr(), "closed listener timeout errs");
+
+    var l2 = tcpBind("127.0.0.1", 0u16).orPanic("bind2");
+    let p2 = l2.localPort();
+    var stream_closed_ok = false;
+    scope {
+        spawn {
+            var s = l2.accept().orPanic("accept2");
+            s.close();
+        }
+        spawn {
+            var c = tcpConnect("127.0.0.1", p2).orPanic("connect2");
+            c.close();
+            var b: [4]u8 = [0u8; 4];
+            if c.read(b).isErr() && c.write("x".bytes()).isErr() && c.setTimeoutMs(10u64).isErr() {
+                stream_closed_ok = true;
+            }
+        }
+    }
+    assert.isTrue(stream_closed_ok, "closed TcpStream rejects read/write/setTimeoutMs");
+}
+
+@test
+func testHttpGetAndHttpRequestLoopback() {
+    let listener = tcpBind("127.0.0.1", 0u16).orPanic("bind http");
+    let port = listener.localPort();
+    let url_str = fmt.sprintf("http://127.0.0.1:%u/ping?a=1", cast!(u64)(port));
+    var resp_str = String.new();
+
+    scope {
+        spawn {
+            var conn = listener.accept().orPanic("accept http");
+            var buf: [512]u8 = [0u8; 512];
+            let _ = conn.read(buf).orPanic("read req");
+            conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".bytes()).orPanic("write resp");
+            conn.close();
+        }
+        spawn {
+            let raw = httpGet(url_str).orPanic("httpGet");
+            resp_str = String.fromUtf8(raw).orPanic("resp utf8");
+        }
+    }
+
+    assert.contains(resp_str, "200 OK", "httpGet received 200 OK");
+    assert.endsWith(resp_str, "\r\n\r\nok", "httpGet received body");
+}

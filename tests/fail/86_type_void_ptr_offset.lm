@@ -1,0 +1,5 @@
+// EXPECT_ERROR: void
+func f(p: *const void) {
+    let _ = unsafe(p.offset(1isize));
+}
+func main() {}

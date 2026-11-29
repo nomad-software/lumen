@@ -1,0 +1,219 @@
+// Exhaustive unit tests for std.algorithm.iter.
+
+import std.iter;
+import std.iter.{RangeIter, EmptyIter, OnceIter, ListIntoIter, TakeIter, range, empty, once, intoIter, collectList, take};
+import std.testing.assert;
+
+func listOf(xs: in [i64]) -> List!(i64) {
+    var out = List.withCap!(i64)(xs.len());
+    for i in 0usize..xs.len() { out.push(xs[i]); }
+    return out;
+}
+
+func assertListI64(got: in [i64], exp: in [i64], msg: in str) {
+    assert.eqUsize(got.len(), exp.len(), msg);
+    for i in 0usize..got.len() {
+        assert.eqI64(got[i], exp[i], msg);
+    }
+}
+
+func times2(x: own i64) -> i64 { return x * 2i64; }
+func times10(x: own i64) -> i64 { return x * 10i64; }
+func times3(x: own i64) -> i64 { return x * 3i64; }
+func isEven(x: in i64) -> bool { return (x % 2i64) == 0i64; }
+func gt100(x: in i64) -> bool { return x > 100i64; }
+func oddSquare(x: own i64) -> Option!(i64) {
+    if (x % 2i64) == 1i64 { return Some(x * x); }
+    return None;
+}
+func someId(x: own i64) -> Option!(i64) { return Some(x); }
+func rangeFromZero(n: own i64) -> RangeIter { return range(0i64, n); }
+func rangeOneToN(n: own i64) -> RangeIter { return range(1i64, n + 1i64); }
+func runningSum(st: inout i64, x: own i64) -> Option!(i64) {
+    st += x;
+    return Some(st);
+}
+func runningSumCap10(st: inout i64, x: own i64) -> Option!(i64) {
+    st += x;
+    if st > 10i64 { return None; }
+    return Some(st);
+}
+
+@test
+func testMapAndFilterAndFilterMap() {
+    let empty_mapped = collectList!(i64, MapIter!(i64, i64, EmptyIter!(i64)))(
+        map!(i64, i64, EmptyIter!(i64))(empty!(i64)(), times2)
+    );
+    assert.eqUsize(empty_mapped.len(), 0usize, "map empty");
+
+    let doubled = collectList!(i64, MapIter!(i64, i64, RangeIter))(
+        map!(i64, i64, RangeIter)(range(1i64, 5i64), times10)
+    );
+    assertListI64(doubled, [10i64, 20i64, 30i64, 40i64], "map range");
+
+    let evens = collectList!(i64, FilterIter!(i64, RangeIter))(
+        filter!(i64, RangeIter)(range(0i64, 8i64), isEven)
+    );
+    assertListI64(evens, [0i64, 2i64, 4i64, 6i64], "filter evens");
+
+    let none_match = collectList!(i64, FilterIter!(i64, RangeIter))(
+        filter!(i64, RangeIter)(range(1i64, 5i64), gt100)
+    );
+    assert.eqUsize(none_match.len(), 0usize, "filter none match");
+
+    let fm = collectList!(i64, FilterMapIter!(i64, i64, RangeIter))(
+        filterMap!(i64, i64, RangeIter)(range(1i64, 7i64), oddSquare)
+    );
+    assertListI64(fm, [1i64, 9i64, 25i64], "filterMap odd squares");
+
+    let fm_empty = collectList!(i64, FilterMapIter!(i64, i64, EmptyIter!(i64)))(
+        filterMap!(i64, i64, EmptyIter!(i64))(empty!(i64)(), someId)
+    );
+    assert.eqUsize(fm_empty.len(), 0usize, "filterMap empty");
+}
+
+@test
+func testFlatMap() {
+    let empty_fm = collectList!(i64, FlatMapIter!(i64, i64, RangeIter, EmptyIter!(i64)))(
+        flatMap!(i64, i64, RangeIter, EmptyIter!(i64))(empty!(i64)(), rangeFromZero)
+    );
+    assert.eqUsize(empty_fm.len(), 0usize, "flatMap empty");
+
+    // Includes inner empty ranges (for n == 0)
+    let flat = collectList!(i64, FlatMapIter!(i64, i64, RangeIter, ListIntoIter!(i64)))(
+        flatMap!(i64, i64, RangeIter, ListIntoIter!(i64))(listOf([0i64, 2i64, 0i64, 3i64, 0i64]).intoIter(), rangeOneToN)
+    );
+    assertListI64(flat, [1i64, 2i64, 1i64, 2i64, 3i64], "flatMap skips empty inner iterators");
+}
+
+@test
+func testIntersperse() {
+    let e = collectList!(i64, IntersperseIter!(i64, EmptyIter!(i64)))(
+        intersperse!(i64, EmptyIter!(i64))(empty!(i64)(), 0i64)
+    );
+    assert.eqUsize(e.len(), 0usize, "intersperse empty");
+
+    let single = collectList!(i64, IntersperseIter!(i64, OnceIter!(i64)))(
+        intersperse!(i64, OnceIter!(i64))(once!(i64)(7i64), 0i64)
+    );
+    assertListI64(single, [7i64], "intersperse single has no separator");
+
+    let multi = collectList!(i64, IntersperseIter!(i64, RangeIter))(
+        intersperse!(i64, RangeIter)(range(1i64, 4i64), 99i64)
+    );
+    assertListI64(multi, [1i64, 99i64, 2i64, 99i64, 3i64], "intersperse multi");
+
+    // Non-Copy String separator
+    var words = List.new!(String)();
+    words.push(String.from("a"));
+    words.push(String.from("b"));
+    words.push(String.from("c"));
+    let joined = collectList!(String, IntersperseIter!(String, ListIntoIter!(String)))(
+        intersperse!(String, ListIntoIter!(String))(words.intoIter(), String.from("-"))
+    );
+    assert.eqUsize(joined.len(), 5usize, "intersperse String len");
+    assert.eqStr(joined[0usize], "a", "j[0]");
+    assert.eqStr(joined[1usize], "-", "j[1]");
+    assert.eqStr(joined[2usize], "b", "j[2]");
+    assert.eqStr(joined[3usize], "-", "j[3]");
+    assert.eqStr(joined[4usize], "c", "j[4]");
+}
+
+@test
+func testDedup() {
+    let e = collectList!(i64, DedupIter!(i64, EmptyIter!(i64)))(
+        dedup!(i64, EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(e.len(), 0usize, "dedup empty");
+
+    let single = collectList!(i64, DedupIter!(i64, OnceIter!(i64)))(
+        dedup!(i64, OnceIter!(i64))(once!(i64)(5i64))
+    );
+    assertListI64(single, [5i64], "dedup single");
+
+    let all_same = collectList!(i64, DedupIter!(i64, ListIntoIter!(i64)))(
+        dedup!(i64, ListIntoIter!(i64))(listOf([4i64, 4i64, 4i64, 4i64]).intoIter())
+    );
+    assertListI64(all_same, [4i64], "dedup all same");
+
+    let runs = collectList!(i64, DedupIter!(i64, ListIntoIter!(i64)))(
+        dedup!(i64, ListIntoIter!(i64))(listOf([1i64, 1i64, 2i64, 3i64, 3i64, 3i64, 2i64, 1i64, 1i64]).intoIter())
+    );
+    assertListI64(runs, [1i64, 2i64, 3i64, 2i64, 1i64], "dedup consecutive runs only");
+
+    // Non-Copy String dedup
+    var ss = List.new!(String)();
+    ss.push(String.from("hi"));
+    ss.push(String.from("hi"));
+    ss.push(String.from("bye"));
+    let dss = collectList!(String, DedupIter!(String, ListIntoIter!(String)))(
+        dedup!(String, ListIntoIter!(String))(ss.intoIter())
+    );
+    assert.eqUsize(dss.len(), 2usize, "dedup String len");
+    assert.eqStr(dss[0usize], "hi", "dss[0]");
+    assert.eqStr(dss[1usize], "bye", "dss[1]");
+}
+
+@test
+func testScan() {
+    // Running sum
+    let sums = collectList!(i64, ScanIter!(i64, i64, i64, RangeIter))(
+        scan!(i64, i64, i64, RangeIter)(range(1i64, 6i64), 0i64, runningSum)
+    );
+    assertListI64(sums, [1i64, 3i64, 6i64, 10i64, 15i64], "scan running sum");
+
+    // Early termination when closure returns None
+    let early = collectList!(i64, ScanIter!(i64, i64, i64, RangeIter))(
+        scan!(i64, i64, i64, RangeIter)(range(1i64, 10i64), 0i64, runningSumCap10)
+    );
+    assertListI64(early, [1i64, 3i64, 6i64, 10i64], "scan stops on None");
+
+    // Empty input
+    let empty_scan = collectList!(i64, ScanIter!(i64, i64, i64, EmptyIter!(i64)))(
+        scan!(i64, i64, i64, EmptyIter!(i64))(empty!(i64)(), 100i64, runningSum)
+    );
+    assert.eqUsize(empty_scan.len(), 0usize, "scan empty");
+}
+
+@test
+func testEagerConsumers() {
+    // fold
+    assert.eqI64(fold!(i64, i64, EmptyIter!(i64))(empty!(i64)(), 42i64, func(a: own i64, x: own i64) -> i64 { return a + x; }), 42i64, "fold empty returns init");
+    assert.eqI64(fold!(i64, i64, RangeIter)(range(1i64, 6i64), 0i64, func(a: own i64, x: own i64) -> i64 { return a + x; }), 15i64, "fold sum 1..6");
+
+    // reduce
+    assert.isNone!(i64)(reduce!(i64, EmptyIter!(i64))(empty!(i64)(), func(a: own i64, b: own i64) -> i64 { return a + b; }), "reduce empty");
+    assert.eqI64(assert.isSome!(i64)(reduce!(i64, OnceIter!(i64))(once!(i64)(99i64), func(a: own i64, b: own i64) -> i64 { return a + b; }), "reduce single"), 99i64, "reduce single");
+    assert.eqI64(assert.isSome!(i64)(reduce!(i64, RangeIter)(range(1i64, 5i64), func(a: own i64, b: own i64) -> i64 { return a - b; }), "reduce left-assoc"), -8i64, "(((1-2)-3)-4) == -8");
+
+    // sumI64
+    assert.eqI64(sumI64!(EmptyIter!(i64))(empty!(i64)()), 0i64, "sumI64 empty");
+    assert.eqI64(sumI64!(RangeIter)(range(1i64, 11i64)), 55i64, "sumI64 1..11");
+    assert.eqI64(sumI64!(ListIntoIter!(i64))(listOf([-5i64, 10i64, -3i64]).intoIter()), 2i64, "sumI64 negatives");
+
+    // productI64
+    assert.eqI64(productI64!(EmptyIter!(i64))(empty!(i64)()), 1i64, "productI64 empty");
+    assert.eqI64(productI64!(RangeIter)(range(1i64, 6i64)), 120i64, "productI64 5!");
+    assert.eqI64(productI64!(ListIntoIter!(i64))(listOf([3i64, 0i64, 9i64]).intoIter()), 0i64, "productI64 with zero");
+    assert.eqI64(productI64!(ListIntoIter!(i64))(listOf([-2i64, 3i64, -4i64]).intoIter()), 24i64, "productI64 negatives");
+
+    // forEach
+    var visited = List.new!(i64)();
+    forEach!(i64, RangeIter)(range(10i64, 14i64), func(x: own i64) {
+        visited.push(x);
+    });
+    assertListI64(visited, [10i64, 11i64, 12i64, 13i64], "forEach visits in order");
+}
+
+@test
+func testComplexUfcsChaining() {
+    // range(1..20) -> filter evens -> map *3 -> dedup -> take(4) -> intersperse(0) -> sumI64
+    // evens: 2, 4, 6, 8, ... -> *3: 6, 12, 18, 24 -> intersperse 0: 6, 0, 12, 0, 18, 0, 24 -> sum = 60
+    let s1 = range(1i64, 20i64).filter!(i64, RangeIter)(isEven);
+    let s2 = s1.map!(i64, i64, FilterIter!(i64, RangeIter))(times3);
+    let s3 = s2.dedup!(i64, MapIter!(i64, i64, FilterIter!(i64, RangeIter)))();
+    let s4 = s3.take!(i64, DedupIter!(i64, MapIter!(i64, i64, FilterIter!(i64, RangeIter))))(4usize);
+    let s5 = s4.intersperse!(i64, TakeIter!(i64, DedupIter!(i64, MapIter!(i64, i64, FilterIter!(i64, RangeIter)))))(0i64);
+    let total = s5.sumI64!(IntersperseIter!(i64, TakeIter!(i64, DedupIter!(i64, MapIter!(i64, i64, FilterIter!(i64, RangeIter))))))();
+    assert.eqI64(total, 60i64, "UFCS pipeline sum");
+}

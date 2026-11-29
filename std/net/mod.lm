@@ -1,0 +1,281 @@
+// TCP, UDP, DNS resolution, and basic HTTP/1.1 requests.
+
+import std.net.ip;
+import std.net.url;
+import std.strings;
+import std.parse;
+
+extern "C" {
+    func lm_rt_net_resolve(host: in [u8], out_lines: inout String) -> i32;
+    func lm_rt_tcp_connect(host: in [u8], port: u16) -> i32;
+    func lm_rt_tcp_bind(host: in [u8], port: u16) -> i32;
+    func lm_rt_tcp_accept(listen_fd: i32) -> i32;
+    func lm_rt_sock_local_port(fd: i32) -> u16;
+    func lm_rt_sock_set_timeout_ms(fd: i32, ms: u64) -> i32;
+    func lm_rt_udp_bind(host: in [u8], port: u16) -> i32;
+    func lm_rt_udp_send_to(fd: i32, data: in [u8], host: in [u8], port: u16) -> i64;
+    func lm_rt_udp_recv_from(fd: i32, buf: inout [u8], out_host: inout String, out_port: inout u16) -> i64;
+    func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
+    func lm_rt_fd_write(fd: i32, data: in [u8]) -> i64;
+    func lm_rt_fd_close(fd: i32) -> i32;
+    func lm_rt_errno() -> i32;
+    func lm_rt_strerror(err: i32, out: inout String);
+}
+
+func lastErr(prefix: in str) -> String {
+    var msg = String.new();
+    let e = unsafe(lm_rt_errno());
+    unsafe(lm_rt_strerror(e, msg));
+    var out = String.from(prefix);
+    out.pushStr(": ");
+    out.pushStr(msg);
+    return out;
+}
+
+// Resolves a hostname or IP literal to one or more `ip.Addr` records via system DNS.
+pub func resolveHost(host: in str) -> Result!(List!(ip.Addr), String) {
+    var lines_buf = String.new();
+    if unsafe(lm_rt_net_resolve(host.bytes(), lines_buf)) != 0 {
+        return Err(String.from("DNS resolution failed"));
+    }
+    let lines = strings.splitLines(lines_buf);
+    var out = List.new!(ip.Addr)();
+    for i in 0usize..lines.len() {
+        match ip.parse(lines[i]) {
+            Ok(a) => { out.push(a); }
+            Err(_) => {}
+        }
+    }
+    return Ok(out);
+}
+
+// =========================================================================
+// TcpStream
+// =========================================================================
+
+// Connected TCP stream socket; closed automatically on drop.
+pub struct TcpStream {
+    fd: i32,
+}
+
+func drop(self: inout TcpStream) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// Opens a TCP connection to `host:port`.
+pub func tcpConnect(host: in str, port: u16) -> Result!(TcpStream, String) {
+    let fd = unsafe(lm_rt_tcp_connect(host.bytes(), port));
+    if fd < 0 { return Err(lastErr("tcpConnect")); }
+    return Ok(TcpStream { fd: fd });
+}
+
+// Reads up to `buf.len()` bytes from the stream; returns `0` on clean EOF.
+pub func read(self: inout TcpStream, buf: inout [u8]) -> Result!(usize, String) {
+    if self.fd < 0 { return Err(String.from("socket closed")); }
+    let n = unsafe(lm_rt_fd_read(self.fd, buf));
+    if n < 0i64 { return Err(lastErr("tcp read")); }
+    return Ok(cast!(usize)(n));
+}
+
+// Reads all remaining bytes from the stream until EOF.
+pub func readAll(self: inout TcpStream) -> Result!(List!(u8), String) {
+    var out = List.new!(u8)();
+    var chunk: [4096]u8 = [0u8; 4096];
+    while true {
+        let n = self.read(chunk)?;
+        if n == 0usize { break; }
+        for i in 0usize..n { out.push(chunk[i]); }
+    }
+    return Ok(out);
+}
+
+// Writes up to `data.len()` bytes to the stream and returns the number of bytes written.
+pub func write(self: inout TcpStream, data: in [u8]) -> Result!(usize, String) {
+    if self.fd < 0 { return Err(String.from("socket closed")); }
+    let n = unsafe(lm_rt_fd_write(self.fd, data));
+    if n < 0i64 { return Err(lastErr("tcp write")); }
+    return Ok(cast!(usize)(n));
+}
+
+// Writes all bytes of `data` to the stream, looping on partial writes.
+pub func writeAll(self: inout TcpStream, data: in [u8]) -> Result!(void, String) {
+    var off: usize = 0usize;
+    while off < data.len() {
+        let n = self.write(data[off..data.len()])?;
+        if n == 0usize { return Err(String.from("short write")); }
+        off += n;
+    }
+    return Ok(());
+}
+
+// Sets both read and write socket timeouts in milliseconds (`0` disables timeout).
+pub func setTimeoutMs(self: inout TcpStream, ms: u64) -> Result!(void, String) {
+    if self.fd < 0 { return Err(String.from("socket closed")); }
+    if unsafe(lm_rt_sock_set_timeout_ms(self.fd, ms)) != 0 {
+        return Err(lastErr("setTimeoutMs"));
+    }
+    return Ok(());
+}
+
+// Closes the underlying TCP socket immediately (idempotent).
+pub func close(self: inout TcpStream) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// =========================================================================
+// TcpListener
+// =========================================================================
+
+// Bound TCP listening socket; closed automatically on drop.
+pub struct TcpListener {
+    fd: i32,
+}
+
+func drop(self: inout TcpListener) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// Binds and listens for incoming TCP connections on `host:port` (`port = 0` selects an ephemeral port).
+pub func tcpBind(host: in str, port: u16) -> Result!(TcpListener, String) {
+    let fd = unsafe(lm_rt_tcp_bind(host.bytes(), port));
+    if fd < 0 { return Err(lastErr("tcpBind")); }
+    return Ok(TcpListener { fd: fd });
+}
+
+// Returns the local port assigned to this listener, or `0` if closed.
+pub func localPort(self: in TcpListener) -> u16 {
+    if self.fd < 0 { return 0u16; }
+    return unsafe(lm_rt_sock_local_port(self.fd));
+}
+
+// Sets the accept timeout in milliseconds (`0` disables timeout).
+pub func setTimeoutMs(self: inout TcpListener, ms: u64) -> Result!(void, String) {
+    if self.fd < 0 { return Err(String.from("listener closed")); }
+    if unsafe(lm_rt_sock_set_timeout_ms(self.fd, ms)) != 0 {
+        return Err(lastErr("setTimeoutMs"));
+    }
+    return Ok(());
+}
+
+// Accepts the next incoming TCP connection.
+pub func accept(self: in TcpListener) -> Result!(TcpStream, String) {
+    if self.fd < 0 { return Err(String.from("listener closed")); }
+    let cfd = unsafe(lm_rt_tcp_accept(self.fd));
+    if cfd < 0 { return Err(lastErr("tcpAccept")); }
+    return Ok(TcpStream { fd: cfd });
+}
+
+// Closes the listening socket immediately (idempotent).
+pub func close(self: inout TcpListener) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// =========================================================================
+// UdpSocket
+// =========================================================================
+
+// Bound UDP datagram socket; closed automatically on drop.
+pub struct UdpSocket {
+    fd: i32,
+}
+
+func drop(self: inout UdpSocket) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// Binds a UDP socket on `host:port` (`port = 0` selects an ephemeral port).
+pub func udpBind(host: in str, port: u16) -> Result!(UdpSocket, String) {
+    let fd = unsafe(lm_rt_udp_bind(host.bytes(), port));
+    if fd < 0 { return Err(lastErr("udpBind")); }
+    return Ok(UdpSocket { fd: fd });
+}
+
+// Returns the local port assigned to this UDP socket, or `0` if closed.
+pub func localPort(self: in UdpSocket) -> u16 {
+    if self.fd < 0 { return 0u16; }
+    return unsafe(lm_rt_sock_local_port(self.fd));
+}
+
+// Sends a UDP datagram containing `data` to `host:port`, returning bytes sent.
+pub func sendTo(self: in UdpSocket, data: in [u8], host: in str, port: u16) -> Result!(usize, String) {
+    if self.fd < 0 { return Err(String.from("udp socket closed")); }
+    let n = unsafe(lm_rt_udp_send_to(self.fd, data, host.bytes(), port));
+    if n < 0i64 { return Err(lastErr("udp sendTo")); }
+    return Ok(cast!(usize)(n));
+}
+
+// Receives a UDP datagram into `buf`, returning `(bytes_read, peer_host, peer_port)`.
+pub func recvFrom(self: in UdpSocket, buf: inout [u8]) -> Result!((usize, String, u16), String) {
+    if self.fd < 0 { return Err(String.from("udp socket closed")); }
+    var host = String.new();
+    var port: u16 = 0u16;
+    let n = unsafe(lm_rt_udp_recv_from(self.fd, buf, host, port));
+    if n < 0i64 { return Err(lastErr("udp recvFrom")); }
+    return Ok((cast!(usize)(n), host, port));
+}
+
+// Sets read and write timeouts on this UDP socket in milliseconds.
+pub func setTimeoutMs(self: inout UdpSocket, ms: u64) -> Result!(void, String) {
+    if self.fd < 0 { return Err(String.from("udp socket closed")); }
+    if unsafe(lm_rt_sock_set_timeout_ms(self.fd, ms)) != 0 {
+        return Err(lastErr("setTimeoutMs"));
+    }
+    return Ok(());
+}
+
+// Closes the UDP socket immediately (idempotent).
+pub func close(self: inout UdpSocket) {
+    if self.fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(self.fd));
+        self.fd = -1;
+    }
+}
+
+// =========================================================================
+// Basic HTTP/1.1 convenience helpers
+// =========================================================================
+
+// Sends a basic HTTP/1.1 request to `url_str` with `method` and `body`, returning raw response bytes.
+pub func httpRequest(method: in str, url_str: in str, body: in [u8]) -> Result!(List!(u8), String) {
+    let u = url.parse(url_str)?;
+    var port: u16 = 80u16;
+    if u.port.len() > 0usize {
+        match parse.toU32(u.port) {
+            Ok(p) => { port = cast!(u16)(p); }
+            Err(_) => { return Err(String.from("invalid port")); }
+        }
+    }
+    var stream = tcpConnect(u.host, port)?;
+    stream.setTimeoutMs(10000u64)?;
+    var req = String.from(method);
+    req.push(' ');
+    if u.path.len() == 0usize { req.push('/'); } else { req.pushStr(u.path); }
+    if u.query.len() > 0usize { req.push('?'); req.pushStr(u.query); }
+    req.pushStr(" HTTP/1.1\r\nHost: ");
+    req.pushStr(u.host);
+    req.pushStr("\r\nConnection: close\r\n\r\n");
+    stream.writeAll(req.bytes())?;
+    if body.len() > 0usize { stream.writeAll(body)?; }
+    return stream.readAll();
+}
+
+// Sends a basic HTTP/1.1 `GET` request to `url_str` and returns the raw response bytes.
+pub func httpGet(url_str: in str) -> Result!(List!(u8), String) {
+    let empty = List.new!(u8)();
+    return httpRequest("GET", url_str, empty);
+}

@@ -1,0 +1,156 @@
+// EXPECT_STDOUT: OS_STD_OK
+import std.ffi;
+import std.ffi.{asPtr, len, toString};
+import std.io;
+import std.io.{read, write, seek, flush};
+import std.io.buf;
+import std.io.buf.{readLine, writeStr, flush, nextWord, nextLine};
+import std.path;
+import std.fs;
+import std.fs.{close, persist, withBytes, readFile, writeText, pathExists, fileStat};
+import std.os;
+import std.time;
+import std.time.{asMs, elapsed};
+import std.time.calendar;
+import std.time.calendar.{formatIsoDate, formatRfc3339, formatPattern, toUnixSecs, weekday, dayOfYear};
+import std.process;
+import std.process.{arg, output, success};
+import std.signal;
+import std.signal.{recv};
+import std.runtime;
+import std.errors;
+import std.errors.{message};
+import std.cli;
+import std.cli.{addFlag, addOption, helpText, parse, hasFlag, getOption, getOptionOr, positionalCount, positional};
+import std.log;
+import std.log.{setLevel, setUseStdout, info};
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+func main() -> i32 {
+    // std.ffi
+    let cs = ffi.cstringNew("lumen-ffi").orPanic("cstring");
+    if cs.len() != 9usize { return 1; }
+    let cstr_ref = ffi.cstrFromPtr(cs.asPtr());
+    if !strEq(cstr_ref.toString().orPanic("cstr"), "lumen-ffi") { return 2; }
+    if ffi.cstringNew("bad\0nul").isOk() { return 3; }
+
+    // std.io + std.io.buf
+    var ms = io.memStreamNew();
+    let _ = io.writeStr!(io.MemStream)(ms, "alpha beta\ngamma\n").orPanic("write");
+    let _ = ms.seek(io.SeekFrom.Start(0u64)).orPanic("seek");
+    var sc = buf.lineScannerNew!(io.MemStream)(ms);
+    if !strEq(sc.nextWord().orPanic("w1").orPanic("s1"), "alpha") { return 4; }
+    if !strEq(sc.nextWord().orPanic("w2").orPanic("s2"), "beta") { return 5; }
+    if !strEq(sc.nextWord().orPanic("w3").orPanic("s3"), "gamma") { return 6; }
+
+    var ms2 = io.memStreamNew();
+    var bw = buf.bufWriterNew!(io.MemStream)(ms2);
+    bw.writeStr("buffered-io").orPanic("bw");
+    bw.flush().orPanic("flush");
+
+    let r_a = io.memStreamFromBytes("hello ".bytes());
+    let r_b = io.memStreamFromBytes("world".bytes());
+    var ch = io.chainReader!(io.MemStream, io.MemStream)(r_a, r_b);
+    var tk = io.takeReader!(io.ChainReader!(io.MemStream, io.MemStream))(ch, 8u64);
+    let all = io.readAll!(io.TakeReader!(io.ChainReader!(io.MemStream, io.MemStream)))(tk).orPanic("chain");
+    if !strEq(String.fromUtf8(all[0usize..all.len()]).orPanic("utf8"), "hello wo") { return 7; }
+
+    // std.path
+    if !path.isAbsolute("/a/b") || path.isAbsolute("a/b") { return 8; }
+    if !strEq(path.join3("/a", "b", "c.lm"), "/a/b/c.lm") { return 9; }
+    if !strEq(path.parent("/a/b/c.lm"), "/a/b") { return 10; }
+    if !strEq(path.fileName("/a/b/c.lm"), "c.lm") { return 11; }
+    if !strEq(path.fileStem("/a/b/c.lm"), "c") { return 12; }
+    if !path.hasExtension("/a/b/c.lm", "lm") { return 13; }
+    if !strEq(path.withExtension("/a/b/c.lm", "c"), "/a/b/c.c") { return 14; }
+    if !strEq(path.normalize("/a/b/../c/./d"), "/a/c/d") { return 15; }
+    if !strEq(path.relativeTo("/a/c/d", "/a/b"), "../c/d") { return 16; }
+
+    // std.fs (TempFile, File, MappedFile, stat, glob, MemFs, OsFs confinement)
+    var tf = fs.tempFileCreate("/tmp/lumen_test_tf_").orPanic("tmp");
+    let _ = io.writeStr!(fs.File)(tf.file, "mapped-data").orPanic("tf write");
+    let st = tf.file.fileStat().orPanic("fstat");
+    if st.size != 11u64 { return 17; }
+    let mf = fs.mapReadOnly(tf.path_str).orPanic("mmap");
+    var mlen: usize = 0usize;
+    mf.withBytes(func(bs: in [u8]) { mlen = bs.len(); });
+    if mlen != 11usize { return 18; }
+    dispose(mf);
+    dispose(tf);
+
+    if !fs.matchGlob("*.lm", "main.lm") || fs.matchGlob("*.c", "main.lm") { return 19; }
+
+    var mfs = fs.memFsNew();
+    mfs.writeText("dir/note.txt", "virtual").orPanic("memfs w");
+    if !mfs.pathExists("dir/note.txt") { return 20; }
+    if !strEq(mfs.readFile("dir/note.txt").orPanic("memfs r"), "virtual") { return 21; }
+
+    let osfs = fs.osFsNew("/tmp");
+    if osfs.readFile("../etc/passwd").isOk() { return 22; }
+
+    // std.os & std.runtime
+    if os.pid() <= 0i64 { return 23; }
+    if os.cwd().orPanic("cwd").len() == 0usize { return 24; }
+    os.setenv("LUMEN_TEST_ENV_VAR", "ok123").orPanic("setenv");
+    if !strEq(os.getenv("LUMEN_TEST_ENV_VAR").orPanic("getenv"), "ok123") { return 25; }
+    var rnd: [16]u8 = [0u8; 16];
+    os.getRandom(rnd).orPanic("rnd");
+    if runtime.cpuCount() == 0usize || runtime.osName().len() == 0usize || runtime.archName().len() == 0usize {
+        return 26;
+    }
+
+    // std.time & std.time.calendar
+    let t0 = time.now();
+    time.sleep(time.ms(2u64));
+    if t0.elapsed().asMs() < 1u64 { return 27; }
+    let dt = calendar.parseRfc3339("2026-12-11T10:30:45Z").orPanic("rfc3339");
+    if !strEq(dt.formatIsoDate(), "2026-12-11") { return 28; }
+    if !strEq(dt.formatRfc3339(), "2026-12-11T10:30:45Z") { return 29; }
+    if !strEq(dt.formatPattern("%Y/%m/%d"), "2026/12/11") { return 30; }
+    let dt2 = calendar.fromUnixSecs(dt.toUnixSecs());
+    if !strEq(dt2.formatRfc3339(), "2026-12-11T10:30:45Z") { return 31; }
+    if dt.dayOfYear() != 345u16 || dt.weekday() != 5u8 { return 32; }
+
+    // std.process
+    var cmd = process.commandNew("echo");
+    cmd.arg("child-ok");
+    let out = cmd.output().orPanic("proc");
+    if !out.status.success() { return 33; }
+    if !strEq(String.fromUtf8(out.stdout[0usize..out.stdout.len()]).orPanic("utf8"), "child-ok\n") { return 34; }
+
+    // std.signal
+    var sigl = signal.listen(signal.SIGUSR1).orPanic("sig listen");
+    signal.raiseSelf(signal.SIGUSR1).orPanic("raise");
+    if sigl.recv().orPanic("recv") != signal.SIGUSR1 { return 35; }
+
+    // std.errors
+    let ec = errors.wrap("parse", "bad token");
+    if !strEq(ec.message(), "parse: bad token") { return 36; }
+
+    // std.cli
+    var cp = cli.cliParserNew("lumen", "compiler");
+    cp.addFlag("release", "r", "release mode");
+    cp.addOption("output", "o", "output path");
+    if cp.helpText().len() == 0usize { return 37; }
+    var argv = List.new!(String)();
+    argv.push(String.from("-r"));
+    argv.push(String.from("--output=app"));
+    argv.push(String.from("main.lm"));
+    let pa = cp.parse(argv).orPanic("cli");
+    if !pa.hasFlag("release") || !strEq(pa.getOptionOr("output", "none"), "app") { return 38; }
+    if pa.positionalCount() != 1usize || !strEq(pa.positional(0usize).orPanic("pos"), "main.lm") { return 39; }
+    var bad = List.new!(String)();
+    bad.push(String.from("--releas"));
+    if cp.parse(bad).isOk() { return 40; }
+
+    // std.log
+    var lg = log.loggerNew();
+    lg.setLevel(log.Level.Error);
+    lg.setUseStdout(true);
+    lg.info("suppressed");
+    if !strEq(log.levelName(log.parseLevel("warn")), "WARN") { return 41; }
+
+    io.printf("OS_STD_OK\n");
+    return 0;
+}

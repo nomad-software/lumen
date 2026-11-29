@@ -1,0 +1,3 @@
+// EXPECT_ERROR: Atomic
+func f!(T)(a: in Atomic!(T)) { let _ = a; }
+func main() {}

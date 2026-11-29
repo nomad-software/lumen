@@ -1,0 +1,43 @@
+// EXPECT_STDOUT: 5 42 15
+import std.io;
+
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+    func malloc(n: usize) -> *inout void;
+    func free(p: *inout void);
+}
+
+@layout(C)
+struct CPoint {
+    x: i32,
+    y: i32,
+}
+
+export "C" func cPointSum(p: CPoint) -> i32 {
+    return p.x + p.y;
+}
+
+struct SendPtr {
+    raw: *const i32,
+}
+
+unsafe impl Send for SendPtr;
+
+func main() -> i32 {
+    let n = unsafe(strlen(c"hello".ptr()));
+    let mem = unsafe(malloc(16usize));
+    let p = unsafe(cast!(*inout i32)(mem));
+    unsafe {
+        *p = 40;
+        let p1 = p.offset(1isize);
+        *p1 = 2;
+    }
+    let val = unsafe(*p + *(p.offset(1isize)));
+    unsafe(free(mem));
+
+    let cp = CPoint { x: 7, y: 8 };
+    let sum = cPointSum(cp);
+
+    io.printf("%u %d %d\n", n, val, sum);
+    return 0;
+}

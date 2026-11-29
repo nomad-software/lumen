@@ -1,0 +1,5 @@
+// EXPECT_ERROR: explicit mode
+func bad!(T)(x: T) {
+    let _ = x;
+}
+func main() {}

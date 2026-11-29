@@ -1,0 +1,182 @@
+// Unicode scalar classification, basic case mapping, and UAX #29 grapheme break detection.
+
+import std.utf8;
+
+// Reports whether `c` is an uppercase letter in ASCII, Latin-1 Supplement, Greek, or Cyrillic.
+pub func isUpper(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    if cp >= 0x41u32 && cp <= 0x5Au32 { return true; } // ASCII A-Z
+    if cp >= 0xC0u32 && cp <= 0xD6u32 { return true; } // Latin-1 upper
+    if cp >= 0xD8u32 && cp <= 0xDEu32 { return true; }
+    if cp >= 0x0391u32 && cp <= 0x03A1u32 { return true; } // Greek upper
+    if cp >= 0x03A3u32 && cp <= 0x03ABu32 { return true; }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 { return true; } // Cyrillic upper
+    return false;
+}
+
+// Reports whether `c` is a lowercase letter in ASCII, Latin-1 Supplement, Greek, or Cyrillic.
+pub func isLower(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    if cp >= 0x61u32 && cp <= 0x7Au32 { return true; } // ASCII a-z
+    if cp >= 0xDFu32 && cp <= 0xF6u32 { return true; } // Latin-1 lower
+    if cp >= 0xF8u32 && cp <= 0xFFu32 { return true; }
+    if cp >= 0x03B1u32 && cp <= 0x03C1u32 { return true; } // Greek lower
+    if cp >= 0x03C3u32 && cp <= 0x03CBu32 { return true; }
+    if cp >= 0x0430u32 && cp <= 0x044Fu32 { return true; } // Cyrillic lower
+    return false;
+}
+
+// Reports whether `c` is a Unicode letter, covering `isUpper`/`isLower` ranges plus
+// Latin Extended, Hiragana, Katakana, CJK Unified Ideographs, and Hangul Syllables.
+pub func isLetter(c: char) -> bool {
+    if isUpper(c) || isLower(c) { return true; }
+    let cp = cast!(u32)(c);
+    if cp >= 0x0100u32 && cp <= 0x024Fu32 { return true; } // Latin Extended
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true; } // Hiragana/Katakana
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true; } // CJK Unified
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true; } // Hangul
+    return false;
+}
+
+// Reports whether `c` is an ASCII decimal digit (`'0'..'9'`).
+pub func isDigit(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    return cp >= 0x30u32 && cp <= 0x39u32;
+}
+
+// Reports whether `c` is a letter (`isLetter`) or decimal digit (`isDigit`).
+pub func isAlphaNum(c: char) -> bool {
+    return isLetter(c) || isDigit(c);
+}
+
+// Reports whether `c` is a Unicode whitespace character (ASCII spaces, NEL, NBSP, Ogham space,
+// General Punctuation spaces, line/paragraph separators, and ideographic space).
+pub func isSpace(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    if cp == 0x20u32 || (cp >= 0x09u32 && cp <= 0x0Du32) { return true; }
+    if cp == 0x85u32 || cp == 0xA0u32 || cp == 0x1680u32 { return true; }
+    if cp >= 0x2000u32 && cp <= 0x200Au32 { return true; }
+    if cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 { return true; }
+    return false;
+}
+
+// Reports whether `c` is a C0 (`U+0000..U+001F`), DEL (`U+007F`), or C1 (`U+0080..U+009F`) control character.
+pub func isControl(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    return cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32);
+}
+
+// Reports whether `c` is an ASCII or General Punctuation (`U+2010..U+2027`) punctuation character.
+pub func isPunct(c: char) -> bool {
+    let cp = cast!(u32)(c);
+    if (cp >= 0x21u32 && cp <= 0x2Fu32) || (cp >= 0x3Au32 && cp <= 0x40u32) ||
+       (cp >= 0x5Bu32 && cp <= 0x60u32) || (cp >= 0x7Bu32 && cp <= 0x7Eu32) {
+        return true;
+    }
+    if cp >= 0x2010u32 && cp <= 0x2027u32 { return true; }
+    return false;
+}
+
+// Reports whether `c` is printable (i.e. not a control character under `isControl`).
+pub func isPrintable(c: char) -> bool {
+    return !isControl(c);
+}
+
+// Maps `c` to its simple lowercase equivalent for ASCII, Latin-1 Supplement, Greek, and Cyrillic;
+// returns `c` unchanged if it has no simple 1-to-1 lowercase mapping in those ranges.
+pub func toLower(c: char) -> char {
+    let cp = cast!(u32)(c);
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return char.fromU32(cp + 32u32).orPanic("toLower");
+    }
+    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+        return char.fromU32(cp + 32u32).orPanic("toLower");
+    }
+    if (cp >= 0x0391u32 && cp <= 0x03A1u32) || (cp >= 0x03A3u32 && cp <= 0x03ABu32) {
+        return char.fromU32(cp + 32u32).orPanic("toLower");
+    }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        return char.fromU32(cp + 32u32).orPanic("toLower");
+    }
+    return c;
+}
+
+// Maps `c` to its simple uppercase equivalent for ASCII, Latin-1 Supplement, Greek, and Cyrillic;
+// returns `c` unchanged if it has no simple 1-to-1 uppercase mapping in those ranges (e.g. `ß`, `ÿ`).
+pub func toUpper(c: char) -> char {
+    let cp = cast!(u32)(c);
+    if cp >= 0x61u32 && cp <= 0x7Au32 {
+        return char.fromU32(cp - 32u32).orPanic("toUpper");
+    }
+    if (cp >= 0xE0u32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0xFEu32) {
+        return char.fromU32(cp - 32u32).orPanic("toUpper");
+    }
+    if (cp >= 0x03B1u32 && cp <= 0x03C1u32) || (cp >= 0x03C3u32 && cp <= 0x03CBu32) {
+        return char.fromU32(cp - 32u32).orPanic("toUpper");
+    }
+    if cp >= 0x0430u32 && cp <= 0x044Fu32 {
+        return char.fromU32(cp - 32u32).orPanic("toUpper");
+    }
+    return c;
+}
+
+func isExtend(cp: u32) -> bool {
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return true; } // Combining Diacritical Marks
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true; }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true; }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true; }
+    if cp >= 0xFE00u32 && cp <= 0xFE0Fu32 { return true; } // Variation Selectors
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true; }
+    return false;
+}
+
+func isRegionalIndicator(cp: u32) -> bool {
+    return cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32;
+}
+
+func graphemeBreaksBytes(bs: in [u8]) -> List!(usize) {
+    var breaks = List.new!(usize)();
+    if bs.len() == 0usize { return breaks; }
+    breaks.push(0usize);
+    var pos: usize = 0usize;
+    var prev_cp: u32 = 0u32;
+    var ri_count: usize = 0usize;
+    var first = true;
+    while pos < bs.len() {
+        let (ch, n) = utf8.decodeChar(bs[pos..bs.len()]);
+        let cp = cast!(u32)(ch);
+        if first {
+            first = false;
+            if isRegionalIndicator(cp) { ri_count = 1usize; }
+        } else {
+            var should_break = true;
+            // GB3: CR x LF
+            if prev_cp == 0x0Du32 && cp == 0x0Au32 { should_break = false; }
+            // GB9: x (Extend | ZWJ)
+            else if isExtend(cp) || cp == 0x200Du32 { should_break = false; }
+            // GB11: ZWJ x Extended_Pictographic (simplified: after ZWJ keep together)
+            else if prev_cp == 0x200Du32 && cp >= 0x2000u32 { should_break = false; }
+            // GB12/13: Regional Indicator pairs
+            else if isRegionalIndicator(prev_cp) && isRegionalIndicator(cp) && (ri_count % 2usize) == 1usize {
+                should_break = false;
+            }
+            if should_break {
+                breaks.push(pos);
+                if isRegionalIndicator(cp) { ri_count = 1usize; } else { ri_count = 0usize; }
+            } else {
+                if isRegionalIndicator(cp) { ri_count += 1usize; }
+            }
+        }
+        prev_cp = cp;
+        pos += n;
+    }
+    breaks.push(bs.len());
+    return breaks;
+}
+
+// Returns UTF-8 byte boundary offsets of extended grapheme clusters in `s`, including `0` and `s.len()`.
+// Returns an empty list for an empty string. Handles CRLF pairs, combining marks, ZWJ sequences,
+// and paired Regional Indicator flag sequences.
+pub func graphemeBreaks(s: in str) -> List!(usize) {
+    return graphemeBreaksBytes(s.bytes());
+}

@@ -1,0 +1,15 @@
+// EXPECT_ERROR: exclusivity
+func grow(s: inout String) -> i32 {
+    s.pushStr("grow_buffer_past_capacity");
+    return 0;
+}
+
+func useStr(v: in str, n: i32) {
+    let _ = v.len();
+    let _ = n;
+}
+
+func main() {
+    var s = String.from("hello");
+    useStr(s, grow(s));
+}

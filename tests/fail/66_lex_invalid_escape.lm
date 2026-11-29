@@ -1,0 +1,5 @@
+// EXPECT_ERROR: escape
+func main() {
+    let c = '\q';
+    let _ = c;
+}

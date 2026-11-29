@@ -1,0 +1,6 @@
+// EXPECT_ERROR: cast
+enum Color { Red, Blue }
+func main() {
+    let c = cast!(Color)(0);
+    let _ = c;
+}

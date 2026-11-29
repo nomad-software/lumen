@@ -1,0 +1,177 @@
+// Exhaustive unit tests for std.testing.assert.
+// Note: sibling of std/testing/assert.lm, so assert functions are directly in scope (no self-import).
+
+import std.math;
+import std.testing;
+import std.time;
+
+@test(shouldPanic)
+func testFailAlwaysPanics() {
+    fail("deliberate failure");
+}
+
+@test
+func testBooleansAndFailViaPanics() {
+    isTrue(true, "true is true");
+    isFalse(false, "false is false");
+
+    panics(func() { fail("boom"); }, "fail panics");
+    panics(func() { isTrue(false, "bad true"); }, "isTrue(false) panics");
+    panics(func() { isFalse(true, "bad false"); }, "isFalse(true) panics");
+}
+
+@test
+func testResultAndOptionUnwrappingAssertions() {
+    let ok_res: Result!(i32, String) = Ok(42);
+    let v = isOk(ok_res, "unwrap ok");
+    eqI64(cast!(i64)(v), 42i64, "isOk returned 42");
+
+    let err_res: Result!(i32, String) = Err(String.from("oops"));
+    let e = isErr(err_res, "unwrap err");
+    eqStr(e, "oops", "isErr returned oops");
+
+    let some_opt: Option!(i32) = Some(99);
+    let sv = isSome(some_opt, "unwrap some");
+    eqI64(cast!(i64)(sv), 99i64, "isSome returned 99");
+
+    let none_opt: Option!(i32) = None;
+    isNone(none_opt, "isNone passes");
+
+    // Panic paths
+    panics(func() {
+        let r: Result!(i32, i32) = Err(1);
+        let _ = isOk(r, "expected Ok");
+    }, "isOk on Err panics");
+    panics(func() {
+        let r: Result!(i32, i32) = Ok(1);
+        let _ = isErr(r, "expected Err");
+    }, "isErr on Ok panics");
+    panics(func() {
+        let o: Option!(i32) = None;
+        let _ = isSome(o, "expected Some");
+    }, "isSome on None panics");
+    panics(func() {
+        let o: Option!(i32) = Some(7);
+        isNone(o, "expected None");
+    }, "isNone on Some panics");
+}
+
+@test
+func testEqualityOrderingAndApproxEq() {
+    let t1: i32 = 10;
+    let t2: i32 = 10;
+    let t3: i32 = 20;
+
+    eq!(i32)(t1, t2, "eq i32");
+    ne!(i32)(t1, t3, "ne i32");
+    panics(func() { eq!(i32)(t1, t3, "eq mismatch"); }, "eq mismatch panics");
+    panics(func() { ne!(i32)(t1, t2, "ne mismatch"); }, "ne mismatch panics");
+
+    eqI64(-5i64, -5i64, "eqI64");
+    panics(func() { eqI64(1i64, 2i64, "eqI64 fail"); }, "eqI64 panics");
+
+    eqUsize(12usize, 12usize, "eqUsize");
+    panics(func() { eqUsize(1usize, 2usize, "eqUsize fail"); }, "eqUsize panics");
+
+    eqStr("lumen", "lumen", "eqStr");
+    panics(func() { eqStr("a", "b", "eqStr fail"); }, "eqStr panics");
+
+    approxEq(1.0, 1.005, 0.01, "approxEq within eps");
+    approxEq(1.0, 1.25, 0.25, "approxEq at exact binary boundary");
+    panics(func() { approxEq(1.0, 1.02, 0.01, "approxEq outside"); }, "approxEq outside panics");
+    panics(func() { approxEq(math.nan(), 1.0, 0.1, "approxEq NaN a"); }, "approxEq NaN a panics");
+    panics(func() { approxEq(1.0, math.nan(), 0.1, "approxEq NaN b"); }, "approxEq NaN b panics");
+
+    lt(1i64, 2i64, "lt");
+    le(2i64, 2i64, "le eq");
+    le(1i64, 2i64, "le less");
+    gt(3i64, 2i64, "gt");
+    ge(2i64, 2i64, "ge eq");
+    ge(3i64, 2i64, "ge greater");
+    inRange(0i64, 0i64, 10i64, "inRange lo");
+    inRange(5i64, 0i64, 10i64, "inRange mid");
+    inRange(10i64, 0i64, 10i64, "inRange hi");
+
+    panics(func() { lt(2i64, 2i64, "lt fail"); }, "lt eq panics");
+    panics(func() { le(3i64, 2i64, "le fail"); }, "le gt panics");
+    panics(func() { gt(2i64, 2i64, "gt fail"); }, "gt eq panics");
+    panics(func() { ge(1i64, 2i64, "ge fail"); }, "ge lt panics");
+    panics(func() { inRange(-1i64, 0i64, 10i64, "below lo"); }, "inRange below panics");
+    panics(func() { inRange(11i64, 0i64, 10i64, "above hi"); }, "inRange above panics");
+}
+
+@test
+func testStringAndSliceAssertions() {
+    contains("hello world", "world", "contains match");
+    contains("hello", "", "contains empty needle");
+    notContains("hello world", "xyz", "notContains");
+    notContains("hi", "longer", "notContains longer needle");
+
+    startsWith("prefix_body", "prefix", "startsWith");
+    startsWith("abc", "", "startsWith empty");
+    endsWith("body_suffix", "suffix", "endsWith");
+    endsWith("abc", "", "endsWith empty");
+
+    isEmpty("", "isEmpty");
+    notEmpty("x", "notEmpty");
+
+    let b1: [3]u8 = [1u8, 2u8, 3u8];
+    let b2: [3]u8 = [1u8, 2u8, 3u8];
+    let b3: [3]u8 = [1u8, 9u8, 3u8];
+    let b4: [2]u8 = [1u8, 2u8];
+    let b_empty: [0]u8 = [];
+    eqBytes(b1, b2, "eqBytes equal");
+    eqBytes(b_empty, b_empty, "eqBytes empty");
+
+    let s1: [2]i32 = [1, 2];
+    let s2: [2]i32 = [1, 2];
+    let s3: [2]i32 = [1, 9];
+    let s4: [1]i32 = [1];
+    eqSlice!(i32)(s1, s2, "eqSlice equal");
+
+    // Panic paths
+    panics(func() { contains("hello", "xyz", "missing"); }, "contains miss panics");
+    panics(func() { contains("hi", "hello", "needle longer"); }, "contains longer panics");
+    panics(func() { notContains("hello", "ell", "present"); }, "notContains hit panics");
+    panics(func() { startsWith("hello", "world", "bad pre"); }, "startsWith miss panics");
+    panics(func() { startsWith("hi", "hello", "long pre"); }, "startsWith long panics");
+    panics(func() { endsWith("hello", "world", "bad suf"); }, "endsWith miss panics");
+    panics(func() { endsWith("hi", "hello", "long suf"); }, "endsWith long panics");
+    panics(func() { isEmpty("nonempty", "not empty"); }, "isEmpty panics");
+    panics(func() { notEmpty("", "empty"); }, "notEmpty panics");
+    panics(func() { eqBytes(b1, b3, "byte diff"); }, "eqBytes diff panics");
+    panics(func() { eqBytes(b1, b4, "byte len diff"); }, "eqBytes len panics");
+    panics(func() { eqSlice!(i32)(s1, s3, "slice diff"); }, "eqSlice diff panics");
+    panics(func() { eqSlice!(i32)(s1, s4, "slice len diff"); }, "eqSlice len panics");
+}
+
+@test
+func testPanicsMetaAndEventually() {
+    // panics() itself panics if the inner closure does NOT trap
+    let meta = testing.expectTrap(func() {
+        panics(func() {
+            let _ = 1 + 1;
+        }, "inner did not panic");
+    });
+    isTrue(meta, "panics() traps when closure succeeds without panicking");
+
+    // eventually succeeds immediately
+    eventually(time.ms(20u64), time.ms(1u64), func() -> bool {
+        return true;
+    }, "immediate true");
+
+    // eventually succeeds after several polls
+    var polls: i32 = 0;
+    eventually(time.ms(100u64), time.ms(1u64), func() -> bool {
+        polls += 1;
+        return polls >= 3;
+    }, "true on third poll");
+    eqI64(cast!(i64)(polls), 3i64, "polled 3 times");
+
+    // eventually panics when condition stays false past timeout
+    panics(func() {
+        eventually(time.ms(5u64), time.ms(1u64), func() -> bool {
+            return false;
+        }, "never true");
+    }, "eventually times out and panics");
+}

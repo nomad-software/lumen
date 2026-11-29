@@ -1,0 +1,9 @@
+// EXPECT_ERROR: data race
+import std.fmt;
+func main() {
+    var buf: [16]u8 = [0u8; 16];
+    scope {
+        spawn { let _ = fmt.bprintf(buf, "aaaa"); }
+        spawn { let _ = fmt.bprintf(buf, "bbbb"); }
+    }
+}

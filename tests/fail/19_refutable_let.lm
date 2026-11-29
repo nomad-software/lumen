@@ -1,0 +1,6 @@
+// EXPECT_ERROR: refutable
+func main() {
+    let opt: Option!(i32) = Some(1);
+    let Some(x) = opt;
+    let _ = x;
+}

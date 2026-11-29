@@ -1,0 +1,5 @@
+// EXPECT_ERROR: unsafe
+func f(p: *const i32) -> usize {
+    return cast!(usize)(p);
+}
+func main() {}

@@ -1,0 +1,278 @@
+// Line-based TOML subset document representation, parser, and serializer.
+// Supports `[section]` headers, `#` comments, quoted strings, 64-bit integers, booleans, and string arrays.
+
+import std.strings;
+import std.parse;
+import std.fmt;
+
+struct TomlEntry {
+    key: String,
+    kind: u8, // 0 = str, 1 = int, 2 = bool, 3 = array of str
+    sval: String,
+    ival: i64,
+    bval: bool,
+    aval: List!(String),
+}
+
+// Flat key-value TOML document storing typed entries keyed by dotted section paths.
+pub struct Doc {
+    entries: List!(TomlEntry),
+}
+
+// Creates an empty TOML `Doc`.
+pub func docNew() -> Doc {
+    return Doc { entries: List.new!(TomlEntry)() };
+}
+
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+func findIdx(self: in Doc, key: in str) -> Option!(usize) {
+    for i in 0usize..self.entries.len() {
+        var hit = false;
+        self.entries.withRef(i, func(e: in TomlEntry) {
+            if strEq(e.key, key) { hit = true; }
+        });
+        if hit { return Some(i); }
+    }
+    return None;
+}
+
+// Inserts or overwrites `key` in `self` with string value `val`.
+pub func setStr(self: inout Doc, key: in str, val: in str) {
+    let e = TomlEntry { key: String.from(key), kind: 0u8, sval: String.from(val), ival: 0i64, bval: false, aval: List.new!(String)() };
+    match findIdx(self, key) {
+        Some(i) => { let _ = self.entries.replace(i, e); }
+        None => { self.entries.push(e); }
+    }
+}
+
+// Inserts or overwrites `key` in `self` with 64-bit signed integer value `val`.
+pub func setInt(self: inout Doc, key: in str, val: i64) {
+    let e = TomlEntry { key: String.from(key), kind: 1u8, sval: String.new(), ival: val, bval: false, aval: List.new!(String)() };
+    match findIdx(self, key) {
+        Some(i) => { let _ = self.entries.replace(i, e); }
+        None => { self.entries.push(e); }
+    }
+}
+
+// Inserts or overwrites `key` in `self` with boolean value `val`.
+pub func setBool(self: inout Doc, key: in str, val: bool) {
+    let e = TomlEntry { key: String.from(key), kind: 2u8, sval: String.new(), ival: 0i64, bval: val, aval: List.new!(String)() };
+    match findIdx(self, key) {
+        Some(i) => { let _ = self.entries.replace(i, e); }
+        None => { self.entries.push(e); }
+    }
+}
+
+// Inserts or overwrites `key` in `self` with string array `vals`.
+pub func setArray(self: inout Doc, key: in str, vals: own List!(String)) {
+    let e = TomlEntry { key: String.from(key), kind: 3u8, sval: String.new(), ival: 0i64, bval: false, aval: vals };
+    match findIdx(self, key) {
+        Some(i) => { let _ = self.entries.replace(i, e); }
+        None => { self.entries.push(e); }
+    }
+}
+
+// Looks up `key` in `self` and returns its string value, or `None` if absent or of another type.
+pub func getStr(self: in Doc, key: in str) -> Option!(String) {
+    match findIdx(self, key) {
+        None => { return None; }
+        Some(i) => {
+            var out: Option!(String) = None;
+            self.entries.withRef(i, func(e: in TomlEntry) {
+                if e.kind == 0u8 { out = Some(String.from(e.sval)); }
+            });
+            return out;
+        }
+    }
+}
+
+// Looks up `key` in `self` and returns its `i64` value, or `None` if absent or of another type.
+pub func getInt(self: in Doc, key: in str) -> Option!(i64) {
+    match findIdx(self, key) {
+        None => { return None; }
+        Some(i) => {
+            var out: Option!(i64) = None;
+            self.entries.withRef(i, func(e: in TomlEntry) {
+                if e.kind == 1u8 { out = Some(e.ival); }
+            });
+            return out;
+        }
+    }
+}
+
+// Looks up `key` in `self` and returns its `bool` value, or `None` if absent or of another type.
+pub func getBool(self: in Doc, key: in str) -> Option!(bool) {
+    match findIdx(self, key) {
+        None => { return None; }
+        Some(i) => {
+            var out: Option!(bool) = None;
+            self.entries.withRef(i, func(e: in TomlEntry) {
+                if e.kind == 2u8 { out = Some(e.bval); }
+            });
+            return out;
+        }
+    }
+}
+
+func cloneStrList(xs: in [String]) -> List!(String) {
+    var out = List.withCap!(String)(xs.len());
+    for i in 0usize..xs.len() { out.push(String.from(xs[i])); }
+    return out;
+}
+
+// Looks up `key` in `self` and returns a cloned string array, or `None` if absent or of another type.
+pub func getArray(self: in Doc, key: in str) -> Option!(List!(String)) {
+    match findIdx(self, key) {
+        None => { return None; }
+        Some(i) => {
+            var out: Option!(List!(String)) = None;
+            self.entries.withRef(i, func(e: in TomlEntry) {
+                if e.kind == 3u8 { out = Some(cloneStrList(e.aval)); }
+            });
+            return out;
+        }
+    }
+}
+
+// Returns all keys in `self` whose names start with `prefix`, preserving insertion order.
+pub func keysWithPrefix(self: in Doc, prefix: in str) -> List!(String) {
+    var out = List.new!(String)();
+    for i in 0usize..self.entries.len() {
+        self.entries.withRef(i, func(e: in TomlEntry) {
+            if strings.startsWith(e.key, prefix) {
+                out.push(String.from(e.key));
+            }
+        });
+    }
+    return out;
+}
+
+func stripCommentBytes(bs: in [u8]) -> String {
+    var in_quote = false;
+    var esc = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if esc { esc = false; continue; }
+        if in_quote {
+            if b == 92u8 { esc = true; }
+            else if b == 34u8 { in_quote = false; }
+        } else {
+            if b == 34u8 { in_quote = true; }
+            else if b == 35u8 { return String.fromUtf8(bs[0usize..i]).orPanic("toml utf8"); }
+        }
+    }
+    return String.fromUtf8(bs).orPanic("toml utf8");
+}
+
+func parseStrArray(s: in str) -> Result!(List!(String), String) {
+    var out = List.new!(String)();
+    let t = strings.trim(s);
+    if !strings.startsWith(t, "[") || !strings.endsWith(t, "]") {
+        return Err(String.from("invalid TOML array"));
+    }
+    let inner = sliceStr(t.bytes(), 1usize, t.len() - 1usize);
+    let trimmed = strings.trim(inner);
+    if trimmed.len() == 0usize { return Ok(out); }
+    let parts = strings.split(trimmed, ",");
+    for i in 0usize..parts.len() {
+        let item = strings.trim(parts[i]);
+        if item.len() == 0usize { continue; }
+        if strings.startsWith(item, "\"") && strings.endsWith(item, "\"") {
+            match parse.unquote(item) {
+                Ok(u) => { out.push(u); }
+                Err(_) => { return Err(String.from("invalid quoted array item")); }
+            }
+        } else {
+            out.push(item);
+        }
+    }
+    return Ok(out);
+}
+
+func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
+    return String.fromUtf8(bs[lo..hi]).orPanic("toml slice");
+}
+
+// Parses TOML text `src` into a `Doc`.
+// Section headers `[name]` prefix subsequent keys with `"name."`.
+// Returns an error message string on malformed key/value lines, invalid literals, or unclosed arrays.
+pub func parseDoc(src: in str) -> Result!(Doc, String) {
+    var doc = docNew();
+    var section = String.new();
+    let lines = strings.splitLines(src);
+    for i in 0usize..lines.len() {
+        let clean = stripCommentBytes(lines[i].bytes());
+        let line = strings.trim(clean);
+        if line.len() == 0usize { continue; }
+        if strings.startsWith(line, "[") && strings.endsWith(line, "]") {
+            let inner = sliceStr(line.bytes(), 1usize, line.len() - 1usize);
+            section = strings.trim(inner);
+            continue;
+        }
+        var lhs = String.new();
+        var rhs = String.new();
+        let has_eq = strings.splitOnce(line, "=", func(a: in str, b: in str) {
+            lhs = strings.trim(a);
+            rhs = strings.trim(b);
+        });
+        if !has_eq || lhs.len() == 0usize {
+            return Err(String.from("expected key = value in TOML"));
+        }
+        var full_key = String.new();
+        if section.len() > 0usize {
+            full_key.pushStr(section);
+            full_key.push('.');
+        }
+        full_key.pushStr(lhs);
+
+        if strings.startsWith(rhs, "\"") && strings.endsWith(rhs, "\"") {
+            match parse.unquote(rhs) {
+                Ok(u) => { doc.setStr(full_key, u); }
+                Err(_) => { return Err(String.from("invalid TOML string literal")); }
+            }
+        } else if strings.startsWith(rhs, "[") {
+            let arr = parseStrArray(rhs)?;
+            doc.setArray(full_key, arr);
+        } else if strEq(rhs, "true") {
+            doc.setBool(full_key, true);
+        } else if strEq(rhs, "false") {
+            doc.setBool(full_key, false);
+        } else {
+            match parse.toI64(rhs) {
+                Ok(iv) => { doc.setInt(full_key, iv); }
+                Err(_) => { return Err(String.from("invalid TOML value")); }
+            }
+        }
+    }
+    return Ok(doc);
+}
+
+func formatEntry(e: in TomlEntry, out: inout String) {
+    out.pushStr(e.key);
+    out.pushStr(" = ");
+    if e.kind == 0u8 {
+        out.pushStr(fmt.quote(e.sval));
+    } else if e.kind == 1u8 {
+        out.pushStr(fmt.i64Str(e.ival));
+    } else if e.kind == 2u8 {
+        out.pushStr(fmt.boolStr(e.bval));
+    } else {
+        out.push('[');
+        for k in 0usize..e.aval.len() {
+            if k > 0usize { out.pushStr(", "); }
+            out.pushStr(fmt.quote(e.aval[k]));
+        }
+        out.push(']');
+    }
+    out.push('\n');
+}
+
+// Serializes all entries in `doc` as newline-delimited `key = value` TOML lines.
+pub func stringify(doc: in Doc) -> String {
+    var out = String.new();
+    for i in 0usize..doc.entries.len() {
+        doc.entries.withRef(i, func(e: in TomlEntry) { formatEntry(e, out); });
+    }
+    return out;
+}

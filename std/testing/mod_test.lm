@@ -1,0 +1,43 @@
+// Exhaustive unit tests for std.testing.
+
+import std.testing.assert;
+
+@test
+func testExpectTrapReturnsTrueOnPanicAndFalseOnSuccess() {
+    let trapped = expectTrap(func() {
+        panic("intentional trap");
+    });
+    assert.isTrue(trapped, "expectTrap returns true when closure panics");
+
+    let clean = expectTrap(func() {
+        let x = 1 + 2;
+        let _ = x;
+    });
+    assert.isFalse(clean, "expectTrap returns false when closure returns normally");
+}
+
+@test(shouldPanic)
+func testShouldPanicAttribute() {
+    panic("expected panic for shouldPanic test");
+}
+
+@test
+func testTestSuiteCountersAndSummary() {
+    var suite = testSuiteNew("unit_suite");
+    assert.eqStr(suite.name, "unit_suite", "suite name");
+    assert.eqUsize(suite.passed, 0usize, "initial passed == 0");
+    assert.eqUsize(suite.failed, 0usize, "initial failed == 0");
+    assert.eqUsize(suite.skipped, 0usize, "initial skipped == 0");
+
+    suite.pass("case_a");
+    suite.pass("case_b");
+    suite.skip("case_c", "not applicable");
+    assert.eqUsize(suite.passed, 2usize, "passed == 2");
+    assert.eqUsize(suite.failed, 0usize, "failed == 0");
+    assert.eqUsize(suite.skipped, 1usize, "skipped == 1");
+    assert.eqI64(cast!(i64)(suite.summary()), 0i64, "summary returns 0 with 0 failures");
+
+    suite.fail("case_d", "mismatch");
+    assert.eqUsize(suite.failed, 1usize, "failed == 1");
+    assert.eqI64(cast!(i64)(suite.summary()), 1i64, "summary returns 1 with >=1 failure");
+}

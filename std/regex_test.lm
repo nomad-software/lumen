@@ -1,0 +1,260 @@
+// Exhaustive unit tests for std.regex.
+
+import std.testing.assert;
+
+func isSyntaxErr(e: in Error) -> bool {
+    return match e { Error.SyntaxError(_) => true, _ => false };
+}
+
+func isTooManyGroups(e: in Error) -> bool {
+    return match e { Error.TooManyGroups => true, _ => false };
+}
+
+func isUnclosedGroup(e: in Error) -> bool {
+    return match e { Error.UnclosedGroup => true, _ => false };
+}
+
+func isUnclosedClass(e: in Error) -> bool {
+    return match e { Error.UnclosedClass => true, _ => false };
+}
+
+func isInvalidQuant(e: in Error) -> bool {
+    return match e { Error.InvalidQuantifier => true, _ => false };
+}
+
+@test
+func testCompileErrors() {
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(compile("abc\\"), "trailing backslash")), "trailing backslash");
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(compile("a)b"), "stray rparen")), "stray rparen");
+
+    assert.isTrue(isUnclosedGroup(assert.isErr!(Regex, Error)(compile("(abc"), "unclosed group")), "unclosed group");
+    assert.isTrue(isUnclosedGroup(assert.isErr!(Regex, Error)(compile("((a)"), "nested unclosed")), "nested unclosed");
+
+    assert.isTrue(isUnclosedClass(assert.isErr!(Regex, Error)(compile("[abc"), "unclosed class")), "unclosed class");
+    assert.isTrue(isUnclosedClass(assert.isErr!(Regex, Error)(compile("[a\\"), "unclosed class esc")), "unclosed class esc");
+    assert.isTrue(isUnclosedClass(assert.isErr!(Regex, Error)(compile("[^"), "unclosed negated class")), "unclosed negated");
+
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("*a"), "leading *")), "leading *");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("+a"), "leading +")), "leading +");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("?a"), "leading ?")), "leading ?");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("a{3,2}"), "reversed bounds")), "reversed bounds");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("a{200}"), "bound > 128")), "bound > 128");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("a{1,200}"), "max > 128")), "max > 128");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("a{2,x}"), "bad max")), "bad max");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(compile("a{2"), "unclosed brace")), "unclosed brace");
+
+    // 31 explicit groups succeed (group 0 + 31 = 32); 32 explicit groups fail with TooManyGroups
+    var p31 = String.new();
+    for _ in 0usize..31usize { p31.pushStr("(a)"); }
+    let r31 = assert.isOk!(Regex, Error)(compile(p31), "31 groups ok");
+    var t31 = String.new();
+    for _ in 0usize..31usize { t31.push('a'); }
+    let c31 = assert.isSome!(Captures)(r31.captures(t31), "31 groups match");
+    assert.eqUsize(c31.groupCount(), 32usize, "31 explicit + group 0");
+
+    var p32 = String.from(p31);
+    p32.pushStr("(a)");
+    assert.isTrue(isTooManyGroups(assert.isErr!(Regex, Error)(compile(p32), "32 groups err")), "TooManyGroups");
+}
+
+@test
+func testLiteralsAnchorsDotAndEscapes() {
+    let empty = assert.isOk!(Regex, Error)(compile(""), "empty pattern");
+    let em = assert.isSome!(Match)(empty.find("abc"), "empty matches at 0");
+    assert.eqUsize(em.start, 0usize, "empty start");
+    assert.eqUsize(em.end, 0usize, "empty end");
+
+    let dot = assert.isOk!(Regex, Error)(compile("^a.b$"), "dot");
+    assert.isTrue(dot.isMatch("axb"), "dot matches x");
+    assert.isFalse(dot.isMatch("a\nb"), "dot does not match newline");
+    assert.isFalse(dot.isMatch("ab"), "dot needs a char");
+
+    let anc_empty = assert.isOk!(Regex, Error)(compile("^$"), "bol eol");
+    assert.isTrue(anc_empty.isMatch(""), "^$ matches empty");
+    assert.isFalse(anc_empty.isMatch("a"), "^$ rejects non-empty");
+
+    let esc = assert.isOk!(Regex, Error)(compile("^a\\tb\\nc\\r\\.\\*\\[\\($"), "escapes");
+    assert.isTrue(esc.isMatch("a\tb\nc\r.*[("), "escapes match");
+
+    // Unquantified literal '{' followed by non-digit is treated literally
+    let brace = assert.isOk!(Regex, Error)(compile("a{x}"), "literal brace");
+    assert.isTrue(brace.isMatch("a{x}"), "literal brace matches");
+}
+
+@test
+func testCharacterClassesAndShorthands() {
+    let cls = assert.isOk!(Regex, Error)(compile("^[a-f0-9]+$"), "hex class");
+    assert.isTrue(cls.isMatch("dead09"), "hex ok");
+    assert.isFalse(cls.isMatch("deadg"), "hex rejects g");
+
+    let neg = assert.isOk!(Regex, Error)(compile("^[^0-9]+$"), "negated class");
+    assert.isTrue(neg.isMatch("abc!"), "negated ok");
+    assert.isFalse(neg.isMatch("ab3c"), "negated rejects digit");
+
+    // Literal ']' as first char inside [...] and [^...]
+    let rbr = assert.isOk!(Regex, Error)(compile("^[]a]+$"), "literal ] in class");
+    assert.isTrue(rbr.isMatch("]a]"), "literal ] matches");
+    assert.isFalse(rbr.isMatch("]b"), "literal ] rejects b");
+
+    let nrbr = assert.isOk!(Regex, Error)(compile("^[^]a]+$"), "negated literal ]");
+    assert.isTrue(nrbr.isMatch("xyz"), "negated ] ok");
+    assert.isFalse(nrbr.isMatch("x]y"), "negated ] rejects ]");
+
+    // Literal '-' at end of class and escaped range
+    let dash = assert.isOk!(Regex, Error)(compile("^[a-]+$"), "trailing dash");
+    assert.isTrue(dash.isMatch("a-a"), "trailing dash ok");
+
+    // Shorthands standalone and inside character class
+    let sh = assert.isOk!(Regex, Error)(compile("^\\d\\D\\w\\W\\s\\S$"), "shorthands");
+    assert.isTrue(sh.isMatch("5!_@ Z"), "shorthands match");
+    assert.isTrue(sh.isMatch("9?a-\t#"), "shorthands match tab");
+    assert.isFalse(sh.isMatch("a!_@ Z"), "shorthands \\d rejects a");
+    assert.isFalse(sh.isMatch("59_@ Z"), "shorthands \\D rejects 9");
+
+    let in_cls = assert.isOk!(Regex, Error)(compile("^[\\d\\s]+$"), "shorthand in class");
+    assert.isTrue(in_cls.isMatch("12 34\t5"), "in class match");
+    assert.isFalse(in_cls.isMatch("12a"), "in class rejects a");
+}
+
+@test
+func testQuantifiersGreedyAndLazy() {
+    // Greedy vs lazy * and +
+    let g_star = assert.isOk!(Regex, Error)(compile("a.*b"), "greedy .*");
+    let m1 = assert.isSome!(Match)(g_star.find("axbxb"), "greedy find");
+    assert.eqUsize(m1.start, 0usize, "greedy start");
+    assert.eqUsize(m1.end, 5usize, "greedy end");
+
+    let l_star = assert.isOk!(Regex, Error)(compile("a.*?b"), "lazy .*?");
+    let m2 = assert.isSome!(Match)(l_star.find("axbxb"), "lazy find");
+    assert.eqUsize(m2.start, 0usize, "lazy start");
+    assert.eqUsize(m2.end, 3usize, "lazy end");
+
+    let g_plus = assert.isOk!(Regex, Error)(compile("a+"), "greedy +");
+    assert.eqUsize(assert.isSome!(Match)(g_plus.find("aaaa"), "g_plus").end, 4usize, "greedy + end");
+
+    let l_plus = assert.isOk!(Regex, Error)(compile("a+?"), "lazy +?");
+    assert.eqUsize(assert.isSome!(Match)(l_plus.find("aaaa"), "l_plus").end, 1usize, "lazy +? end");
+
+    let g_opt = assert.isOk!(Regex, Error)(compile("ab?"), "greedy ?");
+    assert.eqUsize(assert.isSome!(Match)(g_opt.find("ab"), "g_opt").end, 2usize, "greedy ? end");
+
+    let l_opt = assert.isOk!(Regex, Error)(compile("ab??"), "lazy ??");
+    assert.eqUsize(assert.isSome!(Match)(l_opt.find("ab"), "l_opt").end, 1usize, "lazy ?? end");
+
+    // Counted quantifiers {m}, {m,}, {m,}?, {m,n}, {m,n}?, {0}
+    let q_exact = assert.isOk!(Regex, Error)(compile("^a{3}$"), "{3}");
+    assert.isFalse(q_exact.isMatch("aa"), "{3} rejects 2");
+    assert.isTrue(q_exact.isMatch("aaa"), "{3} matches 3");
+    assert.isFalse(q_exact.isMatch("aaaa"), "{3} rejects 4");
+
+    let q_zero = assert.isOk!(Regex, Error)(compile("^a{0}b$"), "{0}");
+    assert.isTrue(q_zero.isMatch("b"), "{0} matches b");
+    assert.isFalse(q_zero.isMatch("ab"), "{0} rejects ab");
+
+    let q_unb = assert.isOk!(Regex, Error)(compile("a{2,}"), "{2,}");
+    assert.isFalse(q_unb.isMatch("a"), "{2,} rejects 1");
+    assert.eqUsize(assert.isSome!(Match)(q_unb.find("aaaa"), "{2,} greedy").end, 4usize, "{2,} greedy");
+
+    let q_unb_lazy = assert.isOk!(Regex, Error)(compile("a{2,}?"), "{2,}?");
+    assert.eqUsize(assert.isSome!(Match)(q_unb_lazy.find("aaaa"), "{2,}? lazy").end, 2usize, "{2,}? lazy");
+
+    let q_range = assert.isOk!(Regex, Error)(compile("a{2,4}"), "{2,4}");
+    assert.eqUsize(assert.isSome!(Match)(q_range.find("aaaaaa"), "{2,4} greedy").end, 4usize, "{2,4} greedy");
+
+    let q_range_lazy = assert.isOk!(Regex, Error)(compile("a{2,4}?"), "{2,4}?");
+    assert.eqUsize(assert.isSome!(Match)(q_range_lazy.find("aaaaaa"), "{2,4}? lazy").end, 2usize, "{2,4}? lazy");
+}
+
+@test
+func testAlternationAndCaptures() {
+    // 3-way alternation and leftmost-first branch priority
+    let alt3 = assert.isOk!(Regex, Error)(compile("^(cat|dog|bird)$"), "3-way alt");
+    assert.isTrue(alt3.isMatch("cat"), "cat");
+    assert.isTrue(alt3.isMatch("dog"), "dog");
+    assert.isTrue(alt3.isMatch("bird"), "bird");
+    assert.isFalse(alt3.isMatch("fish"), "fish");
+
+    let prio1 = assert.isOk!(Regex, Error)(compile("a|ab"), "leftmost-first a|ab");
+    assert.eqUsize(assert.isSome!(Match)(prio1.find("ab"), "a|ab").end, 1usize, "a|ab picks a");
+
+    let prio2 = assert.isOk!(Regex, Error)(compile("ab|a"), "leftmost-first ab|a");
+    assert.eqUsize(assert.isSome!(Match)(prio2.find("ab"), "ab|a").end, 2usize, "ab|a picks ab");
+
+    // Non-capturing, nested, optional non-participating, and out-of-bounds groups
+    let re = assert.isOk!(Regex, Error)(compile("(?:pre-)?(([a-z]+)(-[0-9]+)?)"), "complex caps");
+    let c1 = assert.isSome!(Captures)(re.captures("pre-foo-42"), "caps 1");
+    assert.eqUsize(c1.groupCount(), 4usize, "groupCount 4");
+    let g0 = assert.isSome!(Match)(c1.group(0usize), "g0");
+    let g1 = assert.isSome!(Match)(c1.group(1usize), "g1");
+    let g2 = assert.isSome!(Match)(c1.group(2usize), "g2");
+    let g3 = assert.isSome!(Match)(c1.group(3usize), "g3");
+    assert.eqUsize(g0.start, 0usize, "g0.start");
+    assert.eqUsize(g0.end, 10usize, "g0.end");
+    assert.eqUsize(g1.start, 4usize, "g1.start");
+    assert.eqUsize(g1.end, 10usize, "g1.end");
+    assert.eqUsize(g2.start, 4usize, "g2.start");
+    assert.eqUsize(g2.end, 7usize, "g2.end");
+    assert.eqUsize(g3.start, 7usize, "g3.start");
+    assert.eqUsize(g3.end, 10usize, "g3.end");
+    assert.isNone!(Match)(c1.group(4usize), "oob group 4");
+
+    // Optional group 3 does not participate when matching "bar"
+    let c2 = assert.isSome!(Captures)(re.captures("bar"), "caps 2");
+    assert.eqUsize(assert.isSome!(Match)(c2.group(2usize), "c2 g2").end, 3usize, "c2 g2 end");
+    assert.isNone!(Match)(c2.group(3usize), "unmatched optional group is None");
+    assert.isNone!(Captures)(re.captures("123"), "no match returns None");
+}
+
+@test
+func testFindAllReplaceSplitAndRedosResistance() {
+    let nums = assert.isOk!(Regex, Error)(compile("\\d+"), "nums");
+    let ms = nums.findAll("x10y200z3");
+    assert.eqUsize(ms.len(), 3usize, "findAll 3");
+    assert.eqUsize(ms[0usize].start, 1usize, "m0 start");
+    assert.eqUsize(ms[0usize].end, 3usize, "m0 end");
+    assert.eqUsize(ms[1usize].start, 4usize, "m1 start");
+    assert.eqUsize(ms[1usize].end, 7usize, "m1 end");
+    assert.eqUsize(ms[2usize].start, 8usize, "m2 start");
+    assert.eqUsize(ms[2usize].end, 9usize, "m2 end");
+
+    assert.eqUsize(nums.findAll("no digits").len(), 0usize, "findAll none");
+    assert.eqStr(nums.replace("a1b22c3", "#"), "a#b22c3", "replace first");
+    assert.eqStr(nums.replace("abc", "#"), "abc", "replace no match");
+    assert.eqStr(nums.replaceAll("a1b22c3", "#"), "a#b#c#", "replaceAll");
+    assert.eqStr(nums.replaceAll("a1b22c3", ""), "abc", "replaceAll delete");
+
+    // Zero-length matches in findAll & replaceAll
+    let z = assert.isOk!(Regex, Error)(compile("a*"), "zero-len a*");
+    let zm = z.findAll("b");
+    assert.eqUsize(zm.len(), 2usize, "zero-len findAll on b");
+    assert.eqStr(z.replaceAll("b", "X"), "XbX", "zero-len replaceAll on b");
+
+    // split
+    let sep = assert.isOk!(Regex, Error)(compile("[,;]\\s*"), "sep");
+    let sp1 = sep.split("one, two;   three");
+    assert.eqUsize(sp1.len(), 3usize, "split 3");
+    assert.eqStr(sp1[0usize], "one", "sp1[0]");
+    assert.eqStr(sp1[1usize], "two", "sp1[1]");
+    assert.eqStr(sp1[2usize], "three", "sp1[2]");
+
+    let sp_none = sep.split("plain");
+    assert.eqUsize(sp_none.len(), 1usize, "split no match");
+    assert.eqStr(sp_none[0usize], "plain", "sp_none[0]");
+
+    let sp_edge = sep.split(",a,");
+    assert.eqUsize(sp_edge.len(), 3usize, "split leading/trailing sep");
+    assert.eqStr(sp_edge[0usize], "", "sp_edge[0]");
+    assert.eqStr(sp_edge[1usize], "a", "sp_edge[1]");
+    assert.eqStr(sp_edge[2usize], "", "sp_edge[2]");
+
+    // Linear-time PikeVM immunity to catastrophic backtracking (ReDoS):
+    // 1) (a?){25}a{25}
+    let redos1 = assert.isOk!(Regex, Error)(compile("(a?){25}a{25}"), "redos1");
+    assert.isTrue(redos1.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaa"), "redos1 25 a's match");
+    assert.isFalse(redos1.isMatch("aaaaaaaaaaaaaaaaaaaaaaaa"), "redos1 24 a's reject");
+
+    // 2) ^(a+)+b$ on 30 a's followed by c
+    let redos2 = assert.isOk!(Regex, Error)(compile("^(a+)+b$"), "redos2");
+    assert.isTrue(redos2.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"), "redos2 match");
+    assert.isFalse(redos2.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"), "redos2 linear reject");
+}

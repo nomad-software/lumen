@@ -1,0 +1,9 @@
+// EXPECT_ERROR: non-exhaustive
+enum Color { Red, Green, Blue }
+func main() -> i32 {
+    let c = Color.Red;
+    return match c {
+        Color.Red => 1,
+        Color.Green => 2,
+    };
+}

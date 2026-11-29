@@ -1,0 +1,7 @@
+// EXPECT_ERROR: exclusivity
+func dropList(v: own List!(i32)) -> usize { return 0usize; }
+func main() {
+    var v = List.new!(i32)();
+    v.push(42);
+    let _ = v[dropList(v)];
+}

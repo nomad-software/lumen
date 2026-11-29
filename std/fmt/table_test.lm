@@ -1,0 +1,79 @@
+// Exhaustive unit tests for std.fmt.table.
+
+import std.testing.assert;
+
+@test
+func testEmptyAndSingleRows() {
+    let empty = tableWriterNew();
+    assert.eqStr(empty.render(), "", "empty table renders empty string");
+
+    var single_empty_row = tableWriterNew();
+    single_empty_row.addRow(List.new!(String)());
+    assert.eqStr(single_empty_row.render(), "\n", "single 0-col row renders newline");
+
+    var one_col = tableWriterNew();
+    var r1 = List.new!(String)();
+    r1.push(String.from("alpha"));
+    one_col.addRow(r1);
+    var r2 = List.new!(String)();
+    r2.push(String.from("b"));
+    one_col.addRow(r2);
+    // Final (only) column is not right-padded
+    assert.eqStr(one_col.render(), "alpha\nb\n", "single column no trailing spaces");
+    // Rendering is non-destructive / idempotent
+    assert.eqStr(one_col.render(), "alpha\nb\n", "render idempotent");
+}
+
+@test
+func testAddRow2AndAddRow3Alignment() {
+    var tw2 = tableWriterNew();
+    tw2.addRow2("Name", "Value");
+    tw2.addRow2("a", "1");
+    tw2.addRow2("longer", "22");
+    assert.eqStr(
+        tw2.render(),
+        "Name    Value\na       1\nlonger  22\n",
+        "addRow2 alignment"
+    );
+
+    var tw3 = tableWriterNew();
+    tw3.addRow3("ID", "Name", "Status");
+    tw3.addRow3("1", "alice", "ok");
+    tw3.addRow3("100", "bo", "pending");
+    assert.eqStr(
+        tw3.render(),
+        "ID   Name   Status\n1    alice  ok\n100  bo     pending\n",
+        "addRow3 alignment"
+    );
+}
+
+@test
+func testRaggedRowsEmptyCellsAndUtf8() {
+    var tw = tableWriterNew();
+    var r1 = List.new!(String)();
+    r1.push(String.from("café")); // 4 chars (5 bytes)
+    r1.push(String.from("ok"));
+    tw.addRow(r1);
+
+    var r2 = List.new!(String)();
+    r2.push(String.from("ab")); // 2 chars -> padded by 2 spaces to width 4
+    r2.push(String.from(""));   // empty middle cell -> padded to width 5
+    r2.push(String.from("end"));
+    tw.addRow(r2);
+
+    var r3 = List.new!(String)();
+    r3.push(String.from("日本語")); // 3 chars (9 bytes) -> padded by 1 space to width 4
+    r3.push(String.from("12345"));  // 5 chars -> sets col 1 width to 5
+    r3.push(String.from("x"));
+    tw.addRow(r3);
+
+    var r4 = List.new!(String)();
+    r4.push(String.from("solo")); // 1-column row -> no trailing spaces
+    tw.addRow(r4);
+
+    assert.eqStr(
+        tw.render(),
+        "café  ok\nab           end\n日本語   12345  x\nsolo\n",
+        "utf8 ragged and empty cells"
+    );
+}

@@ -1,0 +1,75 @@
+// 11_unsafe_and_c_interop.lm — Direct C11 interop: extern "C", export "C", @layout(C), raw pointers.
+//
+// Unsafe operations (calling `extern` functions, dereferencing raw pointers, pointer arithmetic,
+// and pointer casts) must be explicitly enclosed in `unsafe { ... }` or `unsafe(expr)`.
+// Best practice: wrap C APIs in small, safe Lumen functions.
+//
+// Run with:
+//   ./lumen run examples/11_unsafe_and_c_interop.lm
+
+import std.io;
+
+// Declare C standard library functions directly.
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+    func calloc(count: usize, size: usize) -> *inout void;
+    func free(ptr: *inout void);
+}
+
+// `@layout(C)` guarantees C-compatible field ordering, alignment, and padding.
+@layout(C)
+struct CPoint {
+    x: i32,
+    y: i32,
+}
+
+// `export "C"` emits an unmangled C-ABI function callable from C code.
+export "C" func manhattanDistance(a: CPoint, b: CPoint) -> i32 {
+    var dx = a.x - b.x;
+    if dx < 0 {
+        dx = -dx;
+    }
+    var dy = a.y - b.y;
+    if dy < 0 {
+        dy = -dy;
+    }
+    return dx + dy;
+}
+
+// Safe Lumen wrapper around C's `strlen`.
+func cStringLen(s: cstr) -> usize {
+    return unsafe(strlen(s.ptr()));
+}
+
+func main() -> i32 {
+    // `c"..."` produces a null-terminated `cstr` for C APIs.
+    let len = cStringLen(c"Hello, C11!");
+
+    // Allocate an array of 4 `i32`s with C `calloc`, populate via raw pointers, then `free`.
+    let raw = unsafe(calloc(4usize, 4usize));
+    let ptr = unsafe(cast!(*inout i32)(raw));
+    var sum = 0;
+    unsafe {
+        for i in 0isize..4isize {
+            let slot = ptr.offset(i);
+            *slot = cast!(i32)((i + 1isize) * 10isize);
+        }
+        for i in 0isize..4isize {
+            sum += *(ptr.offset(i));
+        }
+        free(raw);
+    }
+
+    let p1 = CPoint { x: 2, y: 9 };
+    let p2 = CPoint { x: 7, y: 1 };
+    let dist = manhattanDistance(p1, p2);
+
+    if len != 11usize || sum != 100 || dist != 13 {
+        return 1;
+    }
+
+    io.printf("strlen(\"Hello, C11!\") = %u\n", len);
+    io.printf("Sum of C-allocated i32[4]: %d\n", sum);
+    io.printf("C-ABI manhattanDistance((2,9), (7,1)) = %d\n", dist);
+    return 0;
+}

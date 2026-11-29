@@ -1,0 +1,4 @@
+// EXPECT_ERROR: undefined
+func main() {
+    let _ = fmt.sprintf("%d", 1);
+}

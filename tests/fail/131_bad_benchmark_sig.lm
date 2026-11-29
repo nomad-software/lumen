@@ -1,0 +1,9 @@
+// EXPECT_ERROR: @benchmark function must be non-generic, take no parameters, and return void
+@benchmark
+func badBench(x: i32) -> i32 {
+    return x;
+}
+
+func main() -> i32 {
+    return 0;
+}

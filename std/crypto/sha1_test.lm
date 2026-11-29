@@ -1,0 +1,82 @@
+// Unit tests for std.crypto.sha1 (RFC 3174 / FIPS 180-4 test vectors and block boundary lengths).
+
+import std.testing.assert;
+import std.encoding.hex;
+
+@test
+func test_sha1_standard_vectors() {
+    let empty: [0]u8 = [];
+    assert.eqStr(
+        hex.encode(digest(empty)),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "SHA-1 empty"
+    );
+
+    assert.eqStr(
+        hex.encode(digest("abc".bytes())),
+        "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "SHA-1 'abc'"
+    );
+
+    assert.eqStr(
+        hex.encode(digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes())),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        "SHA-1 448-bit two-block vector"
+    );
+
+    // RFC 6455 WebSocket Sec-WebSocket-Accept input
+    assert.eqStr(
+        hex.encode(digest("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11".bytes())),
+        "b37a4f2cc0624f1690f64606cf385945b2bec4ea",
+        "SHA-1 RFC 6455 WebSocket vector"
+    );
+}
+
+@test
+func test_sha1_block_boundaries_and_multiblock() {
+    // 55 bytes: padding fits in 1 block
+    var b55: [55]u8 = [0x61u8; 55];
+    assert.eqStr(
+        hex.encode(digest(b55)),
+        "c1c8bbdc22796e28c0e15163d20899b65621d65a",
+        "SHA-1 55x 'a'"
+    );
+
+    // 56 bytes: padding spills into a second block
+    var b56: [56]u8 = [0x61u8; 56];
+    assert.eqStr(
+        hex.encode(digest(b56)),
+        "c2db330f6083854c99d4b5bfb6e8f29f201be699",
+        "SHA-1 56x 'a'"
+    );
+
+    // 64 bytes: exact block size
+    var b64: [64]u8 = [0x61u8; 64];
+    assert.eqStr(
+        hex.encode(digest(b64)),
+        "0098ba824b5c16427bd7a1122a5a442a25ec644d",
+        "SHA-1 64x 'a'"
+    );
+
+    // 1000 bytes: many blocks
+    var b1000 = List.withCap!(u8)(1000usize);
+    for _ in 0usize..1000usize { b1000.push(0x61u8); }
+    assert.eqStr(
+        hex.encode(digest(b1000)),
+        "291e9a6c66994949b57ba5e650361e98fc36b1ba",
+        "SHA-1 1000x 'a'"
+    );
+}
+
+func strEq(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+@test
+func test_sha1_avalanche_and_determinism() {
+    let d1 = digest("hello world".bytes());
+    let d2 = digest("hello world".bytes());
+    let d3 = digest("hello worle".bytes());
+    assert.eqBytes(d1, d2, "deterministic output");
+    assert.isFalse(strEq(hex.encode(d1), hex.encode(d3)), "single-bit change alters digest");
+}

@@ -1,0 +1,9 @@
+// EXPECT_ERROR: iterated
+func main() {
+    var xs = List.new!(i32)();
+    xs.push(1);
+    for x in xs {
+        let _ = x;
+        xs.push(2);
+    }
+}

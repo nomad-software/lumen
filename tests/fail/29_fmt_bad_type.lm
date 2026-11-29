@@ -1,0 +1,5 @@
+// EXPECT_ERROR: signed integer
+import std.io;
+func main() {
+    io.printf("%d\n", "not_a_number");
+}

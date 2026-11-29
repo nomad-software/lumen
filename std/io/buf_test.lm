@@ -1,0 +1,190 @@
+// Exhaustive unit tests for std.io.buf.
+
+import std.io;
+import std.io.{Error, MemStream, memStreamNew, memStreamFromBytes};
+import std.testing.assert;
+
+@test
+func testBufReaderBasicPeekByteSkipAndRead() {
+    // Small buffer capacity (4 bytes) to exercise refills across boundaries
+    let src = memStreamFromBytes("abcdefghij".bytes());
+    var br = bufReaderWithCap!(MemStream)(src, 4usize);
+    assert.eqUsize(br.buffered(), 0usize, "initial buffered == 0");
+
+    // peekByte fills buffer without consuming
+    let p1 = assert.isSome(assert.isOk(br.peekByte(), "peekByte 1"), "some peek 1");
+    assert.eqI64(cast!(i64)(p1), 97i64, "peek 'a'");
+    assert.eqUsize(br.buffered(), 4usize, "buffered == 4 after peek");
+    let p2 = assert.isSome(assert.isOk(br.peekByte(), "peekByte 2"), "some peek 2");
+    assert.eqI64(cast!(i64)(p2), 97i64, "peek still 'a'");
+
+    // readByte consumes 'a'
+    let b1 = assert.isSome(assert.isOk(br.readByte(), "readByte 1"), "some byte 1");
+    assert.eqI64(cast!(i64)(b1), 97i64, "read 'a'");
+    assert.eqUsize(br.buffered(), 3usize, "buffered == 3 after readByte");
+
+    // skip across buffer boundary (skip 'b', 'c', 'd', 'e', 'f')
+    let sk = assert.isOk(br.skip(5usize), "skip 5");
+    assert.eqUsize(sk, 5usize, "skipped 5 bytes");
+
+    // read remaining via Reader interface
+    var dst: [16]u8 = [0u8; 16];
+    let n1 = assert.isOk(br.read(dst), "read chunk");
+    assert.isTrue(n1 > 0usize, "read > 0");
+    var rest = List.new!(u8)();
+    for i in 0usize..n1 { rest.push(dst[i]); }
+    let tail = assert.isOk(io.readAll!(BufReader!(MemStream))(br), "readAll tail");
+    for i in 0usize..tail.len() { rest.push(tail[i]); }
+    assert.eqBytes(rest[0usize..rest.len()], "ghij".bytes(), "remaining ghij");
+
+    // At EOF: peekByte, readByte, read, skip all report EOF cleanly
+    assert.isNone(assert.isOk(br.peekByte(), "peek EOF"), "peek None");
+    assert.isNone(assert.isOk(br.readByte(), "readByte EOF"), "readByte None");
+    assert.eqUsize(assert.isOk(br.read(dst), "read EOF"), 0usize, "read 0 at EOF");
+    assert.eqUsize(assert.isOk(br.skip(10usize), "skip EOF"), 0usize, "skip 0 at EOF");
+}
+
+@test
+func testBufReaderZeroCapAndSkipPastEof() {
+    // cap == 0 falls back to 64
+    let src = memStreamFromBytes("hello".bytes());
+    var br = bufReaderWithCap!(MemStream)(src, 0usize);
+    let sk = assert.isOk(br.skip(100usize), "skip past EOF");
+    assert.eqUsize(sk, 5usize, "skipped only available 5 bytes");
+
+    // Default constructor bufReaderNew
+    var br2 = bufReaderNew!(MemStream)(memStreamFromBytes("xyz".bytes()));
+    let all = assert.isOk(io.readAll!(BufReader!(MemStream))(br2), "readAll default");
+    assert.eqBytes(all[0usize..all.len()], "xyz".bytes(), "default bufReaderNew content");
+}
+
+@test
+func testBufReaderReadUntilAndReadLine() {
+    let src = memStreamFromBytes("one,two,three".bytes());
+    var br = bufReaderWithCap!(MemStream)(src, 3usize);
+    let u1 = assert.isSome(assert.isOk(br.readUntil(44u8), "until 1"), "some 1");
+    assert.eqBytes(u1[0usize..u1.len()], "one,".bytes(), "until 1 bytes");
+    let u2 = assert.isSome(assert.isOk(br.readUntil(44u8), "until 2"), "some 2");
+    assert.eqBytes(u2[0usize..u2.len()], "two,".bytes(), "until 2 bytes");
+    let u3 = assert.isSome(assert.isOk(br.readUntil(44u8), "until 3"), "some 3");
+    assert.eqBytes(u3[0usize..u3.len()], "three".bytes(), "until 3 trailing without delim");
+    assert.isNone(assert.isOk(br.readUntil(44u8), "until EOF"), "EOF None");
+
+    // readLine with LF, CRLF, empty line, UTF-8, and final line without newline
+    let lines = memStreamFromBytes("alpha\nbeta\r\n\ncafé".bytes());
+    var lr = bufReaderWithCap!(MemStream)(lines, 5usize);
+    assert.eqStr(assert.isSome(assert.isOk(lr.readLine(), "l1"), "s1"), "alpha", "line 1 LF");
+    assert.eqStr(assert.isSome(assert.isOk(lr.readLine(), "l2"), "s2"), "beta", "line 2 CRLF");
+    assert.eqStr(assert.isSome(assert.isOk(lr.readLine(), "l3"), "s3"), "", "line 3 empty");
+    assert.eqStr(assert.isSome(assert.isOk(lr.readLine(), "l4"), "s4"), "café", "line 4 UTF-8 no NL");
+    assert.isNone(assert.isOk(lr.readLine(), "l5"), "line 5 EOF");
+
+    // Invalid UTF-8 returns Error.InvalidInput
+    let bad: [3]u8 = [0xFFu8, 0xFEu8, 10u8];
+    var bad_r = bufReaderNew!(MemStream)(memStreamFromBytes(bad));
+    match bad_r.readLine() {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput for invalid UTF-8 line"); }
+    }
+}
+
+@test
+func testBufWriterBufferingFlushingAndBypass() {
+    var bw = bufWriterWithCap!(MemStream)(memStreamNew(), 6usize);
+    assert.eqUsize(bw.buffered(), 0usize, "initial buffered");
+    assert.eqUsize(bw.available(), 6usize, "initial available");
+
+    // Small writes stay buffered
+    let _ = assert.isOk(bw.writeStr("hi"), "writeStr hi");
+    let _ = assert.isOk(bw.writeByte(33u8), "writeByte !");
+    assert.eqUsize(bw.buffered(), 3usize, "buffered 3");
+    assert.eqUsize(bw.available(), 3usize, "available 3");
+    assert.eqUsize(bw.inner.data.len(), 0usize, "nothing flushed yet");
+
+    // Write that exceeds available triggers flush of previous bytes, then buffers new
+    let n = assert.isOk(bw.write("1234".bytes()), "write 4");
+    assert.eqUsize(n, 4usize, "wrote 4");
+    assert.eqBytes(bw.inner.data[0usize..bw.inner.data.len()], "hi!".bytes(), "auto-flushed hi!");
+    assert.eqUsize(bw.buffered(), 4usize, "new 4 bytes buffered");
+
+    // Write >= cap flushes buffer and writes directly to inner
+    let n2 = assert.isOk(bw.write("ABCDEFGH".bytes()), "write 8 >= cap");
+    assert.eqUsize(n2, 8usize, "wrote 8");
+    assert.eqUsize(bw.buffered(), 0usize, "buffer empty after bypass");
+    assert.eqBytes(bw.inner.data[0usize..bw.inner.data.len()], "hi!1234ABCDEFGH".bytes(), "bypass contents");
+
+    // Trailing write + explicit flush via Flusher
+    let _ = assert.isOk(bw.writeByte(46u8), "writeByte .");
+    let _ = assert.isOk(bw.flush(), "explicit flush");
+    assert.eqUsize(bw.buffered(), 0usize, "buffered 0 after flush");
+    assert.eqBytes(bw.inner.data[0usize..bw.inner.data.len()], "hi!1234ABCDEFGH.".bytes(), "final flushed contents");
+
+    // Zero capacity defaults to 64 and bufWriterNew defaults to 4096
+    let bw0 = bufWriterWithCap!(MemStream)(memStreamNew(), 0usize);
+    assert.eqUsize(bw0.available(), 64usize, "cap 0 defaults to 64");
+    var bw_def = bufWriterNew!(MemStream)(memStreamNew());
+    assert.eqUsize(bw_def.available(), 4096usize, "default cap 4096");
+    let _ = assert.isOk(io.writeStr!(BufWriter!(MemStream))(bw_def, "via io.writeStr"), "Writer impl");
+    let _ = assert.isOk(bw_def.flush(), "flush default");
+    assert.eqBytes(bw_def.inner.data[0usize..bw_def.inner.data.len()], "via io.writeStr".bytes(), "Writer impl data");
+}
+
+@test
+func testLineScannerLinesUntilWordsAndLimits() {
+    // nextLine: LF, CRLF, empty lines, no trailing newline, UTF-8, EOF
+    var sc = lineScannerNew!(MemStream)(memStreamFromBytes("first\r\nsecond\n\nλ-last".bytes()));
+    assert.eqStr(assert.isSome(assert.isOk(sc.nextLine(), "nl1"), "s1"), "first", "CRLF line");
+    assert.eqStr(assert.isSome(assert.isOk(sc.nextLine(), "nl2"), "s2"), "second", "LF line");
+    assert.eqStr(assert.isSome(assert.isOk(sc.nextLine(), "nl3"), "s3"), "", "empty line");
+    assert.eqStr(assert.isSome(assert.isOk(sc.nextLine(), "nl4"), "s4"), "λ-last", "UTF-8 final line");
+    assert.isNone(assert.isOk(sc.nextLine(), "nl5"), "EOF None");
+
+    // Empty input returns None immediately
+    var sc_empty = lineScannerNew!(MemStream)(memStreamNew());
+    assert.isNone(assert.isOk(sc_empty.nextLine(), "empty nextLine"), "empty line None");
+    assert.isNone(assert.isOk(sc_empty.nextWord(), "empty nextWord"), "empty word None");
+    assert.isNone(assert.isOk(sc_empty.nextUntil(58u8), "empty nextUntil"), "empty until None");
+
+    // nextUntil with custom delimiter
+    var sc_u = lineScannerNew!(MemStream)(memStreamFromBytes("a:b::c".bytes()));
+    assert.eqStr(assert.isSome(assert.isOk(sc_u.nextUntil(58u8), "u1"), "su1"), "a", "u1");
+    assert.eqStr(assert.isSome(assert.isOk(sc_u.nextUntil(58u8), "u2"), "su2"), "b", "u2");
+    assert.eqStr(assert.isSome(assert.isOk(sc_u.nextUntil(58u8), "u3"), "su3"), "", "u3 empty between delims");
+    assert.eqStr(assert.isSome(assert.isOk(sc_u.nextUntil(58u8), "u4"), "su4"), "c", "u4");
+    assert.isNone(assert.isOk(sc_u.nextUntil(58u8), "u5"), "u5 EOF");
+
+    // nextWord skips spaces, tabs, CR, LF
+    var sc_w = lineScannerNew!(MemStream)(memStreamFromBytes("  \t\r\n foo   bar\tbaz\r\n\n  ".bytes()));
+    assert.eqStr(assert.isSome(assert.isOk(sc_w.nextWord(), "w1"), "sw1"), "foo", "word 1");
+    assert.eqStr(assert.isSome(assert.isOk(sc_w.nextWord(), "w2"), "sw2"), "bar", "word 2");
+    assert.eqStr(assert.isSome(assert.isOk(sc_w.nextWord(), "w3"), "sw3"), "baz", "word 3");
+    assert.isNone(assert.isOk(sc_w.nextWord(), "w4"), "word EOF after trailing ws");
+
+    // setMaxLineBytes rejects oversized lines and words
+    var sc_lim = lineScannerNew!(MemStream)(memStreamFromBytes("toolong\n".bytes()));
+    sc_lim.setMaxLineBytes(4usize);
+    match sc_lim.nextLine() {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput when line exceeds max_line_bytes"); }
+    }
+
+    var sc_wlim = lineScannerNew!(MemStream)(memStreamFromBytes("  abcdef ".bytes()));
+    sc_wlim.setMaxLineBytes(3usize);
+    match sc_wlim.nextWord() {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput when word exceeds max_line_bytes"); }
+    }
+
+    // Invalid UTF-8 in nextLine and nextWord
+    let bad: [2]u8 = [0xC3u8, 0x28u8];
+    var sc_bad1 = lineScannerNew!(MemStream)(memStreamFromBytes(bad));
+    match sc_bad1.nextLine() {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on invalid UTF-8 in nextLine"); }
+    }
+    var sc_bad2 = lineScannerNew!(MemStream)(memStreamFromBytes(bad));
+    match sc_bad2.nextWord() {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on invalid UTF-8 in nextWord"); }
+    }
+}

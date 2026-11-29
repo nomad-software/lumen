@@ -1,0 +1,5 @@
+// EXPECT_ERROR: void
+func f(p: *const void) {
+    unsafe { let _ = *p; }
+}
+func main() {}

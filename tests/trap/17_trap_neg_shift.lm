@@ -1,0 +1,6 @@
+func main() {
+    let x = 1;
+    let s = -1;
+    let r = x << s;
+    let _ = r;
+}

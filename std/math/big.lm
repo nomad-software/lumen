@@ -1,0 +1,403 @@
+// Arbitrary-precision signed integers (base 2^32 limbs, little-endian).
+
+import std.cmp.{Ordering, isLess, isEqual, isGreater, ofUsize, ofU64};
+
+// Arbitrary-precision signed integer stored in canonical sign-magnitude base-2^32 form.
+pub struct BigInt {
+    is_neg: bool,
+    limbs: List!(u32), // base 2^32 little-endian; canonical: no leading zero limbs; zero has empty limbs and neg=false
+}
+
+func normalize(self: inout BigInt) {
+    while self.limbs.len() > 0usize && self.limbs[self.limbs.len() - 1usize] == 0u32 {
+        let _ = self.limbs.pop();
+    }
+    if self.limbs.len() == 0usize {
+        self.is_neg = false;
+    }
+}
+
+// Returns the canonical zero `BigInt`.
+pub func zero() -> BigInt {
+    return BigInt { is_neg: false, limbs: List.new!(u32)() };
+}
+
+// Constructs a non-negative `BigInt` from an unsigned 64-bit integer.
+pub func fromU64(v: u64) -> BigInt {
+    var out = zero();
+    if v == 0u64 { return out; }
+    let lo = cast!(u32)(v & 0xFFFFFFFFu64);
+    let hi = cast!(u32)(v >> 32u64);
+    out.limbs.push(lo);
+    if hi != 0u32 { out.limbs.push(hi); }
+    return out;
+}
+
+// Constructs a signed `BigInt` from a 64-bit signed integer (including `i64` minimum).
+pub func fromI64(v: i64) -> BigInt {
+    if v == 0i64 { return zero(); }
+    if v < 0i64 {
+        var mag: u64 = 0u64;
+        if v == -9223372036854775807i64 - 1i64 {
+            mag = 9223372036854775808u64;
+        } else {
+            mag = cast!(u64)(-v);
+        }
+        var out = fromU64(mag);
+        out.is_neg = true;
+        return out;
+    }
+    return fromU64(cast!(u64)(v));
+}
+
+// Returns a deep copy of this `BigInt`.
+pub func clone(self: in BigInt) -> BigInt {
+    var ls = List.withCap!(u32)(self.limbs.len());
+    for i in 0usize..self.limbs.len() { ls.push(self.limbs[i]); }
+    return BigInt { is_neg: self.is_neg, limbs: ls };
+}
+
+// Returns true if this `BigInt` equals zero.
+pub func isZero(self: in BigInt) -> bool { return self.limbs.len() == 0usize; }
+// Returns true if this `BigInt` is strictly negative.
+pub func isNeg(self: in BigInt) -> bool { return self.is_neg && self.limbs.len() > 0usize; }
+
+// Returns the arithmetic negation `-self` (zero remains non-negative).
+pub func neg(self: in BigInt) -> BigInt {
+    var out = self.clone();
+    if !out.isZero() { out.is_neg = !out.is_neg; }
+    return out;
+}
+
+// Returns the absolute value `|self|`.
+pub func abs(self: in BigInt) -> BigInt {
+    var out = self.clone();
+    out.is_neg = false;
+    return out;
+}
+
+// Returns the minimum number of bits needed to represent the magnitude `|self|` (`0` for zero).
+pub func bitWidth(self: in BigInt) -> usize {
+    let n = self.limbs.len();
+    if n == 0usize { return 0usize; }
+    var top = self.limbs[n - 1usize];
+    var b: usize = 0usize;
+    while top != 0u32 {
+        top = top >> 1u32;
+        b += 1usize;
+    }
+    return (n - 1usize) * 32usize + b;
+}
+
+func cmpMag(a: in BigInt, b: in BigInt) -> Ordering {
+    if a.limbs.len() != b.limbs.len() {
+        return ofUsize(a.limbs.len(), b.limbs.len());
+    }
+    var i = a.limbs.len();
+    while i > 0usize {
+        i -= 1usize;
+        if a.limbs[i] != b.limbs[i] {
+            return ofU64(cast!(u64)(a.limbs[i]), cast!(u64)(b.limbs[i]));
+        }
+    }
+    return Ordering.Equal;
+}
+
+// Compares `self` and `other` using signed integer ordering.
+pub func cmp(self: in BigInt, other: in BigInt) -> Ordering {
+    if self.isZero() && other.isZero() { return Ordering.Equal; }
+    if self.is_neg && !other.is_neg { return Ordering.Less; }
+    if !self.is_neg && other.is_neg { return Ordering.Greater; }
+    let m = cmpMag(self, other);
+    if self.is_neg {
+        return match m {
+            Ordering.Less => Ordering.Greater,
+            Ordering.Equal => Ordering.Equal,
+            Ordering.Greater => Ordering.Less,
+        };
+    }
+    return m;
+}
+
+func addMag(a: in BigInt, b: in BigInt) -> BigInt {
+    var n = a.limbs.len();
+    if b.limbs.len() > n { n = b.limbs.len(); }
+    var out = BigInt { is_neg: false, limbs: List.withCap!(u32)(n + 1usize) };
+    var carry: u64 = 0u64;
+    for i in 0usize..n {
+        var av: u64 = 0u64;
+        var bv: u64 = 0u64;
+        if i < a.limbs.len() { av = cast!(u64)(a.limbs[i]); }
+        if i < b.limbs.len() { bv = cast!(u64)(b.limbs[i]); }
+        let sum = av + bv + carry;
+        out.limbs.push(cast!(u32)(sum & 0xFFFFFFFFu64));
+        carry = sum >> 32u64;
+    }
+    if carry != 0u64 { out.limbs.push(cast!(u32)(carry)); }
+    normalize(out);
+    return out;
+}
+
+// Assumes |a| >= |b|
+func subMag(a: in BigInt, b: in BigInt) -> BigInt {
+    var out = BigInt { is_neg: false, limbs: List.withCap!(u32)(a.limbs.len()) };
+    var borrow: i64 = 0i64;
+    for i in 0usize..a.limbs.len() {
+        let av = cast!(i64)(a.limbs[i]);
+        var bv: i64 = 0i64;
+        if i < b.limbs.len() { bv = cast!(i64)(b.limbs[i]); }
+        var diff = av - bv - borrow;
+        if diff < 0i64 {
+            diff += 4294967296i64;
+            borrow = 1i64;
+        } else {
+            borrow = 0i64;
+        }
+        out.limbs.push(cast!(u32)(diff));
+    }
+    normalize(out);
+    return out;
+}
+
+// Returns the sum `self + other`.
+pub func add(self: in BigInt, other: in BigInt) -> BigInt {
+    if self.is_neg == other.is_neg {
+        var out = addMag(self, other);
+        out.is_neg = self.is_neg;
+        normalize(out);
+        return out;
+    }
+    let c = cmpMag(self, other);
+    if c.isEqual() { return zero(); }
+    if c.isGreater() {
+        var out = subMag(self, other);
+        out.is_neg = self.is_neg;
+        normalize(out);
+        return out;
+    }
+    var out = subMag(other, self);
+    out.is_neg = other.is_neg;
+    normalize(out);
+    return out;
+}
+
+// Returns the difference `self - other`.
+pub func sub(self: in BigInt, other: in BigInt) -> BigInt {
+    let n = neg(other);
+    return self.add(n);
+}
+
+// Returns the product `self * other`.
+pub func mul(self: in BigInt, other: in BigInt) -> BigInt {
+    if self.isZero() || other.isZero() { return zero(); }
+    let na = self.limbs.len();
+    let nb = other.limbs.len();
+    var ls = List.withCap!(u32)(na + nb);
+    for _ in 0usize..(na + nb) { ls.push(0u32); }
+    for i in 0usize..na {
+        var carry: u64 = 0u64;
+        let av = cast!(u64)(self.limbs[i]);
+        for j in 0usize..nb {
+            let cur = cast!(u64)(ls[i + j]) + av * cast!(u64)(other.limbs[j]) + carry;
+            ls[i + j] = cast!(u32)(cur & 0xFFFFFFFFu64);
+            carry = cur >> 32u64;
+        }
+        ls[i + nb] = cast!(u32)(carry);
+    }
+    var out = BigInt { is_neg: self.is_neg != other.is_neg, limbs: ls };
+    normalize(out);
+    return out;
+}
+
+// Shifts the magnitude left by `bits_n` bits (multiplying by `2^bits_n`), preserving sign.
+pub func shiftLeft(self: in BigInt, bits_n: usize) -> BigInt {
+    if self.isZero() || bits_n == 0usize { return self.clone(); }
+    let word_shift = bits_n / 32usize;
+    let bit_shift = cast!(u64)(bits_n % 32usize);
+    var ls = List.withCap!(u32)(self.limbs.len() + word_shift + 1usize);
+    for _ in 0usize..word_shift { ls.push(0u32); }
+    var carry: u64 = 0u64;
+    for i in 0usize..self.limbs.len() {
+        let v = (cast!(u64)(self.limbs[i]) << bit_shift) | carry;
+        ls.push(cast!(u32)(v & 0xFFFFFFFFu64));
+        carry = v >> 32u64;
+    }
+    if carry != 0u64 { ls.push(cast!(u32)(carry)); }
+    var out = BigInt { is_neg: self.is_neg, limbs: ls };
+    normalize(out);
+    return out;
+}
+
+// Shifts the magnitude right by `bits_n` bits (truncating toward zero), preserving sign if non-zero.
+pub func shiftRight(self: in BigInt, bits_n: usize) -> BigInt {
+    if self.isZero() || bits_n == 0usize { return self.clone(); }
+    let word_shift = bits_n / 32usize;
+    if word_shift >= self.limbs.len() { return zero(); }
+    let bit_shift = cast!(u64)(bits_n % 32usize);
+    var ls = List.withCap!(u32)(self.limbs.len() - word_shift);
+    for i in word_shift..self.limbs.len() {
+        var lo = cast!(u64)(self.limbs[i]) >> bit_shift;
+        if bit_shift > 0u64 && i + 1usize < self.limbs.len() {
+            lo = lo | (cast!(u64)(self.limbs[i + 1usize]) << (32u64 - bit_shift));
+        }
+        ls.push(cast!(u32)(lo & 0xFFFFFFFFu64));
+    }
+    var out = BigInt { is_neg: self.is_neg, limbs: ls };
+    normalize(out);
+    return out;
+}
+
+func getBit(self: in BigInt, bit: usize) -> bool {
+    let w = bit / 32usize;
+    if w >= self.limbs.len() { return false; }
+    let b = cast!(u32)(bit % 32usize);
+    return ((self.limbs[w] >> b) & 1u32) != 0u32;
+}
+
+func setBit(self: inout BigInt, bit: usize) {
+    let w = bit / 32usize;
+    while self.limbs.len() <= w { self.limbs.push(0u32); }
+    let b = cast!(u32)(bit % 32usize);
+    self.limbs[w] = self.limbs[w] | (1u32 << b);
+}
+
+// Computes truncating division quotient and remainder `(q, r)` such that `self == q * divisor + r`
+// and `r` has the sign of `self` with `|r| < |divisor|`. Returns `None` if `divisor` is zero.
+pub func divRem(self: in BigInt, divisor: in BigInt) -> Option!((BigInt, BigInt)) {
+    if divisor.isZero() { return None; }
+    if self.isZero() { return Some((zero(), zero())); }
+    let a = self.abs();
+    let d = divisor.abs();
+    if cmpMag(a, d).isLess() {
+        return Some((zero(), self.clone()));
+    }
+    var q = zero();
+    var r = zero();
+    let nbits = a.bitWidth();
+    var i = nbits;
+    while i > 0usize {
+        i -= 1usize;
+        r = r.shiftLeft(1usize);
+        if getBit(a, i) { setBit(r, 0usize); }
+        if !cmpMag(r, d).isLess() {
+            r = subMag(r, d);
+            setBit(q, i);
+        }
+    }
+    q.is_neg = (self.is_neg != divisor.is_neg);
+    r.is_neg = self.is_neg;
+    normalize(q);
+    normalize(r);
+    return Some((q, r));
+}
+
+// Computes `(base^exp) mod modulus` in `[0, modulus)` using binary exponentiation.
+// Returns `None` if `modulus <= 0` or `exp < 0`.
+pub func modPow(base: in BigInt, exp: in BigInt, modulus: in BigInt) -> Option!(BigInt) {
+    if modulus.isZero() || modulus.isNeg() || exp.isNeg() { return None; }
+    let one = fromU64(1u64);
+    if cmpMag(modulus, one).isEqual() { return Some(zero()); }
+    var res = one;
+    var b = zero();
+    match base.divRem(modulus) {
+        Some(pr) => {
+            let (_, rem) = pr;
+            b = rem;
+        }
+        None => { return None; }
+    }
+    if b.isNeg() { b = b.add(modulus); }
+    let bits_n = exp.bitWidth();
+    for i in 0usize..bits_n {
+        if getBit(exp, i) {
+            let prod = res.mul(b);
+            match prod.divRem(modulus) {
+                Some(pr) => {
+                    let (_, rem) = pr;
+                    res = rem;
+                }
+                None => { return None; }
+            }
+        }
+        let sq = b.mul(b);
+        match sq.divRem(modulus) {
+            Some(pr) => {
+                let (_, rem) = pr;
+                b = rem;
+            }
+            None => { return None; }
+        }
+    }
+    return Some(res);
+}
+
+// Computes the non-negative greatest common divisor of `a` and `b` (`gcd(0, 0) == 0`).
+pub func gcd(a: in BigInt, b: in BigInt) -> BigInt {
+    var x = a.abs();
+    var y = b.abs();
+    while !y.isZero() {
+        match x.divRem(y) {
+            Some(pr) => {
+                let (_, r) = pr;
+                x = y;
+                y = r;
+            }
+            None => { break; }
+        }
+    }
+    return x;
+}
+
+func fromBytesDecimal(bs: in [u8]) -> Option!(BigInt) {
+    if bs.len() == 0usize { return None; }
+    var neg_flag = false;
+    var i: usize = 0usize;
+    if bs[0usize] == 45u8 { neg_flag = true; i = 1usize; }
+    else if bs[0usize] == 43u8 { i = 1usize; }
+    if i >= bs.len() { return None; }
+    var acc = zero();
+    let ten = fromU64(10u64);
+    while i < bs.len() {
+        let c = bs[i];
+        if c < 48u8 || c > 57u8 { return None; }
+        let d = fromU64(cast!(u64)(c - 48u8));
+        acc = acc.mul(ten).add(d);
+        i += 1usize;
+    }
+    if neg_flag && !acc.isZero() { acc.is_neg = true; }
+    return Some(acc);
+}
+
+// Parses a base-10 signed integer string with an optional leading `'+'` or `'-'`.
+// Returns `None` if `s` is empty, has only a sign, or contains any non-ASCII-digit byte.
+pub func fromStr(s: in str) -> Option!(BigInt) {
+    return fromBytesDecimal(s.bytes());
+}
+
+// Formats this `BigInt` as a canonical base-10 decimal `String` (with leading `'-'` if negative).
+pub func toStr(self: in BigInt) -> String {
+    if self.isZero() { return String.from("0"); }
+    var digits = List.new!(u8)();
+    var cur = self.abs();
+    let ten = fromU64(10u64);
+    while !cur.isZero() {
+        match cur.divRem(ten) {
+            Some(pr) => {
+                let (q, r) = pr;
+                var d: u8 = 0u8;
+                if r.limbs.len() > 0usize { d = cast!(u8)(r.limbs[0usize]); }
+                digits.push(48u8 + d);
+                cur = q;
+            }
+            None => { break; }
+        }
+    }
+    var out = String.withCap(digits.len() + 1usize);
+    if self.is_neg { out.push('-'); }
+    var k = digits.len();
+    while k > 0usize {
+        k -= 1usize;
+        out.push(char.fromU32(cast!(u32)(digits[k])).orPanic("digit"));
+    }
+    return out;
+}

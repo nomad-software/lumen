@@ -1,0 +1,204 @@
+// Non-allocating linear search, extrema, prefix/suffix, and binary search over slices.
+
+import std.cmp.{Eq, Ord, Ordering, isLess, isGreater, isEqual};
+
+// Returns `true` if `pred` holds for at least one element of `self`.
+// Returns `false` for an empty slice.
+pub func anyOf!(T)(self: in [T], pred: inout func(in T) -> bool) -> bool {
+    for i in 0usize..self.len() {
+        if pred(self[i]) { return true; }
+    }
+    return false;
+}
+
+// Returns `true` if `pred` holds for every element of `self`.
+// Returns `true` vacuously for an empty slice.
+pub func all!(T)(self: in [T], pred: inout func(in T) -> bool) -> bool {
+    for i in 0usize..self.len() {
+        if !pred(self[i]) { return false; }
+    }
+    return true;
+}
+
+// Returns `true` if `pred` returns `false` for every element of `self`.
+// Returns `true` vacuously for an empty slice.
+pub func none!(T)(self: in [T], pred: inout func(in T) -> bool) -> bool {
+    for i in 0usize..self.len() {
+        if pred(self[i]) { return false; }
+    }
+    return true;
+}
+
+// Counts the number of elements in `self` equal to `target`.
+pub func count!(T: Eq)(self: in [T], target: in T) -> usize {
+    var n: usize = 0usize;
+    for i in 0usize..self.len() {
+        if self[i].eq(target) { n += 1usize; }
+    }
+    return n;
+}
+
+// Counts the number of elements in `self` for which `pred` returns `true`.
+pub func countIf!(T)(self: in [T], pred: inout func(in T) -> bool) -> usize {
+    var n: usize = 0usize;
+    for i in 0usize..self.len() {
+        if pred(self[i]) { n += 1usize; }
+    }
+    return n;
+}
+
+// Returns the index of the first element in `self` equal to `target`, or `None` if absent.
+pub func find!(T: Eq)(self: in [T], target: in T) -> Option!(usize) {
+    for i in 0usize..self.len() {
+        if self[i].eq(target) { return Some(i); }
+    }
+    return None;
+}
+
+// Returns the index of the first element in `self` satisfying `pred`, or `None` if none match.
+pub func findIf!(T)(self: in [T], pred: inout func(in T) -> bool) -> Option!(usize) {
+    for i in 0usize..self.len() {
+        if pred(self[i]) { return Some(i); }
+    }
+    return None;
+}
+
+// Returns the index of the last element in `self` equal to `target`, or `None` if absent.
+pub func findLast!(T: Eq)(self: in [T], target: in T) -> Option!(usize) {
+    var i = self.len();
+    while i > 0usize {
+        i -= 1usize;
+        if self[i].eq(target) { return Some(i); }
+    }
+    return None;
+}
+
+// Finds the starting index of the first contiguous occurrence of `needle` in `self`.
+// Returns `Some(0)` if `needle` is empty, or `None` if `needle` is not found.
+pub func findSlice!(T: Eq)(self: in [T], needle: in [T]) -> Option!(usize) {
+    if needle.len() == 0usize { return Some(0usize); }
+    if needle.len() > self.len() { return None; }
+    let limit = self.len() - needle.len() + 1usize;
+    for i in 0usize..limit {
+        var matched = true;
+        for j in 0usize..needle.len() {
+            if !self[i + j].eq(needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if matched { return Some(i); }
+    }
+    return None;
+}
+
+// Returns `true` if `self` contains an element equal to `target`.
+pub func contains!(T: Eq)(self: in [T], target: in T) -> bool {
+    return find!(T)(self, target).isSome();
+}
+
+// Returns `true` if `self` begins with the elements of `prefix`.
+pub func startsWith!(T: Eq)(self: in [T], prefix: in [T]) -> bool {
+    if prefix.len() > self.len() { return false; }
+    for i in 0usize..prefix.len() {
+        if !self[i].eq(prefix[i]) { return false; }
+    }
+    return true;
+}
+
+// Returns `true` if `self` ends with the elements of `suffix`.
+pub func endsWith!(T: Eq)(self: in [T], suffix: in [T]) -> bool {
+    if suffix.len() > self.len() { return false; }
+    let off = self.len() - suffix.len();
+    for i in 0usize..suffix.len() {
+        if !self[off + i].eq(suffix[i]) { return false; }
+    }
+    return true;
+}
+
+// Returns the length of the longest common prefix shared by `self` and `b`.
+pub func commonPrefixLen!(T: Eq)(self: in [T], b: in [T]) -> usize {
+    var lim = self.len();
+    if b.len() < lim { lim = b.len(); }
+    var i: usize = 0usize;
+    while i < lim && self[i].eq(b[i]) {
+        i += 1usize;
+    }
+    return i;
+}
+
+// Returns the index of the first minimum element in `self`, or `None` if `self` is empty.
+pub func minElement!(T: Ord)(self: in [T]) -> Option!(usize) {
+    if self.len() == 0usize { return None; }
+    var best: usize = 0usize;
+    for i in 1usize..self.len() {
+        if self[i].cmp(self[best]).isLess() { best = i; }
+    }
+    return Some(best);
+}
+
+// Returns the index of the first maximum element in `self`, or `None` if `self` is empty.
+pub func maxElement!(T: Ord)(self: in [T]) -> Option!(usize) {
+    if self.len() == 0usize { return None; }
+    var best: usize = 0usize;
+    for i in 1usize..self.len() {
+        if self[i].cmp(self[best]).isGreater() { best = i; }
+    }
+    return Some(best);
+}
+
+// Returns `Some((min_idx, max_idx))` giving the first indices of the minimum and maximum
+// elements in `self`, or `None` if `self` is empty.
+pub func minMaxIndex!(T: Ord)(self: in [T]) -> Option!((usize, usize)) {
+    if self.len() == 0usize { return None; }
+    var lo: usize = 0usize;
+    var hi: usize = 0usize;
+    for i in 1usize..self.len() {
+        if self[i].cmp(self[lo]).isLess() { lo = i; }
+        if self[i].cmp(self[hi]).isGreater() { hi = i; }
+    }
+    return Some((lo, hi));
+}
+
+// Returns the first index in sorted slice `self` where `self[i] >= target` (or `self.len()`).
+// Requires `self` to be sorted in non-decreasing order.
+pub func lowerBound!(T: Ord)(self: in [T], target: in T) -> usize {
+    var lo: usize = 0usize;
+    var hi = self.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if self[mid].cmp(target).isLess() { lo = mid + 1usize; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Returns the first index in sorted slice `self` where `self[i] > target` (or `self.len()`).
+// Requires `self` to be sorted in non-decreasing order.
+pub func upperBound!(T: Ord)(self: in [T], target: in T) -> usize {
+    var lo: usize = 0usize;
+    var hi = self.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if !self[mid].cmp(target).isGreater() { lo = mid + 1usize; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Returns `(lo, hi)` where `[lo, hi)` is the half-open range of elements equal to `target`
+// in sorted slice `self`. Requires `self` to be sorted in non-decreasing order.
+pub func equalRange!(T: Ord)(self: in [T], target: in T) -> (usize, usize) {
+    return (lowerBound!(T)(self, target), upperBound!(T)(self, target));
+}
+
+// Searches sorted slice `self` for `target`.
+// Returns `Ok(idx)` with the first matching index if found, or `Err(insert_idx)` with the
+// index where `target` could be inserted while maintaining sorted order.
+pub func binarySearch!(T: Ord)(self: in [T], target: in T) -> Result!(usize, usize) {
+    let idx = lowerBound!(T)(self, target);
+    if idx < self.len() && self[idx].cmp(target).isEqual() {
+        return Ok(idx);
+    }
+    return Err(idx);
+}

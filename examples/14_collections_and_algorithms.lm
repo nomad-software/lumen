@@ -1,0 +1,87 @@
+// 14_collections_and_algorithms.lm — Map, Set, BinaryHeap, BTreeMap, sort, search, and iterators.
+//
+// Run with:
+//   ./lumen run examples/14_collections_and_algorithms.lm
+
+import std.algorithm.iter.{filter, map, sumI64};
+import std.algorithm.search;
+import std.algorithm.sort;
+import std.collections;
+import std.collections.{get, insert, len, maxKey, minKey, pop, push, unionWith, with};
+import std.io;
+import std.iter;
+
+func isEven(x: in i64) -> bool {
+    return x % 2i64 == 0i64;
+}
+
+func triple(x: own i64) -> i64 {
+    return x * 3i64;
+}
+
+func main() -> i32 {
+    // 1. Hash Map (`Map!(K, V)`): word frequency counter.
+    let words: [6]str = ["lumen", "fast", "safe", "lumen", "safe", "lumen"];
+    var counts = collections.mapNew!(String, i64)();
+    for i in 0usize..words.len() {
+        let key = String.from(words[i]);
+        let updated = counts.with(key, func(v: inout i64) {
+                v += 1i64;
+        });
+        if !updated {
+            let _ = counts.insert(String.from(words[i]), 1i64);
+        }
+    }
+    let lumen_count = counts.get(String.from("lumen")).orPanic("lumen count");
+
+    // 2. Hash Set (`Set!(T)`) operations.
+    var s1 = collections.setNew!(i64)();
+    var s2 = collections.setNew!(i64)();
+    let _ = s1.insert(1i64);
+    let _ = s1.insert(2i64);
+    let _ = s2.insert(2i64);
+    let _ = s2.insert(3i64);
+    s1.unionWith(s2);
+
+    // 3. Max-Heap priority queue (`BinaryHeap!(T)`).
+    var heap = collections.binaryHeapNew!(i64)();
+    heap.push(15i64);
+    heap.push(42i64);
+    heap.push(7i64);
+    heap.push(28i64);
+    let highest = heap.pop().orPanic("max element");
+
+    // 4. Ordered BTreeMap (`BTreeMap!(K, V)`).
+    var scores = collections.btreeMapNew!(i64, String)();
+    let _ = scores.insert(95i64, String.from("Alice"));
+    let _ = scores.insert(72i64, String.from("Bob"));
+    let _ = scores.insert(88i64, String.from("Carol"));
+    let lowest_score = scores.minKey().orPanic("min");
+    let top_score = scores.maxKey().orPanic("max");
+
+    // 5. In-place sorting and binary search (`std.algorithm.sort` & `search`).
+    var nums: [6]i64 = [40i64, 10i64, 50i64, 20i64, 60i64, 30i64];
+    sort.ascending!(i64)(nums);
+    let found_idx = search.binarySearch!(i64)(nums, 40i64).orPanic("found 40");
+
+    // 6. Lazy UFCS iterator pipeline: filter even numbers in 1..11, triple them, and sum.
+    let pipe_sum = iter.range(1i64, 11i64)
+    .filter(isEven)
+    .map(triple)
+    .sumI64();
+
+    if lumen_count != 3i64 || s1.len() != 3usize || highest != 42i64 {
+        return 1;
+    }
+    if lowest_score != 72i64 || top_score != 95i64 || found_idx != 3usize || pipe_sum != 90i64 {
+        return 2;
+    }
+
+    io.printf("Word 'lumen' appeared %d times (%u unique words)\n", lumen_count, counts.len());
+    io.printf("Set union size: %u\n", s1.len());
+    io.printf("BinaryHeap max: %d\n", highest);
+    io.printf("BTreeMap score range: %d..%d\n", lowest_score, top_score);
+    io.printf("Sorted nums[0]=%d, binarySearch(40) -> index %u\n", nums[0usize], found_idx);
+    io.printf("Iterator pipeline sum (even 1..10 * 3): %d\n", pipe_sum);
+    return 0;
+}

@@ -1,0 +1,5 @@
+func main() -> i32 {
+    let a: [3]i32 = [1, 2, 3];
+    let i: usize = 5usize;
+    return a[i];
+}

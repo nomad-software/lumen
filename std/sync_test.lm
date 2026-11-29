@@ -1,0 +1,501 @@
+// Exhaustive unit tests for std.sync (MemoryOrder, RwLock, WaitGroup, Once, Barrier, Semaphore, ReusePool).
+
+import std.testing.assert;
+
+func orderCode(o: MemoryOrder) -> i32 {
+    return match o {
+        MemoryOrder.Relaxed => 1,
+        MemoryOrder.Acquire => 2,
+        MemoryOrder.Release => 3,
+        MemoryOrder.AcqRel => 4,
+        MemoryOrder.SeqCst => 5,
+    };
+}
+
+@test
+func test_memory_order_variants() {
+    assert.eqI64(cast!(i64)(orderCode(MemoryOrder.Relaxed)), 1i64, "Relaxed");
+    assert.eqI64(cast!(i64)(orderCode(MemoryOrder.Acquire)), 2i64, "Acquire");
+    assert.eqI64(cast!(i64)(orderCode(MemoryOrder.Release)), 3i64, "Release");
+    assert.eqI64(cast!(i64)(orderCode(MemoryOrder.AcqRel)), 4i64, "AcqRel");
+    assert.eqI64(cast!(i64)(orderCode(MemoryOrder.SeqCst)), 5i64, "SeqCst");
+}
+
+struct Pair {
+    a: i64,
+    b: i64,
+}
+
+@test
+func test_rwlock_basic_and_move_type() {
+    let rw_num = rwLockNew!(i64)(10i64);
+    var seen: i64 = 0i64;
+    rw_num.read(func(v: in i64) { seen = v; });
+    assert.eqI64(seen, 10i64, "initial read");
+
+    rw_num.write(func(v: inout i64) { v = v * 3i64 + 2i64; });
+    rw_num.read(func(v: in i64) { seen = v; });
+    assert.eqI64(seen, 32i64, "read after write");
+
+    // Move type (String) protected by RwLock
+    let rw_str = rwLockNew!(String)(String.from("hello"));
+    var copy = String.new();
+    rw_str.read(func(s: in String) { copy = s.clone(); });
+    assert.eqStr(copy, "hello", "initial string read");
+
+    rw_str.write(func(s: inout String) { s.pushStr(" world"); });
+    rw_str.read(func(s: in String) { copy = s.clone(); });
+    assert.eqStr(copy, "hello world", "updated string read");
+}
+
+@test
+func test_rwlock_concurrent_readers_overlap() {
+    // Two readers synchronizing on a Barrier INSIDE read() proves concurrent shared read access.
+    let rw = rwLockNew!(i64)(99i64);
+    let bar = barrierNew(2usize);
+    let ok_reads = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            rw.read(func(v: in i64) {
+                let _ = bar.wait();
+                if v == 99i64 { let _ = ok_reads.fetchAdd(1i64); }
+            });
+        }
+        spawn {
+            rw.read(func(v: in i64) {
+                let _ = bar.wait();
+                if v == 99i64 { let _ = ok_reads.fetchAdd(1i64); }
+            });
+        }
+    }
+    assert.eqI64(ok_reads.load(), 2i64, "both concurrent readers overlapped and saw 99");
+}
+
+@test
+func test_rwlock_concurrent_readers_and_writers_consistency() {
+    let rw = rwLockNew!(Pair)(Pair { a: 0i64, b: 0i64 });
+    let mismatches = Atomic.new!(i64)(0i64);
+    let reads_done = Atomic.new!(i64)(0i64);
+
+    scope {
+        // Writer 1
+        spawn {
+            for _ in 0usize..20usize {
+                rw.write(func(p: inout Pair) {
+                    p.a += 1i64;
+                    p.b += 1i64;
+                });
+            }
+        }
+        // Writer 2
+        spawn {
+            for _ in 0usize..20usize {
+                rw.write(func(p: inout Pair) {
+                    p.a += 2i64;
+                    p.b += 2i64;
+                });
+            }
+        }
+        // Reader 1
+        spawn {
+            for _ in 0usize..20usize {
+                rw.read(func(p: in Pair) {
+                    if p.a != p.b { let _ = mismatches.fetchAdd(1i64); }
+                    let _ = reads_done.fetchAdd(1i64);
+                });
+            }
+        }
+        // Reader 2
+        spawn {
+            for _ in 0usize..20usize {
+                rw.read(func(p: in Pair) {
+                    if p.a != p.b { let _ = mismatches.fetchAdd(1i64); }
+                    let _ = reads_done.fetchAdd(1i64);
+                });
+            }
+        }
+    }
+
+    assert.eqI64(mismatches.load(), 0i64, "readers never saw torn writes");
+    assert.eqI64(reads_done.load(), 40i64, "all 40 reads completed");
+    var fa: i64 = 0i64;
+    var fb: i64 = 0i64;
+    rw.read(func(p: in Pair) { fa = p.a; fb = p.b; });
+    assert.eqI64(fa, 60i64, "final a == 20*1 + 20*2");
+    assert.eqI64(fb, 60i64, "final b == 20*1 + 20*2");
+}
+
+@test
+func test_waitgroup_zero_multi_task_and_reuse() {
+    let wg = waitGroupNew();
+    // Waiting when count is already 0 returns immediately
+    wg.wait();
+    wg.add(0i64);
+    wg.wait();
+
+    // First cycle: 3 workers + 1 concurrent waiter
+    let work_done = Atomic.new!(i64)(0i64);
+    let waiter_saw = Atomic.new!(i64)(0i64);
+    wg.add(3i64);
+
+    scope {
+        spawn {
+            wg.wait();
+            waiter_saw.store(work_done.load());
+        }
+        spawn {
+            let _ = work_done.fetchAdd(1i64);
+            wg.done();
+        }
+        spawn {
+            let _ = work_done.fetchAdd(1i64);
+            wg.done();
+        }
+        spawn {
+            let _ = work_done.fetchAdd(1i64);
+            wg.done();
+        }
+    }
+    wg.wait();
+    assert.eqI64(work_done.load(), 3i64, "all 3 workers finished");
+    assert.eqI64(waiter_saw.load(), 3i64, "concurrent waiter observed all 3 workers done");
+
+    // Reuse WaitGroup for a second cycle, including negative delta via add(-2)
+    wg.add(2i64);
+    scope {
+        spawn {
+            let _ = work_done.fetchAdd(10i64);
+            wg.add(-2i64);
+        }
+        wg.wait();
+    }
+    assert.eqI64(work_done.load(), 13i64, "reused WaitGroup completed");
+}
+
+@test
+func test_waitgroup_negative_panics() {
+    assert.panics(func() {
+        let wg = waitGroupNew();
+        wg.done();
+    }, "done() on zero WaitGroup panics");
+
+    assert.panics(func() {
+        let wg = waitGroupNew();
+        wg.add(-1i64);
+    }, "add(-1) on zero WaitGroup panics");
+
+    assert.panics(func() {
+        let wg = waitGroupNew();
+        wg.add(1i64);
+        wg.done();
+        wg.done();
+    }, "extra done() past zero panics");
+}
+
+@test
+func test_once_sequential_and_concurrent() {
+    // Sequential calls including fast path
+    let o1 = onceNew();
+    let seq_runs = Atomic.new!(i64)(0i64);
+    o1.callOnce(func() { let _ = seq_runs.fetchAdd(1i64); });
+    o1.callOnce(func() { let _ = seq_runs.fetchAdd(10i64); });
+    o1.callOnce(func() { let _ = seq_runs.fetchAdd(100i64); });
+    assert.eqI64(seq_runs.load(), 1i64, "sequential callOnce runs only first closure");
+
+    // Concurrent calls: every caller must observe initialization complete when callOnce returns
+    let o2 = onceNew();
+    let runs = Atomic.new!(i64)(0i64);
+    let ready_val = Atomic.new!(i64)(0i64);
+    let all_saw_ready = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            o2.callOnce(func() {
+                let _ = runs.fetchAdd(1i64);
+                ready_val.store(42i64);
+            });
+            if ready_val.load() == 42i64 { let _ = all_saw_ready.fetchAdd(1i64); }
+        }
+        spawn {
+            o2.callOnce(func() {
+                let _ = runs.fetchAdd(1i64);
+                ready_val.store(42i64);
+            });
+            if ready_val.load() == 42i64 { let _ = all_saw_ready.fetchAdd(1i64); }
+        }
+        spawn {
+            o2.callOnce(func() {
+                let _ = runs.fetchAdd(1i64);
+                ready_val.store(42i64);
+            });
+            if ready_val.load() == 42i64 { let _ = all_saw_ready.fetchAdd(1i64); }
+        }
+        spawn {
+            o2.callOnce(func() {
+                let _ = runs.fetchAdd(1i64);
+                ready_val.store(42i64);
+            });
+            if ready_val.load() == 42i64 { let _ = all_saw_ready.fetchAdd(1i64); }
+        }
+    }
+    assert.eqI64(runs.load(), 1i64, "concurrent callOnce ran exactly once");
+    assert.eqI64(all_saw_ready.load(), 4i64, "all 4 tasks saw initialized value");
+}
+
+@test
+func test_barrier_zero_one_and_reuse_across_phases() {
+    // n == 0 clamps to 1
+    let b0 = barrierNew(0usize);
+    assert.isTrue(b0.wait(), "barrier(0) clamps to 1 and elects leader");
+    assert.isTrue(b0.wait(), "barrier(0) reusable");
+
+    // n == 1
+    let b1 = barrierNew(1usize);
+    assert.isTrue(b1.wait(), "barrier(1) elects leader");
+    assert.isTrue(b1.wait(), "barrier(1) reusable");
+
+    // 3 tasks synchronizing across 4 reusable phases
+    let bar = barrierNew(3usize);
+    let p0 = Atomic.new!(i64)(0i64);
+    let p1 = Atomic.new!(i64)(0i64);
+    let p2 = Atomic.new!(i64)(0i64);
+    let p3 = Atomic.new!(i64)(0i64);
+    let l0 = Atomic.new!(i64)(0i64);
+    let l1 = Atomic.new!(i64)(0i64);
+    let l2 = Atomic.new!(i64)(0i64);
+    let l3 = Atomic.new!(i64)(0i64);
+    let phase_errors = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            let _ = p0.fetchAdd(1i64);
+            if bar.wait() { let _ = l0.fetchAdd(1i64); }
+            if p0.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p1.fetchAdd(1i64);
+            if bar.wait() { let _ = l1.fetchAdd(1i64); }
+            if p1.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p2.fetchAdd(1i64);
+            if bar.wait() { let _ = l2.fetchAdd(1i64); }
+            if p2.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p3.fetchAdd(1i64);
+            if bar.wait() { let _ = l3.fetchAdd(1i64); }
+            if p3.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+        }
+        spawn {
+            let _ = p0.fetchAdd(1i64);
+            if bar.wait() { let _ = l0.fetchAdd(1i64); }
+            if p0.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p1.fetchAdd(1i64);
+            if bar.wait() { let _ = l1.fetchAdd(1i64); }
+            if p1.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p2.fetchAdd(1i64);
+            if bar.wait() { let _ = l2.fetchAdd(1i64); }
+            if p2.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p3.fetchAdd(1i64);
+            if bar.wait() { let _ = l3.fetchAdd(1i64); }
+            if p3.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+        }
+        spawn {
+            let _ = p0.fetchAdd(1i64);
+            if bar.wait() { let _ = l0.fetchAdd(1i64); }
+            if p0.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p1.fetchAdd(1i64);
+            if bar.wait() { let _ = l1.fetchAdd(1i64); }
+            if p1.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p2.fetchAdd(1i64);
+            if bar.wait() { let _ = l2.fetchAdd(1i64); }
+            if p2.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+
+            let _ = p3.fetchAdd(1i64);
+            if bar.wait() { let _ = l3.fetchAdd(1i64); }
+            if p3.load() != 3i64 { let _ = phase_errors.fetchAdd(1i64); }
+        }
+    }
+
+    assert.eqI64(phase_errors.load(), 0i64, "all tasks saw previous phase complete");
+    assert.eqI64(l0.load(), 1i64, "phase 0 elected 1 leader");
+    assert.eqI64(l1.load(), 1i64, "phase 1 elected 1 leader");
+    assert.eqI64(l2.load(), 1i64, "phase 2 elected 1 leader");
+    assert.eqI64(l3.load(), 1i64, "phase 3 elected 1 leader");
+}
+
+@test
+func test_semaphore_basic_and_zero_permits() {
+    // Zero-permit semaphore
+    let s0 = semaphoreNew(0usize);
+    assert.isFalse(s0.tryAcquire(), "zero permits tryAcquire fails");
+    s0.release();
+    assert.isTrue(s0.tryAcquire(), "tryAcquire succeeds after release");
+    assert.isFalse(s0.tryAcquire(), "permit consumed");
+
+    // Blocking acquire woken by release from another task
+    let done_flag = Atomic.new!(i64)(0i64);
+    scope {
+        spawn {
+            s0.acquire();
+            done_flag.store(1i64);
+        }
+        spawn {
+            s0.release();
+        }
+    }
+    assert.eqI64(done_flag.load(), 1i64, "blocked acquire unblocked by release");
+
+    // Multi-permit tryAcquire / release
+    let s2 = semaphoreNew(2usize);
+    assert.isTrue(s2.tryAcquire(), "1st permit");
+    assert.isTrue(s2.tryAcquire(), "2nd permit");
+    assert.isFalse(s2.tryAcquire(), "exhausted");
+    s2.release();
+    s2.release();
+    assert.isTrue(s2.tryAcquire(), "re-acquired 1st");
+    assert.isTrue(s2.tryAcquire(), "re-acquired 2nd");
+    s2.release();
+    s2.release();
+}
+
+@test
+func test_semaphore_concurrency_limit_enforcement() {
+    let sem = semaphoreNew(2usize);
+    let active = Atomic.new!(i64)(0i64);
+    let violations = Atomic.new!(i64)(0i64);
+    let total_ops = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            for _ in 0usize..8usize {
+                sem.acquire();
+                let cur = active.fetchAdd(1i64) + 1i64;
+                if cur > 2i64 { let _ = violations.fetchAdd(1i64); }
+                let _ = total_ops.fetchAdd(1i64);
+                let _ = active.fetchSub(1i64);
+                sem.release();
+            }
+        }
+        spawn {
+            for _ in 0usize..8usize {
+                sem.acquire();
+                let cur = active.fetchAdd(1i64) + 1i64;
+                if cur > 2i64 { let _ = violations.fetchAdd(1i64); }
+                let _ = total_ops.fetchAdd(1i64);
+                let _ = active.fetchSub(1i64);
+                sem.release();
+            }
+        }
+        spawn {
+            for _ in 0usize..8usize {
+                sem.acquire();
+                let cur = active.fetchAdd(1i64) + 1i64;
+                if cur > 2i64 { let _ = violations.fetchAdd(1i64); }
+                let _ = total_ops.fetchAdd(1i64);
+                let _ = active.fetchSub(1i64);
+                sem.release();
+            }
+        }
+        spawn {
+            for _ in 0usize..8usize {
+                sem.acquire();
+                let cur = active.fetchAdd(1i64) + 1i64;
+                if cur > 2i64 { let _ = violations.fetchAdd(1i64); }
+                let _ = total_ops.fetchAdd(1i64);
+                let _ = active.fetchSub(1i64);
+                sem.release();
+            }
+        }
+    }
+
+    assert.eqI64(violations.load(), 0i64, "concurrency never exceeded 2");
+    assert.eqI64(active.load(), 0i64, "no active tasks remaining");
+    assert.eqI64(total_ops.load(), 32i64, "all 32 operations ran");
+    assert.isTrue(sem.tryAcquire(), "permit 1 restored");
+    assert.isTrue(sem.tryAcquire(), "permit 2 restored");
+    assert.isFalse(sem.tryAcquire(), "no extra permits leaked");
+}
+
+@test
+func test_reuse_pool_bounded_unbounded_and_concurrent() {
+    // Bounded pool (max_cap = 2)
+    let bounded = reusePoolNew!(String)(2usize);
+    assert.eqUsize(bounded.len(), 0usize, "empty bounded pool len");
+    assert.isNone!(String)(bounded.get(), "get on empty pool returns None");
+
+    bounded.put(String.from("first"));
+    bounded.put(String.from("second"));
+    bounded.put(String.from("dropped_overflow"));
+    assert.eqUsize(bounded.len(), 2usize, "bounded pool caps length at max_cap");
+
+    let g1 = assert.isSome!(String)(bounded.get(), "first LIFO pop");
+    assert.eqStr(g1, "second", "LIFO order returns second");
+    assert.eqUsize(bounded.len(), 1usize, "len after 1st pop");
+
+    let g2 = assert.isSome!(String)(bounded.get(), "second LIFO pop");
+    assert.eqStr(g2, "first", "LIFO order returns first");
+    assert.eqUsize(bounded.len(), 0usize, "len after 2nd pop");
+    assert.isNone!(String)(bounded.get(), "empty again returns None");
+
+    // Unbounded pool (max_cap == 0)
+    let unbounded = reusePoolNew!(i64)(0usize);
+    for i in 0i64..10i64 {
+        unbounded.put(i);
+    }
+    assert.eqUsize(unbounded.len(), 10usize, "unbounded pool holds all 10 items");
+    var expected: i64 = 9i64;
+    while expected >= 0i64 {
+        let v = assert.isSome!(i64)(unbounded.get(), "unbounded pop");
+        assert.eqI64(v, expected, "LIFO item value");
+        expected -= 1i64;
+    }
+    assert.isNone!(i64)(unbounded.get(), "unbounded empty");
+
+    // Concurrent put/get across tasks
+    let cpool = reusePoolNew!(i64)(16usize);
+    let popped_sum = Atomic.new!(i64)(0i64);
+    let popped_cnt = Atomic.new!(i64)(0i64);
+
+    scope {
+        spawn {
+            for i in 1i64..6i64 { cpool.put(i); }
+        }
+        spawn {
+            for i in 6i64..11i64 { cpool.put(i); }
+        }
+    }
+    assert.eqUsize(cpool.len(), 10usize, "all 10 items pooled concurrently");
+
+    scope {
+        spawn {
+            while true {
+                match cpool.get() {
+                    Some(v) => {
+                        let _ = popped_sum.fetchAdd(v);
+                        let _ = popped_cnt.fetchAdd(1i64);
+                    }
+                    None => { break; }
+                }
+            }
+        }
+        spawn {
+            while true {
+                match cpool.get() {
+                    Some(v) => {
+                        let _ = popped_sum.fetchAdd(v);
+                        let _ = popped_cnt.fetchAdd(1i64);
+                    }
+                    None => { break; }
+                }
+            }
+        }
+    }
+    assert.eqI64(popped_cnt.load(), 10i64, "all 10 items popped exactly once");
+    assert.eqI64(popped_sum.load(), 55i64, "sum of 1..=10 == 55");
+    assert.eqUsize(cpool.len(), 0usize, "pool drained");
+}

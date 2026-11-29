@@ -1,0 +1,65 @@
+// Exhaustive unit tests for std.os.
+
+import std.fmt;
+import std.testing.assert;
+
+@test
+func testArgsPidAndCwd() {
+    let argv = args();
+    assert.isTrue(argv.len() >= 1usize, "argv has at least program name");
+    var arg0 = String.new();
+    argv.withRef(0usize, func(s: in String) { arg0 = s.clone(); });
+    assert.notEmpty(arg0, "argv[0] non-empty");
+
+    let p1 = pid();
+    let p2 = pid();
+    assert.gt(p1, 0i64, "pid > 0");
+    assert.eqI64(p1, p2, "pid stable across calls");
+
+    let dir = assert.isOk(cwd(), "cwd ok");
+    assert.notEmpty(dir, "cwd non-empty");
+    assert.startsWith(dir, "/", "POSIX cwd starts with /");
+}
+
+@test
+func testGetenvAndSetenv() {
+    let key = fmt.sprintf("LUMEN_STDTEST_OS_VAR_%d", pid());
+    assert.isNone(getenv(key), "unset unique env var returns None");
+
+    let _ = assert.isOk(setenv(key, "hello_lumen"), "setenv value");
+    let v1 = assert.isSome(getenv(key), "getenv after setenv");
+    assert.eqStr(v1, "hello_lumen", "getenv matches value");
+
+    // Overwrite with a new value and then empty string
+    let _ = assert.isOk(setenv(key, "updated_42"), "setenv overwrite");
+    assert.eqStr(assert.isSome(getenv(key), "getenv overwritten"), "updated_42", "updated env value");
+
+    let _ = assert.isOk(setenv(key, ""), "setenv empty string");
+    assert.eqStr(assert.isSome(getenv(key), "getenv empty"), "", "empty env value");
+
+    // Invalid env variable names (empty or containing '=') return Err
+    let _ = assert.isErr(setenv("", "val"), "setenv empty key fails");
+    let _ = assert.isErr(setenv("BAD=KEY", "val"), "setenv key with = fails");
+}
+
+@test
+func testGetRandom() {
+    // Empty buffer succeeds
+    var empty: [0]u8 = [];
+    let _ = assert.isOk(getRandom(empty), "getRandom empty");
+
+    // Two 32-byte draws should be non-zero and distinct
+    var b1: [32]u8 = [0u8; 32];
+    var b2: [32]u8 = [0u8; 32];
+    let _ = assert.isOk(getRandom(b1), "getRandom 1");
+    let _ = assert.isOk(getRandom(b2), "getRandom 2");
+
+    var any_nonzero = false;
+    var any_diff = false;
+    for i in 0usize..32usize {
+        if b1[i] != 0u8 { any_nonzero = true; }
+        if b1[i] != b2[i] { any_diff = true; }
+    }
+    assert.isTrue(any_nonzero, "random bytes not all zero");
+    assert.isTrue(any_diff, "two 32-byte random draws differ");
+}

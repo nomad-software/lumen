@@ -1,0 +1,69 @@
+// EXPECT_STDOUT: drop:2 drop:1 15 42 99 777
+import std.io;
+
+struct Tracked {
+    id: i32,
+}
+
+func drop(self: inout Tracked) {
+    io.printf("drop:%d ", self.id);
+}
+
+func apply(x: i32, f: inout func(i32) -> i32) -> i32 {
+    return f(x);
+}
+
+func doubleVal(x: i32) -> i32 {
+    return x * 2;
+}
+
+func main() -> i32 {
+    // Deterministic reverse drop order
+    {
+        let a = Tracked { id: 1 };
+        let b = Tracked { id: 2 };
+    }
+
+    // Capturing inout closure + List.with + List.splitAt
+    var nums = List.new!(i32)();
+    nums.push(1);
+    nums.push(2);
+    nums.push(3);
+    nums.push(4);
+    nums.push(5);
+    var sum: i32 = 0;
+    for i in 0usize..nums.len() {
+        nums.with(i, func(v: inout i32) {
+            sum += v;
+        });
+    }
+
+    // Plain function pointer coerces to inout func closure
+    let doubled = apply(21, doubleVal);
+
+    // Alloc + Rc
+    var boxed = Alloc.new!(i32)(90);
+    boxed.with(func(v: inout i32) { v += 9; });
+    let unboxed = boxed.intoInner();
+
+    let rc1 = Rc.new!(i32)(777);
+    let rc2 = rc1.clone();
+    var rc_val: i32 = 0;
+    rc2.with(func(v: in i32) { rc_val = v; });
+
+    // Arena outlives its local variable while container allocated in it is still alive
+    var list_from_arena = List.new!(i32)();
+    {
+        let arena = Arena.new();
+        var tmp = List.newIn!(i32)(arena.allocator());
+        tmp.push(10);
+        tmp.push(20);
+        list_from_arena = tmp;
+    }
+    if list_from_arena[0] + list_from_arena[1] != 30 {
+        return 1;
+    }
+
+    io.printf("%d %d %d %d\n", sum, doubled, unboxed, rc_val);
+    return 0;
+}

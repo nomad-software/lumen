@@ -1,0 +1,365 @@
+// Exhaustive unit tests for std.io.
+
+import std.testing.assert;
+
+// --- Custom test doubles for interface dispatch and error paths ---
+
+struct ChunkedReader {
+    data: List!(u8),
+    pos: usize,
+    chunk: usize,
+}
+
+func chunkedReaderNew(bytes: in [u8], chunk: usize) -> ChunkedReader {
+    var d = List.withCap!(u8)(bytes.len());
+    for i in 0usize..bytes.len() { d.push(bytes[i]); }
+    return ChunkedReader { data: d, pos: 0usize, chunk: chunk };
+}
+
+func read(self: inout ChunkedReader, buf: inout [u8]) -> Result!(usize, Error) {
+    if self.pos >= self.data.len() { return Ok(0usize); }
+    let avail = self.data.len() - self.pos;
+    var n = self.chunk;
+    if buf.len() < n { n = buf.len(); }
+    if avail < n { n = avail; }
+    for i in 0usize..n {
+        buf[i] = self.data[self.pos + i];
+    }
+    self.pos += n;
+    return Ok(n);
+}
+
+impl Reader for ChunkedReader;
+
+struct PartialWriter {
+    data: List!(u8),
+    max_chunk: usize,
+    fail_after: usize,
+}
+
+func partialWriterNew(max_chunk: usize, fail_after: usize) -> PartialWriter {
+    return PartialWriter {
+        data: List.new!(u8)(),
+        max_chunk: max_chunk,
+        fail_after: fail_after,
+    };
+}
+
+func write(self: inout PartialWriter, data: in [u8]) -> Result!(usize, Error) {
+    if self.data.len() >= self.fail_after {
+        return Ok(0usize);
+    }
+    var n = data.len();
+    if n > self.max_chunk { n = self.max_chunk; }
+    let rem = self.fail_after - self.data.len();
+    if n > rem { n = rem; }
+    for i in 0usize..n {
+        self.data.push(data[i]);
+    }
+    return Ok(n);
+}
+
+impl Writer for PartialWriter;
+
+struct FailingReader {
+    kind: i32,
+}
+
+func read(self: inout FailingReader, buf: inout [u8]) -> Result!(usize, Error) {
+    let _ = buf.len();
+    return Err(errorFromErrno(self.kind));
+}
+
+impl Reader for FailingReader;
+
+struct FailingWriter {
+    kind: i32,
+}
+
+func write(self: inout FailingWriter, data: in [u8]) -> Result!(usize, Error) {
+    let _ = data.len();
+    return Err(errorFromErrno(self.kind));
+}
+
+impl Writer for FailingWriter;
+
+struct TrackCloser {
+    closed: bool,
+}
+
+func close(self: inout TrackCloser) -> Result!(void, Error) {
+    self.closed = true;
+    return Ok(());
+}
+
+impl Closer for TrackCloser;
+
+func closeAny!(C: Closer)(c: inout C) -> Result!(void, Error) {
+    return c.close();
+}
+
+func flushAny!(F: Flusher)(f: inout F) -> Result!(void, Error) {
+    return f.flush();
+}
+
+func seekAny!(S: Seeker)(s: inout S, w: SeekFrom) -> Result!(u64, Error) {
+    return s.seek(w);
+}
+
+@test
+func testErrorFromErrnoAndLastError() {
+    match errorFromErrno(32) {
+        Error.BrokenPipe => {}
+        _ => { assert.fail("expected BrokenPipe for errno 32"); }
+    }
+    match errorFromErrno(4) {
+        Error.Interrupted => {}
+        _ => { assert.fail("expected Interrupted for errno 4"); }
+    }
+    match errorFromErrno(22) {
+        Error.InvalidInput => {}
+        _ => { assert.fail("expected InvalidInput for errno 22"); }
+    }
+    match errorFromErrno(2) {
+        Error.Other(msg) => {
+            assert.notEmpty(msg, "strerror for errno 2 should be non-empty");
+        }
+        _ => { assert.fail("expected Other for errno 2"); }
+    }
+    let _ = lastError();
+}
+
+@test
+func testMemStreamReadWriteSeekFlush() {
+    var ms = memStreamNew();
+    assert.eqUsize(ms.data.len(), 0usize, "initial data len");
+    assert.eqUsize(ms.pos, 0usize, "initial pos");
+
+    // Read on empty stream returns 0 (EOF)
+    var buf: [8]u8 = [0u8; 8];
+    let n0 = assert.isOk(ms.read(buf), "read empty");
+    assert.eqUsize(n0, 0usize, "empty read returns 0");
+
+    // Write bytes
+    let w1 = assert.isOk(ms.write("hello world".bytes()), "write hello world");
+    assert.eqUsize(w1, 11usize, "wrote 11 bytes");
+    assert.eqUsize(ms.pos, 11usize, "pos at end");
+    assert.eqUsize(ms.data.len(), 11usize, "data len 11");
+
+    // Seek back to start and read in pieces
+    let p0 = assert.isOk(seekAny!(MemStream)(ms, SeekFrom.Start(0u64)), "seek start 0");
+    assert.eqI64(cast!(i64)(p0), 0i64, "seek start returns 0");
+    var part: [5]u8 = [0u8; 5];
+    let r1 = assert.isOk(ms.read(part), "read first 5");
+    assert.eqUsize(r1, 5usize, "read 5");
+    assert.eqBytes(part, "hello".bytes(), "first 5 bytes");
+
+    // Overwrite in the middle using SeekFrom.Current
+    let p1 = assert.isOk(ms.seek(SeekFrom.Current(1i64)), "seek current +1");
+    assert.eqI64(cast!(i64)(p1), 6i64, "pos at 6");
+    let w2 = assert.isOk(ms.write("LUMEN".bytes()), "overwrite world");
+    assert.eqUsize(w2, 5usize, "overwrite 5 bytes");
+
+    // Seek from End
+    let p2 = assert.isOk(ms.seek(SeekFrom.End(-5i64)), "seek end -5");
+    assert.eqI64(cast!(i64)(p2), 6i64, "pos 6 from end");
+    let r2 = assert.isOk(ms.read(part), "read overwritten");
+    assert.eqUsize(r2, 5usize, "read 5 overwritten");
+    assert.eqBytes(part, "LUMEN".bytes(), "overwritten bytes");
+
+    // Negative seek fails with InvalidInput
+    match ms.seek(SeekFrom.Current(-100i64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on negative Current seek"); }
+    }
+    match ms.seek(SeekFrom.End(-100i64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on negative End seek"); }
+    }
+
+    // Seek past end: read yields 0
+    let p3 = assert.isOk(ms.seek(SeekFrom.Start(50u64)), "seek past end");
+    assert.eqI64(cast!(i64)(p3), 50i64, "pos 50");
+    let r3 = assert.isOk(ms.read(buf), "read past end");
+    assert.eqUsize(r3, 0usize, "read past end returns 0");
+
+    // Flush succeeds
+    let _ = assert.isOk(flushAny!(MemStream)(ms), "flush MemStream");
+
+    // memStreamFromBytes initializes with copy
+    var ms2 = memStreamFromBytes("abc".bytes());
+    let all = assert.isOk(readAll!(MemStream)(ms2), "readAll ms2");
+    assert.eqBytes(all[0usize..all.len()], "abc".bytes(), "ms2 contents");
+}
+
+@test
+func testNullWriterAndCloser() {
+    var nw = nullWriter();
+    let n = assert.isOk(nw.write("discard me".bytes()), "null write");
+    assert.eqUsize(n, 10usize, "null write len");
+    let _ = assert.isOk(writeStr!(NullWriter)(nw, "more data"), "writeStr to NullWriter");
+    let _ = assert.isOk(flushAny!(NullWriter)(nw), "flush NullWriter");
+
+    var tc = TrackCloser { closed: false };
+    assert.isFalse(tc.closed, "not closed yet");
+    let _ = assert.isOk(closeAny!(TrackCloser)(tc), "close TrackCloser");
+    assert.isTrue(tc.closed, "closed after close()");
+}
+
+@test
+func testWriteAllWriteStrReadExactReadAll() {
+    // Partial writer succeeds across multiple chunks
+    var pw = partialWriterNew(3usize, 100usize);
+    let _ = assert.isOk(writeStr!(PartialWriter)(pw, "abcdefghij"), "writeStr partial");
+    assert.eqBytes(pw.data[0usize..pw.data.len()], "abcdefghij".bytes(), "partial writeAll result");
+
+    // Partial writer hitting 0-byte write returns UnexpectedEof
+    var pw_short = partialWriterNew(3usize, 5usize);
+    match writeAll!(PartialWriter)(pw_short, "abcdefghij".bytes()) {
+        Err(Error.UnexpectedEof) => {}
+        _ => { assert.fail("expected UnexpectedEof when writer returns 0"); }
+    }
+
+    // readExactInto with chunked reader
+    var cr = chunkedReaderNew("0123456789".bytes(), 3usize);
+    var exact: [7]u8 = [0u8; 7];
+    let _ = assert.isOk(readExactInto!(ChunkedReader)(cr, exact), "readExactInto 7");
+    assert.eqBytes(exact, "0123456".bytes(), "readExactInto bytes");
+
+    // readExactInto empty buffer succeeds immediately
+    var empty: [0]u8 = [];
+    let _ = assert.isOk(readExactInto!(ChunkedReader)(cr, empty), "readExactInto empty");
+
+    // readExactInto past remaining fails with UnexpectedEof
+    var too_big: [5]u8 = [0u8; 5];
+    match readExactInto!(ChunkedReader)(cr, too_big) {
+        Err(Error.UnexpectedEof) => {}
+        _ => { assert.fail("expected UnexpectedEof when reader runs out"); }
+    }
+
+    // readAll with >4096 bytes exercises multiple internal buffer iterations
+    var big = List.withCap!(u8)(9000usize);
+    for i in 0usize..9000usize {
+        big.push(cast!(u8)(i % 251usize));
+    }
+    var big_src = memStreamFromBytes(big[0usize..big.len()]);
+    let got = assert.isOk(readAll!(MemStream)(big_src), "readAll 9000 bytes");
+    assert.eqUsize(got.len(), 9000usize, "readAll len 9000");
+    assert.eqBytes(got[0usize..got.len()], big[0usize..big.len()], "readAll 9000 content");
+}
+
+@test
+func testCopyCopyWithBufAndCopyN() {
+    // copyWithBuf with tiny 3-byte scratch buffer
+    var src1 = memStreamFromBytes("Hello, Lumen I/O!".bytes());
+    var dst1 = memStreamNew();
+    var scratch: [3]u8 = [0u8; 3];
+    let n1 = assert.isOk(copyWithBuf!(MemStream, MemStream)(dst1, src1, scratch), "copyWithBuf");
+    assert.eqI64(cast!(i64)(n1), 17i64, "copyWithBuf count");
+    assert.eqBytes(dst1.data[0usize..dst1.data.len()], "Hello, Lumen I/O!".bytes(), "copyWithBuf data");
+
+    // copy with >4096 bytes
+    var big = List.withCap!(u8)(5000usize);
+    for i in 0usize..5000usize { big.push(cast!(u8)((i * 7usize) % 256usize)); }
+    var src2 = memStreamFromBytes(big[0usize..big.len()]);
+    var dst2 = memStreamNew();
+    let n2 = assert.isOk(copy!(MemStream, MemStream)(dst2, src2), "copy 5000");
+    assert.eqI64(cast!(i64)(n2), 5000i64, "copy count");
+    assert.eqBytes(dst2.data[0usize..dst2.data.len()], big[0usize..big.len()], "copy data");
+
+    // copyN: limit == 0, limit < len, limit > remaining
+    var src3 = memStreamFromBytes("0123456789".bytes());
+    var dst3 = memStreamNew();
+    let c0 = assert.isOk(copyN!(MemStream, MemStream)(dst3, src3, 0u64), "copyN 0");
+    assert.eqI64(cast!(i64)(c0), 0i64, "copyN 0 count");
+    let c4 = assert.isOk(copyN!(MemStream, MemStream)(dst3, src3, 4u64), "copyN 4");
+    assert.eqI64(cast!(i64)(c4), 4i64, "copyN 4 count");
+    assert.eqBytes(dst3.data[0usize..dst3.data.len()], "0123".bytes(), "copyN 4 data");
+    var dst4 = memStreamNew();
+    let c99 = assert.isOk(copyN!(MemStream, MemStream)(dst4, src3, 99u64), "copyN beyond EOF");
+    assert.eqI64(cast!(i64)(c99), 6i64, "copyN remaining 6");
+    assert.eqBytes(dst4.data[0usize..dst4.data.len()], "456789".bytes(), "copyN remaining data");
+}
+
+@test
+func testTakeReaderTeeReaderAndChainReader() {
+    // TakeReader with limit < data, limit == 0, and limit > data
+    let src_t1 = memStreamFromBytes("abcdefghij".bytes());
+    var tr1 = takeReader!(MemStream)(src_t1, 4u64);
+    let out1 = assert.isOk(readAll!(TakeReader!(MemStream))(tr1), "take 4");
+    assert.eqBytes(out1[0usize..out1.len()], "abcd".bytes(), "take 4 bytes");
+
+    let src_t0 = memStreamFromBytes("abcd".bytes());
+    var tr0 = takeReader!(MemStream)(src_t0, 0u64);
+    let out0 = assert.isOk(readAll!(TakeReader!(MemStream))(tr0), "take 0");
+    assert.eqUsize(out0.len(), 0usize, "take 0 len");
+
+    let src_t9 = memStreamFromBytes("hi".bytes());
+    var tr9 = takeReader!(MemStream)(src_t9, 100u64);
+    let out9 = assert.isOk(readAll!(TakeReader!(MemStream))(tr9), "take > len");
+    assert.eqBytes(out9[0usize..out9.len()], "hi".bytes(), "take > len bytes");
+
+    // TeeReader mirrors all read bytes into sink
+    let src_tee = chunkedReaderNew("mirror-data-123".bytes(), 4usize);
+    let sink = memStreamNew();
+    var tee = teeReader!(ChunkedReader, MemStream)(src_tee, sink);
+    let tee_read = assert.isOk(readAll!(TeeReader!(ChunkedReader, MemStream))(tee), "readAll tee");
+    assert.eqBytes(tee_read[0usize..tee_read.len()], "mirror-data-123".bytes(), "tee read output");
+    assert.eqBytes(tee.writer.data[0usize..tee.writer.data.len()], "mirror-data-123".bytes(), "tee mirrored output");
+
+    // ChainReader: both non-empty
+    let c1 = memStreamFromBytes("hello ".bytes());
+    let c2 = memStreamFromBytes("world".bytes());
+    var ch = chainReader!(MemStream, MemStream)(c1, c2);
+    let ch_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch), "chain both");
+    assert.eqBytes(ch_out[0usize..ch_out.len()], "hello world".bytes(), "chain both data");
+
+    // ChainReader: first empty, second non-empty
+    let e1 = memStreamNew();
+    let e2 = memStreamFromBytes("second".bytes());
+    var ch2 = chainReader!(MemStream, MemStream)(e1, e2);
+    let ch2_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch2), "chain first empty");
+    assert.eqBytes(ch2_out[0usize..ch2_out.len()], "second".bytes(), "chain first empty data");
+
+    // ChainReader: both empty
+    var ch3 = chainReader!(MemStream, MemStream)(memStreamNew(), memStreamNew());
+    let ch3_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch3), "chain both empty");
+    assert.eqUsize(ch3_out.len(), 0usize, "chain both empty len");
+}
+
+@test
+func testErrorPropagationAndStandardStreams() {
+    var fr = FailingReader { kind: 4 };
+    match readAll!(FailingReader)(fr) {
+        Err(Error.Interrupted) => {}
+        _ => { assert.fail("expected Interrupted from FailingReader"); }
+    }
+
+    var fw = FailingWriter { kind: 32 };
+    var src = memStreamFromBytes("payload".bytes());
+    match copy!(FailingWriter, MemStream)(fw, src) {
+        Err(Error.BrokenPipe) => {}
+        _ => { assert.fail("expected BrokenPipe from FailingWriter in copy"); }
+    }
+
+    var tee_err = teeReader!(MemStream, FailingWriter)(memStreamFromBytes("x".bytes()), FailingWriter { kind: 32 });
+    var b: [4]u8 = [0u8; 4];
+    match tee_err.read(b) {
+        Err(Error.BrokenPipe) => {}
+        _ => { assert.fail("expected BrokenPipe from TeeReader writer"); }
+    }
+
+    // Standard stream constructors & safe empty operations
+    let _in = stdin();
+    var out = stdout();
+    var err = stderr();
+    let empty: [0]u8 = [];
+    let w_out = assert.isOk(out.write(empty), "stdout write empty");
+    assert.eqUsize(w_out, 0usize, "stdout write empty len");
+    let _ = assert.isOk(out.flush(), "stdout flush");
+    let w_err = assert.isOk(err.write(empty), "stderr write empty");
+    assert.eqUsize(w_err, 0usize, "stderr write empty len");
+    let _ = assert.isOk(err.flush(), "stderr flush");
+    print("");
+    eprint("");
+}

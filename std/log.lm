@@ -1,0 +1,134 @@
+// Structured leveled logging with optional UTC RFC 3339 timestamps and stream selection.
+
+import std.ascii;
+import std.io;
+import std.time.calendar;
+import std.time.calendar.{formatRfc3339};
+
+// Severity threshold and event level for log messages, ordered `Debug < Info < Warn < Error`.
+pub enum Level {
+    // Verbose diagnostic messages for development and debugging.
+    Debug,
+    // General operational and informational events.
+    Info,
+    // Recoverable issues or unusual conditions that warrant attention.
+    Warn,
+    // Failures or critical error conditions.
+    Error,
+}
+
+func levelRank(l: Level) -> i32 {
+    return match l {
+        Level.Debug => 0,
+        Level.Info => 1,
+        Level.Warn => 2,
+        Level.Error => 3,
+    };
+}
+
+// Returns the uppercase display label (`"DEBUG"`, `"INFO"`, `"WARN"`, or `"ERROR"`) for `l`.
+pub func levelName(l: Level) -> str {
+    return match l {
+        Level.Debug => "DEBUG",
+        Level.Info => "INFO",
+        Level.Warn => "WARN",
+        Level.Error => "ERROR",
+    };
+}
+
+// Parses a log level name case-insensitively (`"debug"`, `"info"`, `"warn"`, `"warning"`, `"error"`).
+// Returns `None` if `s` does not match a known level name.
+pub func tryParseLevel(s: in str) -> Option!(Level) {
+    if ascii.equalIgnoreCase(s, "debug") { return Some(Level.Debug); }
+    if ascii.equalIgnoreCase(s, "info") { return Some(Level.Info); }
+    if ascii.equalIgnoreCase(s, "warn") || ascii.equalIgnoreCase(s, "warning") { return Some(Level.Warn); }
+    if ascii.equalIgnoreCase(s, "error") { return Some(Level.Error); }
+    return None;
+}
+
+// Parses a log level name case-insensitively, defaulting to `Level.Info` for unrecognized input.
+pub func parseLevel(s: in str) -> Level {
+    return tryParseLevel(s).unwrapOr(Level.Info);
+}
+
+// Configurable leveled logger that filters messages below its minimum severity threshold
+// and writes formatted lines to stderr (by default) or stdout.
+pub struct Logger {
+    min_level: Level,
+    timestamps: bool,
+    use_stdout: bool,
+}
+
+// Creates a new `Logger` with minimum level `Level.Info`, timestamps disabled, and output directed to stderr.
+pub func loggerNew() -> Logger {
+    return Logger {
+        min_level: Level.Info,
+        timestamps: false,
+        use_stdout: false,
+    };
+}
+
+// Sets the minimum severity level; messages below `lvl` are suppressed.
+pub func setLevel(self: inout Logger, lvl: Level) { self.min_level = lvl; }
+
+// Enables or disables UTC RFC 3339 timestamp prefixes on emitted log lines.
+pub func setTimestamps(self: inout Logger, enabled: bool) { self.timestamps = enabled; }
+
+// Directs log output to stdout when `enabled` is `true`, or to stderr when `false`.
+pub func setUseStdout(self: inout Logger, enabled: bool) { self.use_stdout = enabled; }
+
+func emitLine(self: in Logger, line: in str) {
+    if self.use_stdout {
+        io.println(line);
+    } else {
+        io.eprintln(line);
+    }
+}
+
+// Emits a formatted log line at level `lvl` with message `msg` if `lvl >= min_level`.
+pub func log(self: in Logger, lvl: Level, msg: in str) {
+    if levelRank(lvl) < levelRank(self.min_level) { return; }
+    var out = String.new();
+    if self.timestamps {
+        let ts = calendar.nowUtc().formatRfc3339();
+        out.pushStr(ts);
+        out.push(' ');
+    }
+    out.push('[');
+    out.pushStr(levelName(lvl));
+    out.pushStr("] ");
+    out.pushStr(msg);
+    emitLine(self, out);
+}
+
+// Emits a formatted log line at level `lvl` with message `msg` and a `key=val` field if `lvl >= min_level`.
+pub func logField(self: in Logger, lvl: Level, msg: in str, key: in str, val: in str) {
+    if levelRank(lvl) < levelRank(self.min_level) { return; }
+    var out = String.new();
+    if self.timestamps {
+        let ts = calendar.nowUtc().formatRfc3339();
+        out.pushStr(ts);
+        out.push(' ');
+    }
+    out.push('[');
+    out.pushStr(levelName(lvl));
+    out.pushStr("] ");
+    out.pushStr(msg);
+    out.push(' ');
+    out.pushStr(key);
+    out.push('=');
+    out.pushStr(val);
+    emitLine(self, out);
+}
+
+// Emits a `Level.Debug` log message if enabled by the logger's threshold.
+pub func debug(self: in Logger, msg: in str) { log(self, Level.Debug, msg); }
+
+// Emits a `Level.Info` log message if enabled by the logger's threshold.
+pub func info(self: in Logger, msg: in str) { log(self, Level.Info, msg); }
+
+// Emits a `Level.Warn` log message if enabled by the logger's threshold.
+pub func warn(self: in Logger, msg: in str) { log(self, Level.Warn, msg); }
+
+// Emits a `Level.Error` log message if enabled by the logger's threshold.
+pub func error(self: in Logger, msg: in str) { log(self, Level.Error, msg); }

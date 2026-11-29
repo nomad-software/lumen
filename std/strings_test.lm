@@ -1,0 +1,346 @@
+// Exhaustive unit tests for std.strings.
+
+import std.testing.assert;
+
+@test
+func testContainsAndFind() {
+    assert.isTrue(contains("hello world", "hello"), "contains start");
+    assert.isTrue(contains("hello world", "world"), "contains end");
+    assert.isTrue(contains("hello world", "lo wo"), "contains mid");
+    assert.isTrue(contains("hello", ""), "contains empty pat");
+    assert.isTrue(contains("", ""), "empty contains empty");
+    assert.isFalse(contains("", "a"), "empty does not contain non-empty");
+    assert.isFalse(contains("hi", "hello"), "shorter than pat");
+    assert.isFalse(contains("hello", "xyz"), "missing pat");
+    assert.isTrue(contains("café latte", "fé"), "contains utf8");
+
+    assert.isTrue(containsByte("abc", 97u8), "containsByte first");
+    assert.isTrue(containsByte("abc", 99u8), "containsByte last");
+    assert.isFalse(containsByte("abc", 100u8), "containsByte missing");
+    assert.isFalse(containsByte("", 97u8), "containsByte empty");
+
+    assert.eqUsize(assert.isSome!(usize)(find("banana", "na"), "find na"), 2usize, "find first");
+    assert.eqUsize(assert.isSome!(usize)(find("banana", ""), "find empty"), 0usize, "find empty");
+    assert.eqUsize(assert.isSome!(usize)(find("", ""), "find empty in empty"), 0usize, "find empty in empty");
+    assert.isNone!(usize)(find("banana", "xyz"), "find missing");
+    assert.isNone!(usize)(find("a", "ab"), "find longer");
+    assert.eqUsize(assert.isSome!(usize)(find("café", "é"), "find utf8"), 3usize, "find utf8 byte offset");
+
+    assert.eqUsize(assert.isSome!(usize)(findLast("banana", "na"), "findLast na"), 4usize, "findLast");
+    assert.eqUsize(assert.isSome!(usize)(findLast("banana", "ba"), "findLast start"), 0usize, "findLast start");
+    assert.eqUsize(assert.isSome!(usize)(findLast("banana", ""), "findLast empty"), 6usize, "findLast empty");
+    assert.eqUsize(assert.isSome!(usize)(findLast("", ""), "findLast empty in empty"), 0usize, "findLast empty in empty");
+    assert.isNone!(usize)(findLast("banana", "xyz"), "findLast missing");
+    assert.isNone!(usize)(findLast("a", "ab"), "findLast longer");
+
+    assert.eqUsize(assert.isSome!(usize)(findByte("abca", 97u8), "findByte a"), 0usize, "findByte first");
+    assert.isNone!(usize)(findByte("abca", 122u8), "findByte missing");
+    assert.isNone!(usize)(findByte("", 97u8), "findByte empty");
+
+    assert.eqUsize(assert.isSome!(usize)(findLastByte("abca", 97u8), "findLastByte a"), 3usize, "findLastByte last");
+    assert.isNone!(usize)(findLastByte("abca", 122u8), "findLastByte missing");
+    assert.isNone!(usize)(findLastByte("", 97u8), "findLastByte empty");
+}
+
+@test
+func testCountAndPrefixSuffixAndAsciiEq() {
+    assert.eqUsize(count("banana", "an"), 2usize, "count an");
+    assert.eqUsize(count("aaa", "aa"), 1usize, "count overlapping 3");
+    assert.eqUsize(count("aaaa", "aa"), 2usize, "count overlapping 4");
+    assert.eqUsize(count("hello", "z"), 0usize, "count missing");
+    assert.eqUsize(count("", "a"), 0usize, "count empty hay");
+    assert.eqUsize(count("", ""), 1usize, "count empty in empty");
+    assert.eqUsize(count("abc", ""), 4usize, "count empty in non-empty");
+    assert.eqUsize(count("ééé", "é"), 3usize, "count utf8");
+
+    assert.isTrue(startsWith("lumen", "lum"), "startsWith true");
+    assert.isTrue(startsWith("lumen", ""), "startsWith empty");
+    assert.isTrue(startsWith("lumen", "lumen"), "startsWith exact");
+    assert.isFalse(startsWith("lumen", "lumen!"), "startsWith longer");
+    assert.isFalse(startsWith("lumen", "men"), "startsWith false");
+    assert.isTrue(startsWith("", ""), "empty startsWith empty");
+
+    assert.isTrue(endsWith("lumen", "men"), "endsWith true");
+    assert.isTrue(endsWith("lumen", ""), "endsWith empty");
+    assert.isTrue(endsWith("lumen", "lumen"), "endsWith exact");
+    assert.isFalse(endsWith("lumen", "xlumen"), "endsWith longer");
+    assert.isFalse(endsWith("lumen", "lum"), "endsWith false");
+    assert.isTrue(endsWith("", ""), "empty endsWith empty");
+
+    assert.isTrue(equalIgnoreAsciiCase("Hello123!", "hELLO123!"), "eqIgnoreAsciiCase true");
+    assert.isTrue(equalIgnoreAsciiCase("", ""), "eqIgnoreAsciiCase empty");
+    assert.isFalse(equalIgnoreAsciiCase("abc", "abcd"), "eqIgnoreAsciiCase len diff");
+    assert.isFalse(equalIgnoreAsciiCase("abc", "abd"), "eqIgnoreAsciiCase char diff");
+    assert.isFalse(equalIgnoreAsciiCase("É", "é"), "eqIgnoreAsciiCase non-ascii case sensitive");
+}
+
+@test
+func testSplitOnceAndSplitLastOnce() {
+    var lhs = String.new();
+    var rhs = String.new();
+    var called = false;
+
+    let ok1 = splitOnce("a=b=c", "=", func(a: in str, b: in str) {
+        called = true;
+        lhs = String.from(a);
+        rhs = String.from(b);
+    });
+    assert.isTrue(ok1 && called, "splitOnce found");
+    assert.eqStr(lhs, "a", "splitOnce lhs");
+    assert.eqStr(rhs, "b=c", "splitOnce rhs");
+
+    let ok2 = splitLastOnce("a=b=c", "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    });
+    assert.isTrue(ok2, "splitLastOnce found");
+    assert.eqStr(lhs, "a=b", "splitLastOnce lhs");
+    assert.eqStr(rhs, "c", "splitLastOnce rhs");
+
+    // Separator at start and at end
+    assert.isTrue(splitOnce("=rest", "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitOnce at start");
+    assert.eqStr(lhs, "", "splitOnce start lhs");
+    assert.eqStr(rhs, "rest", "splitOnce start rhs");
+
+    assert.isTrue(splitOnce("lead=", "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitOnce at end");
+    assert.eqStr(lhs, "lead", "splitOnce end lhs");
+    assert.eqStr(rhs, "", "splitOnce end rhs");
+
+    assert.isTrue(splitLastOnce("lead=", "=", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitLastOnce at end");
+    assert.eqStr(lhs, "lead", "splitLastOnce end lhs");
+    assert.eqStr(rhs, "", "splitLastOnce end rhs");
+
+    // Missing separator does not invoke callback
+    called = false;
+    assert.isFalse(splitOnce("abc", ":", func(a: in str, b: in str) {
+        let _ = a;
+        let _ = b;
+        called = true;
+    }), "splitOnce missing");
+    assert.isFalse(called, "splitOnce missing no callback");
+
+    assert.isFalse(splitLastOnce("abc", ":", func(a: in str, b: in str) {
+        let _ = a;
+        let _ = b;
+        called = true;
+    }), "splitLastOnce missing");
+    assert.isFalse(called, "splitLastOnce missing no callback");
+
+    // Empty string & empty separator edge cases
+    assert.isFalse(splitOnce("", "=", func(a: in str, b: in str) { let _ = a; let _ = b; }), "splitOnce empty non-empty sep");
+    assert.isFalse(splitLastOnce("", "=", func(a: in str, b: in str) { let _ = a; let _ = b; }), "splitLastOnce empty non-empty sep");
+
+    assert.isTrue(splitOnce("", "", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitOnce empty empty");
+    assert.eqStr(lhs, "", "empty empty lhs");
+    assert.eqStr(rhs, "", "empty empty rhs");
+
+    assert.isTrue(splitLastOnce("", "", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitLastOnce empty empty");
+    assert.eqStr(lhs, "", "last empty empty lhs");
+    assert.eqStr(rhs, "", "last empty empty rhs");
+
+    assert.isTrue(splitOnce("abc", "", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitOnce non-empty empty sep");
+    assert.eqStr(lhs, "", "splitOnce empty sep lhs");
+    assert.eqStr(rhs, "abc", "splitOnce empty sep rhs");
+
+    assert.isTrue(splitLastOnce("abc", "", func(a: in str, b: in str) {
+        lhs = String.from(a);
+        rhs = String.from(b);
+    }), "splitLastOnce non-empty empty sep");
+    assert.eqStr(lhs, "abc", "splitLastOnce empty sep lhs");
+    assert.eqStr(rhs, "", "splitLastOnce empty sep rhs");
+}
+
+@test
+func testTrimAndStripBounds() {
+    let (s1, e1) = trimStartBounds("  \t\nhi ");
+    assert.eqUsize(s1, 4usize, "trimStart start");
+    assert.eqUsize(e1, 7usize, "trimStart end");
+
+    let (s2, e2) = trimEndBounds(" hi \r\n\t");
+    assert.eqUsize(s2, 0usize, "trimEnd start");
+    assert.eqUsize(e2, 3usize, "trimEnd end");
+
+    let (s3, e3) = trimBounds(" \t hi \n ");
+    assert.eqUsize(s3, 3usize, "trimBounds start");
+    assert.eqUsize(e3, 5usize, "trimBounds end");
+
+    // All whitespace collapses cleanly to empty slice (lo == hi)
+    let (s4, e4) = trimBounds("   \t\r\n");
+    assert.eqUsize(s4, e4, "trimBounds all space collapsed");
+
+    let (s5, e5) = trimBounds("");
+    assert.eqUsize(s5, 0usize, "trimBounds empty lo");
+    assert.eqUsize(e5, 0usize, "trimBounds empty hi");
+
+    assert.eqStr(trim("  \t\r\nhello world\n\t  "), "hello world", "trim basic");
+    assert.eqStr(trim("   "), "", "trim all spaces");
+    assert.eqStr(trim(""), "", "trim empty");
+    assert.eqStr(trim("  café  "), "café", "trim utf8");
+
+    let (ps, pe) = assert.isSome!((usize, usize))(stripPrefixBounds("prefix_body", "prefix_"), "stripPrefix");
+    assert.eqUsize(ps, 7usize, "stripPrefix lo");
+    assert.eqUsize(pe, 11usize, "stripPrefix hi");
+    assert.isNone!((usize, usize))(stripPrefixBounds("body", "prefix_"), "stripPrefix miss");
+
+    let (ss, se) = assert.isSome!((usize, usize))(stripSuffixBounds("file.txt", ".txt"), "stripSuffix");
+    assert.eqUsize(ss, 0usize, "stripSuffix lo");
+    assert.eqUsize(se, 4usize, "stripSuffix hi");
+    assert.isNone!((usize, usize))(stripSuffixBounds("file.md", ".txt"), "stripSuffix miss");
+}
+
+@test
+func testSplitJoinLinesWhitespace() {
+    let p1 = split("a,b,,c,", ",");
+    assert.eqUsize(p1.len(), 5usize, "split len");
+    assert.eqStr(p1[0usize], "a", "p1[0]");
+    assert.eqStr(p1[1usize], "b", "p1[1]");
+    assert.eqStr(p1[2usize], "", "p1[2]");
+    assert.eqStr(p1[3usize], "c", "p1[3]");
+    assert.eqStr(p1[4usize], "", "p1[4]");
+
+    let p_empty = split("", ",");
+    assert.eqUsize(p_empty.len(), 1usize, "split empty with non-empty sep");
+    assert.eqStr(p_empty[0usize], "", "split empty elem");
+
+    // Empty separator splits into UTF-8 scalar values
+    let chars = split("aé🌍", "");
+    assert.eqUsize(chars.len(), 3usize, "split utf8 chars len");
+    assert.eqStr(chars[0usize], "a", "char 0");
+    assert.eqStr(chars[1usize], "é", "char 1");
+    assert.eqStr(chars[2usize], "🌍", "char 2");
+
+    let chars_empty = split("", "");
+    assert.eqUsize(chars_empty.len(), 0usize, "split empty by empty");
+
+    // splitN edge cases
+    assert.eqUsize(splitN("a,b,c", ",", 0usize).len(), 0usize, "splitN 0");
+    let sn1 = splitN("a,b,c", ",", 1usize);
+    assert.eqUsize(sn1.len(), 1usize, "splitN 1 len");
+    assert.eqStr(sn1[0usize], "a,b,c", "splitN 1 val");
+
+    let sn2 = splitN("a,b,c", ",", 2usize);
+    assert.eqUsize(sn2.len(), 2usize, "splitN 2 len");
+    assert.eqStr(sn2[0usize], "a", "sn2[0]");
+    assert.eqStr(sn2[1usize], "b,c", "sn2[1]");
+
+    let sn_utf8 = splitN("aé🌍!", "", 2usize);
+    assert.eqUsize(sn_utf8.len(), 2usize, "splitN empty sep len");
+    assert.eqStr(sn_utf8[0usize], "a", "sn_utf8[0]");
+    assert.eqStr(sn_utf8[1usize], "é🌍!", "sn_utf8[1]");
+
+    // splitLines
+    assert.eqUsize(splitLines("").len(), 0usize, "splitLines empty");
+    let l1 = splitLines("one\ntwo\r\nthree\r\n");
+    assert.eqUsize(l1.len(), 3usize, "splitLines 3");
+    assert.eqStr(l1[0usize], "one", "l1[0]");
+    assert.eqStr(l1[1usize], "two", "l1[1]");
+    assert.eqStr(l1[2usize], "three", "l1[2]");
+
+    let l2 = splitLines("\n\n");
+    assert.eqUsize(l2.len(), 2usize, "splitLines blank lines");
+    assert.eqStr(l2[0usize], "", "l2[0]");
+    assert.eqStr(l2[1usize], "", "l2[1]");
+
+    let l3 = splitLines("solo\r");
+    assert.eqUsize(l3.len(), 1usize, "splitLines trailing cr");
+    assert.eqStr(l3[0usize], "solo", "l3[0]");
+
+    // splitWhitespace
+    assert.eqUsize(splitWhitespace("").len(), 0usize, "splitWhitespace empty");
+    assert.eqUsize(splitWhitespace("  \t\r\n ").len(), 0usize, "splitWhitespace only spaces");
+    let ws = splitWhitespace("  alpha\t\tbeta\r\ngamma  ");
+    assert.eqUsize(ws.len(), 3usize, "splitWhitespace len");
+    assert.eqStr(ws[0usize], "alpha", "ws[0]");
+    assert.eqStr(ws[1usize], "beta", "ws[1]");
+    assert.eqStr(ws[2usize], "gamma", "ws[2]");
+
+    // join
+    let empty_list = List.new!(String)();
+    assert.eqStr(join(empty_list, ","), "", "join empty");
+    var one = List.new!(String)();
+    one.push(String.from("only"));
+    assert.eqStr(join(one, ","), "only", "join single");
+    assert.eqStr(join(ws, " · "), "alpha · beta · gamma", "join utf8 sep");
+    assert.eqStr(join(ws, ""), "alphabetagamma", "join empty sep");
+}
+
+@test
+func testReplaceRepeatPadAndCase() {
+    assert.eqStr(replace("foo foo foo", "foo", "bar"), "bar foo foo", "replace first");
+    assert.eqStr(replace("foo", "", "bar"), "foo", "replace empty from");
+    assert.eqStr(replace("foo", "xyz", "bar"), "foo", "replace missing");
+    assert.eqStr(replace("foo", "o", ""), "fo", "replace deletion");
+
+    assert.eqStr(replaceAll("foo foo foo", "foo", "bar"), "bar bar bar", "replaceAll basic");
+    assert.eqStr(replaceAll("aaa", "aa", "b"), "ba", "replaceAll non-overlapping");
+    assert.eqStr(replaceAll("hello", "", "x"), "hello", "replaceAll empty from");
+    assert.eqStr(replaceAll("a-b-c", "-", ""), "abc", "replaceAll delete");
+    assert.eqStr(replaceAll("café café", "é", "e"), "cafe cafe", "replaceAll utf8");
+
+    assert.eqStr(repeat("ab", 0usize), "", "repeat 0");
+    assert.eqStr(repeat("ab", 1usize), "ab", "repeat 1");
+    assert.eqStr(repeat("ab", 4usize), "abababab", "repeat 4");
+    assert.eqStr(repeat("", 5usize), "", "repeat empty");
+    assert.eqStr(repeat("é", 3usize), "ééé", "repeat utf8");
+
+    assert.eqStr(padStart("42", 5usize, '0'), "00042", "padStart basic");
+    assert.eqStr(padStart("12345", 5usize, '0'), "12345", "padStart exact");
+    assert.eqStr(padStart("123456", 5usize, '0'), "123456", "padStart wider");
+    assert.eqStr(padStart("é", 3usize, '.'), "..é", "padStart utf8 char count");
+    assert.eqStr(padStart("", 2usize, 'x'), "xx", "padStart empty");
+
+    assert.eqStr(padEnd("42", 5usize, '.'), "42...", "padEnd basic");
+    assert.eqStr(padEnd("12345", 5usize, '.'), "12345", "padEnd exact");
+    assert.eqStr(padEnd("123456", 5usize, '.'), "123456", "padEnd wider");
+    assert.eqStr(padEnd("café", 6usize, '!'), "café!!", "padEnd utf8 char count");
+
+    assert.eqStr(toAsciiLower("HeLLo-123 É"), "hello-123 É", "toAsciiLower preserves utf8");
+    assert.eqStr(toAsciiUpper("HeLLo-123 é"), "HELLO-123 é", "toAsciiUpper preserves utf8");
+    assert.eqStr(toLower("HeLLo É Ω Д 123"), "hello é ω д 123", "toLower unicode");
+    assert.eqStr(toUpper("HeLLo é ω д 123"), "HELLO É Ω Д 123", "toUpper unicode");
+    assert.eqStr(toLower(""), "", "toLower empty");
+    assert.eqStr(toUpper(""), "", "toUpper empty");
+}
+
+@test
+func testStringBuilder() {
+    var sb = stringBuilderNew();
+    assert.eqUsize(sb.len(), 0usize, "initial len 0");
+    assert.eqStr(sb.toString(), "", "initial empty");
+
+    sb.writeStr("hello");
+    sb.writeChar(' ');
+    sb.writeStr("caf");
+    sb.writeChar('é');
+    sb.writeChar('!');
+    // "hello caf" (9) + "é" (2) + "!" (1) = 12 bytes
+    assert.eqUsize(sb.len(), 12usize, "len with utf8");
+    assert.eqStr(sb.toString(), "hello café!", "toString 1");
+    // toString does not clear builder
+    assert.eqStr(sb.toString(), "hello café!", "toString non-destructive");
+
+    sb.clear();
+    assert.eqUsize(sb.len(), 0usize, "len after clear");
+    assert.eqStr(sb.toString(), "", "empty after clear");
+
+    sb.writeStr("reused");
+    assert.eqStr(sb.toString(), "reused", "reuse after clear");
+}

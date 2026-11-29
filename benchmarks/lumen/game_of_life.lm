@@ -1,0 +1,60 @@
+// Benchmark: game_of_life
+// 512x512 Conway's Game of Life (2D 8-neighbor byte stencil, 400 generations).
+// Uses safe, bounds-checked row slices (zero `unsafe`).
+
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func lifeRow(up: in[u8], mid: in[u8], dn: in[u8], out: inout[u8], w: usize) {
+    for x in 1usize..(w - 1usize) {
+        let nb = up[x - 1usize] + up[x] + up[x + 1usize]
+        + mid[x - 1usize] + mid[x + 1usize]
+        + dn[x - 1usize] + dn[x] + dn[x + 1usize];
+        if nb == 3u8 || (mid[x] == 1u8 && nb == 2u8) {
+            out[x] = 1u8;
+        }else {
+            out[x] = 0u8;
+        }
+    }
+}
+
+func lifeStep(cur: in[u8], nxt: inout[u8], w: usize, h: usize) {
+    for y in 1usize..(h - 1usize) {
+        lifeRow(
+            cur[(y - 1usize) * w..y * w],
+            cur[y * w..(y + 1usize) * w],
+            cur[(y + 1usize) * w..(y + 2usize) * w],
+            nxt[y * w..(y + 1usize) * w],
+            w
+        );
+    }
+}
+
+func main() {
+    let w: usize = 512usize;
+    let h: usize = 512usize;
+    let sz = w * h;
+    var cur = List.withCap!(u8)(sz);
+    var nxt = List.withCap!(u8)(sz);
+    var seed: u64 = 42u64;
+    for _ in 0usize..sz {
+        seed = seed *% 6364136223846793005u64 +% 1u64;
+        if(seed >> 62u64) == 0u64 { cur.push(1u8); }else { cur.push(0u8); }
+        nxt.push(0u8);
+    }
+
+    let t0 = time.now();
+    for _ in 0..400 {
+        lifeStep(cur, nxt, w, h);
+        let tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+    var alive: u64 = 0u64;
+    for i in 0usize..sz {
+        alive += cast!(u64)(cur[i]);
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH game_of_life %f %u\n", elapsed_ms, alive);
+}

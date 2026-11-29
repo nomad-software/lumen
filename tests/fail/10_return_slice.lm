@@ -1,0 +1,5 @@
+// EXPECT_ERROR: second-class
+func bad(xs: in [i32]) -> [i32] {
+    return xs;
+}
+func main() {}

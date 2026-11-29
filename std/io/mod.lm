@@ -1,0 +1,434 @@
+// Core I/O interfaces, standard streams, and stream adapters.
+// Note: compile-time-checked `io.printf` and `io.eprintf` are compiler built-ins.
+
+// Error kinds returned by I/O operations.
+pub enum Error {
+    // Reached end-of-file before the requested operation could complete.
+    UnexpectedEof,
+    // Attempted to write to a pipe or socket whose reading end was closed.
+    BrokenPipe,
+    // Operation was interrupted by a signal before completion.
+    Interrupted,
+    // Invalid argument, malformed UTF-8, or invalid seek position.
+    InvalidInput,
+    // Platform-specific or custom error message.
+    Other(String),
+}
+
+// Reference point for seeking within a stream.
+pub enum SeekFrom {
+    // Byte offset relative to the beginning of the stream.
+    Start(u64),
+    // Signed byte offset relative to the current stream position.
+    Current(i64),
+    // Signed byte offset relative to the end of the stream.
+    End(i64),
+}
+
+// Interface for byte sources that can read into a caller-supplied buffer.
+pub interface Reader {
+    // Reads up to `buf.len()` bytes into `buf`, returning the number of bytes read (0 on EOF).
+    func read(self: inout Self, buf: inout [u8]) -> Result!(usize, Error);
+}
+
+// Interface for byte sinks that accept data from a byte slice.
+pub interface Writer {
+    // Writes up to `data.len()` bytes from `data`, returning the number of bytes written.
+    func write(self: inout Self, data: in [u8]) -> Result!(usize, Error);
+}
+
+// Interface for resources that can be explicitly closed.
+pub interface Closer {
+    // Closes the underlying resource, returning any error encountered while closing.
+    func close(self: inout Self) -> Result!(void, Error);
+}
+
+// Interface for streams that support repositioning the read/write cursor.
+pub interface Seeker {
+    // Repositions the stream cursor according to `whence` and returns the new byte offset from the start.
+    func seek(self: inout Self, whence: SeekFrom) -> Result!(u64, Error);
+}
+
+// Interface for buffered writers that can flush pending data to their underlying sink.
+pub interface Flusher {
+    // Flushes any buffered output to the underlying sink.
+    func flush(self: inout Self) -> Result!(void, Error);
+}
+
+extern "C" {
+    func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
+    func lm_rt_fd_write(fd: i32, data: in [u8]) -> i64;
+    func lm_rt_fd_flush_stdio(fd: i32) -> i32;
+    func lm_rt_errno() -> i32;
+    func lm_rt_strerror(err: i32, out: inout String);
+}
+
+// Converts a platform `errno` code into an `io.Error`.
+pub func errorFromErrno(err: i32) -> Error {
+    if err == 32 { return Error.BrokenPipe; }
+    if err == 4 { return Error.Interrupted; }
+    if err == 22 { return Error.InvalidInput; }
+    var msg = String.new();
+    unsafe(lm_rt_strerror(err, msg));
+    return Error.Other(msg);
+}
+
+// Returns the `io.Error` corresponding to the current thread's last OS `errno`.
+pub func lastError() -> Error {
+    return errorFromErrno(unsafe(lm_rt_errno()));
+}
+
+// --- Standard streams ---
+
+// Handle to the process's standard input stream (file descriptor 0).
+pub struct Stdin { fd: i32 }
+
+// Handle to the process's standard output stream (file descriptor 1).
+pub struct Stdout { fd: i32 }
+
+// Handle to the process's standard error stream (file descriptor 2).
+pub struct Stderr { fd: i32 }
+
+// Returns a handle to standard input.
+pub func stdin() -> Stdin { return Stdin { fd: 0 }; }
+
+// Returns a handle to standard output.
+pub func stdout() -> Stdout { return Stdout { fd: 1 }; }
+
+// Returns a handle to standard error.
+pub func stderr() -> Stderr { return Stderr { fd: 2 }; }
+
+// Reads bytes from standard input into `buf`, returning the byte count or an error.
+pub func read(self: inout Stdin, buf: inout [u8]) -> Result!(usize, Error) {
+    let n = unsafe(lm_rt_fd_read(self.fd, buf));
+    if n < 0i64 { return Err(lastError()); }
+    return Ok(cast!(usize)(n));
+}
+
+// Writes bytes from `data` to standard output, returning the number of bytes written.
+pub func write(self: inout Stdout, data: in [u8]) -> Result!(usize, Error) {
+    let n = unsafe(lm_rt_fd_write(self.fd, data));
+    if n < 0i64 { return Err(lastError()); }
+    return Ok(cast!(usize)(n));
+}
+
+// Flushes the C stdio buffer associated with standard output.
+pub func flush(self: inout Stdout) -> Result!(void, Error) {
+    if unsafe(lm_rt_fd_flush_stdio(self.fd)) != 0 { return Err(lastError()); }
+    return Ok(());
+}
+
+// Writes bytes from `data` to standard error, returning the number of bytes written.
+pub func write(self: inout Stderr, data: in [u8]) -> Result!(usize, Error) {
+    let n = unsafe(lm_rt_fd_write(self.fd, data));
+    if n < 0i64 { return Err(lastError()); }
+    return Ok(cast!(usize)(n));
+}
+
+// Flushes the C stdio buffer associated with standard error.
+pub func flush(self: inout Stderr) -> Result!(void, Error) {
+    if unsafe(lm_rt_fd_flush_stdio(self.fd)) != 0 { return Err(lastError()); }
+    return Ok(());
+}
+
+impl Reader for Stdin;
+impl Writer for Stdout;
+impl Flusher for Stdout;
+impl Writer for Stderr;
+impl Flusher for Stderr;
+
+// --- Convenience console functions ---
+
+// Writes `s` directly to standard output without a trailing newline, ignoring write errors.
+pub func print(s: in str) {
+    var out = stdout();
+    let _ = writeAll!(Stdout)(out, s.bytes());
+}
+
+// Writes `s` followed by a newline (`'\n'`) to standard output, ignoring write errors.
+pub func println(s: in str) {
+    var out = stdout();
+    let _ = writeAll!(Stdout)(out, s.bytes());
+    let _ = writeAll!(Stdout)(out, "\n".bytes());
+}
+
+// Writes `s` directly to standard error without a trailing newline, ignoring write errors.
+pub func eprint(s: in str) {
+    var err = stderr();
+    let _ = writeAll!(Stderr)(err, s.bytes());
+}
+
+// Writes `s` followed by a newline (`'\n'`) to standard error, ignoring write errors.
+pub func eprintln(s: in str) {
+    var err = stderr();
+    let _ = writeAll!(Stderr)(err, s.bytes());
+    let _ = writeAll!(Stderr)(err, "\n".bytes());
+}
+
+// Reads a single UTF-8 line from standard input, stripping trailing `'\n'` and `'\r'`.
+// Returns `Ok(None)` on immediate EOF, or `Err(Error.InvalidInput)` if the line is not valid UTF-8.
+pub func readLine() -> Result!(Option!(String), Error) {
+    var inp = stdin();
+    var bytes = List.new!(u8)();
+    var b: [1]u8 = [0u8; 1];
+    while true {
+        let n = inp.read(b)?;
+        if n == 0usize {
+            if bytes.len() == 0usize { return Ok(None); }
+            break;
+        }
+        if b[0usize] == 10u8 { break; }
+        if b[0usize] != 13u8 { bytes.push(b[0usize]); }
+    }
+    match String.fromUtf8(bytes[0usize..bytes.len()]) {
+        Ok(s) => { return Ok(Some(s)); }
+        Err(_) => { return Err(Error.InvalidInput); }
+    }
+}
+
+// --- Generic I/O algorithms ---
+
+// Writes every byte of `data` to `w`, looping across partial writes.
+// Returns `Err(Error.UnexpectedEof)` if `w.write` returns 0 before all bytes are written.
+pub func writeAll!(W: Writer)(w: inout W, data: in [u8]) -> Result!(void, Error) {
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        let n = w.write(data[pos..data.len()])?;
+        if n == 0usize { return Err(Error.UnexpectedEof); }
+        pos += n;
+    }
+    return Ok(());
+}
+
+// Writes the UTF-8 bytes of `s` in full to `w`.
+pub func writeStr!(W: Writer)(w: inout W, s: in str) -> Result!(void, Error) {
+    return writeAll!(W)(w, s.bytes());
+}
+
+// Reads from `r` until `buf` is completely filled.
+// Returns `Err(Error.UnexpectedEof)` if EOF is reached before `buf.len()` bytes are read.
+pub func readExactInto!(R: Reader)(r: inout R, buf: inout [u8]) -> Result!(void, Error) {
+    var pos: usize = 0usize;
+    while pos < buf.len() {
+        let n = r.read(buf[pos..buf.len()])?;
+        if n == 0usize { return Err(Error.UnexpectedEof); }
+        pos += n;
+    }
+    return Ok(());
+}
+
+// Reads all remaining bytes from `r` until EOF and returns them as a `List!(u8)`.
+pub func readAll!(R: Reader)(r: inout R) -> Result!(List!(u8), Error) {
+    var out = List.new!(u8)();
+    var buf: [4096]u8 = [0u8; 4096];
+    while true {
+        let n = r.read(buf)?;
+        if n == 0usize { break; }
+        for i in 0usize..n {
+            out.push(buf[i]);
+        }
+    }
+    return Ok(out);
+}
+
+// Copies all bytes from `r` to `w` using the caller-provided scratch buffer `buf`.
+// Returns the total number of bytes copied.
+pub func copyWithBuf!(W: Writer, R: Reader)(w: inout W, r: inout R, buf: inout [u8]) -> Result!(u64, Error) {
+    var total: u64 = 0u64;
+    while true {
+        let n = r.read(buf)?;
+        if n == 0usize { break; }
+        writeAll!(W)(w, buf[0usize..n])?;
+        total += cast!(u64)(n);
+    }
+    return Ok(total);
+}
+
+// Copies all remaining bytes from `r` to `w` using an internal 4 KiB buffer.
+// Returns the total number of bytes copied.
+pub func copy!(W: Writer, R: Reader)(w: inout W, r: inout R) -> Result!(u64, Error) {
+    var buf: [4096]u8 = [0u8; 4096];
+    return copyWithBuf!(W, R)(w, r, buf);
+}
+
+// Copies at most `limit` bytes from `r` to `w`, stopping early on EOF.
+// Returns the actual number of bytes copied.
+pub func copyN!(W: Writer, R: Reader)(w: inout W, r: inout R, limit: u64) -> Result!(u64, Error) {
+    var buf: [4096]u8 = [0u8; 4096];
+    var total: u64 = 0u64;
+    while total < limit {
+        var want: usize = 4096usize;
+        let rem = limit - total;
+        if rem < cast!(u64)(want) { want = cast!(usize)(rem); }
+        let n = r.read(buf[0usize..want])?;
+        if n == 0usize { break; }
+        writeAll!(W)(w, buf[0usize..n])?;
+        total += cast!(u64)(n);
+    }
+    return Ok(total);
+}
+
+// --- Built-in stream adapters ---
+
+// Sink `Writer` and `Flusher` that discards all written bytes and always succeeds.
+pub struct NullWriter {
+    _unused: u8,
+}
+
+// Constructs a new `NullWriter`.
+pub func nullWriter() -> NullWriter {
+    return NullWriter { _unused: 0u8 };
+}
+
+// Discards `data` and reports all `data.len()` bytes as written.
+pub func write(self: inout NullWriter, data: in [u8]) -> Result!(usize, Error) {
+    return Ok(data.len());
+}
+
+// No-op flush that always returns `Ok(())`.
+pub func flush(self: inout NullWriter) -> Result!(void, Error) {
+    return Ok(());
+}
+
+impl Writer for NullWriter;
+impl Flusher for NullWriter;
+
+// `Reader` adapter that yields at most a fixed number of bytes from an inner reader.
+pub struct TakeReader!(R: Reader) {
+    inner: R,
+    remaining: u64,
+}
+
+// Wraps `r` in a `TakeReader` capped at `limit` total bytes.
+pub func takeReader!(R: Reader)(r: own R, limit: u64) -> TakeReader!(R) {
+    return TakeReader!(R) { inner: r, remaining: limit };
+}
+
+// Reads from the inner reader up to the remaining byte limit, returning 0 once exhausted.
+pub func read!(R: Reader)(self: inout TakeReader!(R), buf: inout [u8]) -> Result!(usize, Error) {
+    if self.remaining == 0u64 { return Ok(0usize); }
+    var max_n = buf.len();
+    if self.remaining < cast!(u64)(max_n) { max_n = cast!(usize)(self.remaining); }
+    let n = self.inner.read(buf[0usize..max_n])?;
+    self.remaining -= cast!(u64)(n);
+    return Ok(n);
+}
+
+impl!(R: Reader) Reader for TakeReader!(R);
+
+// `Reader` adapter that mirrors every byte read from `inner` into `writer`.
+pub struct TeeReader!(R: Reader, W: Writer) {
+    inner: R,
+    writer: W,
+}
+
+// Wraps `r` and `w` so that bytes read from `r` are also written to `w`.
+pub func teeReader!(R: Reader, W: Writer)(r: own R, w: own W) -> TeeReader!(R, W) {
+    return TeeReader!(R, W) { inner: r, writer: w };
+}
+
+// Reads into `buf` from the inner reader and writes all read bytes into the tee writer.
+pub func read!(R: Reader, W: Writer)(self: inout TeeReader!(R, W), buf: inout [u8]) -> Result!(usize, Error) {
+    let n = self.inner.read(buf)?;
+    if n > 0usize {
+        writeAll!(W)(self.writer, buf[0usize..n])?;
+    }
+    return Ok(n);
+}
+
+impl!(R: Reader, W: Writer) Reader for TeeReader!(R, W);
+
+// `Reader` adapter that reads all bytes from `first` until EOF, then continues reading from `second`.
+pub struct ChainReader!(R1: Reader, R2: Reader) {
+    first: R1,
+    second: R2,
+    first_done: bool,
+}
+
+// Concatenates two readers `r1` and `r2` sequentially into a single `ChainReader`.
+pub func chainReader!(R1: Reader, R2: Reader)(r1: own R1, r2: own R2) -> ChainReader!(R1, R2) {
+    return ChainReader!(R1, R2) { first: r1, second: r2, first_done: false };
+}
+
+// Reads from the first reader until it reaches EOF, then reads from the second reader.
+pub func read!(R1: Reader, R2: Reader)(self: inout ChainReader!(R1, R2), buf: inout [u8]) -> Result!(usize, Error) {
+    if !self.first_done {
+        let n = self.first.read(buf)?;
+        if n > 0usize { return Ok(n); }
+        self.first_done = true;
+    }
+    return self.second.read(buf);
+}
+
+impl!(R1: Reader, R2: Reader) Reader for ChainReader!(R1, R2);
+
+// --- In-memory stream ---
+
+// Growable in-memory byte stream implementing `Reader`, `Writer`, `Seeker`, and `Flusher`.
+pub struct MemStream {
+    // Backing byte buffer containing the stream contents.
+    pub data: List!(u8),
+    // Current read/write cursor offset in bytes.
+    pub pos: usize,
+}
+
+// Creates an empty `MemStream` with cursor position 0.
+pub func memStreamNew() -> MemStream {
+    return MemStream { data: List.new!(u8)(), pos: 0usize };
+}
+
+// Creates a `MemStream` initialized with a copy of `bytes` and cursor position 0.
+pub func memStreamFromBytes(bytes: in [u8]) -> MemStream {
+    var d = List.withCap!(u8)(bytes.len());
+    for i in 0usize..bytes.len() { d.push(bytes[i]); }
+    return MemStream { data: d, pos: 0usize };
+}
+
+// Reads up to `buf.len()` bytes starting at `self.pos`, advancing `self.pos`.
+pub func read(self: inout MemStream, buf: inout [u8]) -> Result!(usize, Error) {
+    if self.pos >= self.data.len() { return Ok(0usize); }
+    let avail = self.data.len() - self.pos;
+    var n = buf.len();
+    if avail < n { n = avail; }
+    for i in 0usize..n {
+        buf[i] = self.data[self.pos + i];
+    }
+    self.pos += n;
+    return Ok(n);
+}
+
+// Writes `data` at `self.pos`, overwriting existing bytes or extending `self.data` at the end.
+pub func write(self: inout MemStream, data: in [u8]) -> Result!(usize, Error) {
+    for i in 0usize..data.len() {
+        if self.pos < self.data.len() {
+            self.data[self.pos] = data[i];
+        } else {
+            self.data.push(data[i]);
+        }
+        self.pos += 1usize;
+    }
+    return Ok(data.len());
+}
+
+// Moves `self.pos` according to `whence`, returning `Err(Error.InvalidInput)` if the target offset is negative.
+pub func seek(self: inout MemStream, whence: SeekFrom) -> Result!(u64, Error) {
+    var target: i64 = 0i64;
+    match whence {
+        SeekFrom.Start(off) => { target = cast!(i64)(off); }
+        SeekFrom.Current(off) => { target = cast!(i64)(self.pos) + off; }
+        SeekFrom.End(off) => { target = cast!(i64)(self.data.len()) + off; }
+    }
+    if target < 0i64 { return Err(Error.InvalidInput); }
+    self.pos = cast!(usize)(target);
+    return Ok(cast!(u64)(self.pos));
+}
+
+// No-op flush for `MemStream` that always returns `Ok(())`.
+pub func flush(self: inout MemStream) -> Result!(void, Error) {
+    return Ok(());
+}
+
+impl Reader for MemStream;
+impl Writer for MemStream;
+impl Seeker for MemStream;
+impl Flusher for MemStream;

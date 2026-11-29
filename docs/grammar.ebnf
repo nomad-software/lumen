@@ -1,0 +1,281 @@
+(* Lumen Language Grammar (Context-Free Grammar in EBNF)
+ *
+ * Notation:
+ *   =          definition
+ *   ;          rule terminator
+ *   |          alternation
+ *   [ ... ]    optional (0 or 1)
+ *   { ... }    repetition (0 or more)
+ *   ( ... )    grouping
+ *   "..."      terminal
+ *   ? ... ?    special sequence
+ *
+ * Design notes for context-freedom and unambiguity:
+ *   1. Generic parameters and type arguments use `!()` everywhere
+ *      (e.g. `List!(T)`, `func total!(T: Shape)(...)`, `channel!(f64)()`),
+ *      keeping `[]` exclusively for arrays, slices, and indexing.
+ *   2. Conditions of `if`/`while`, iterables of `for`, and scrutinees of `match`
+ *      use `cond_expr` (expressions without top-level struct literals), avoiding
+ *      ambiguity between `Ident { ... }` struct literals and body blocks.
+ *   3. Blocks are statement-only (`block = "{" { stmt } "}"`), eliminating
+ *      tail-expression vs. statement ambiguities. `unsafe { ... }` is a
+ *      statement block while `unsafe(expr)` is an expression.
+ *   4. `import` is left-factored to be LL(1).
+ *   5. `FLOAT_LIT` requires at least one digit after `.`, so `0..n` lexes cleanly
+ *      as `INT_LIT`, `".."`, `IDENT`.
+ *)
+
+(* ========================================================================== *)
+(* Top-level & imports                                                        *)
+(* ========================================================================== *)
+
+file           = { import | decl } ;
+
+import         = "import" IDENT [ import_tail ] ";" ;
+import_tail    = "." ( "{" ident_list "}" | IDENT [ import_tail ] ) ;
+ident_list     = IDENT { "," IDENT } [ "," ] ;
+
+(* ========================================================================== *)
+(* Declarations                                                               *)
+(* ========================================================================== *)
+
+decl           = { attribute } [ "pub" ] decl_body ;
+decl_body      = fn_decl
+               | struct_decl
+               | enum_decl
+               | iface_decl
+               | impl_decl
+               | type_decl
+               | const_decl
+               | extern_decl
+               | export_decl ;
+
+attribute      = "@" IDENT [ "(" [ attr_args ] ")" ] ;
+attr_args      = attr_arg { "," attr_arg } [ "," ] ;
+attr_arg       = IDENT [ "=" literal ]
+               | literal ;
+
+fn_decl        = "func" IDENT [ generics ] "(" [ params ] ")" [ "->" type ] block ;
+fn_sig         = "func" IDENT [ generics ] "(" [ params ] ")" [ "->" type ] ";" ;
+params         = param { "," param } [ "," ] ;
+param          = ( IDENT | "self" ) ":" [ "in" | "inout" | "own" ] type ;
+
+generics       = "!" "(" gparam { "," gparam } [ "," ] ")" ;
+gparam         = IDENT [ ":" bound ] ;
+bound          = type_ref { "+" type_ref } ;
+
+struct_decl    = "struct" IDENT [ generics ] [ ":" type_ref { "," type_ref } ]
+                 "{" [ fields ] "}" ;
+fields         = field { "," field } [ "," ] ;
+field          = [ "pub" ] IDENT ":" type ;
+
+enum_decl      = "enum" IDENT [ generics ] "{" [ variants ] "}" ;
+variants       = variant { "," variant } [ "," ] ;
+variant        = IDENT [ "(" [ type_list ] ")" ] ;
+
+iface_decl     = "interface" IDENT [ generics ] "{" { fn_sig } "}" ;
+impl_decl      = [ "unsafe" ] "impl" [ generics ] type_ref "for" type ";" ;
+type_decl      = "type" IDENT [ generics ] "=" type ";" ;
+const_decl     = "const" IDENT ":" type "=" expr ";" ;
+extern_decl    = "extern" STRING_LIT "{" { fn_sig } "}" ;
+export_decl    = "export" STRING_LIT fn_decl ;
+
+(* ========================================================================== *)
+(* Types                                                                      *)
+(* ========================================================================== *)
+
+type           = type_ref
+               | "[" expr "]" type
+               | "[" type "]"
+               | "*" ( "const" | "inout" ) type
+               | "func" "(" [ fn_type_params ] ")" [ "->" type ]
+               | "(" [ type_list ] ")" ;
+
+fn_type_params = fn_type_param { "," fn_type_param } [ "," ] ;
+fn_type_param  = [ "in" | "inout" | "own" ] type ;
+
+type_ref       = type_path [ "!" "(" type_list ")" ] ;
+type_path      = ( IDENT | "Self" ) { "." IDENT } ;
+type_list      = type { "," type } [ "," ] ;
+
+(* ========================================================================== *)
+(* Blocks & statements                                                        *)
+(* ========================================================================== *)
+
+block          = "{" { stmt } "}" ;
+
+stmt           = ( "let" | "var" ) pattern [ ":" type ] "=" expr ";"
+               | range_expr [ assign_op expr ] ";"
+               | "return" [ expr ] ";"
+               | "break" ";"
+               | "continue" ";"
+               | block
+               | if_stmt
+               | match_stmt
+               | while_stmt
+               | for_stmt
+               | scope_stmt
+               | spawn_stmt
+               | unsafe_stmt ;
+
+if_stmt        = "if" cond_expr block [ "else" ( if_stmt | block ) ] ;
+match_stmt     = "match" cond_expr "{" { match_stmt_arm } "}" ;
+match_stmt_arm = pattern "=>" stmt ;
+while_stmt     = "while" cond_expr block ;
+for_stmt       = "for" pattern "in" cond_expr block ;
+scope_stmt     = "scope" block ;
+spawn_stmt     = "spawn" block ;
+unsafe_stmt    = "unsafe" block ;
+
+(* ========================================================================== *)
+(* Patterns                                                                   *)
+(* ========================================================================== *)
+
+pattern        = "_"
+               | literal
+               | "-" ( INT_LIT | FLOAT_LIT )
+               | type_path [ "(" [ pattern_list ] ")" | "{" [ field_pats ] "}" ]
+               | "(" [ pattern_list ] ")" ;
+
+pattern_list   = pattern { "," pattern } [ "," ] ;
+field_pats     = ".."
+               | field_pat { "," field_pat } [ "," [ ".." ] ] ;
+field_pat      = IDENT [ ":" pattern ] ;
+
+(* ========================================================================== *)
+(* Expressions (full precedence hierarchy, lowest to highest)                 *)
+(* ========================================================================== *)
+
+expr           = match_expr
+               | range_expr ;
+
+match_expr     = "match" cond_expr "{" [ match_arms ] "}" ;
+match_arms     = match_arm { "," match_arm } [ "," ] ;
+match_arm      = pattern "=>" expr ;
+
+range_expr     = or_expr [ ".." or_expr ] ;
+or_expr        = and_expr { "||" and_expr } ;
+and_expr       = cmp_expr { "&&" cmp_expr } ;
+cmp_expr       = bitor_expr [ cmp_op bitor_expr ] ;
+bitor_expr     = bitxor_expr { "|" bitxor_expr } ;
+bitxor_expr    = bitand_expr { "^" bitand_expr } ;
+bitand_expr    = shift_expr { "&" shift_expr } ;
+shift_expr     = add_expr { shift_op add_expr } ;
+add_expr       = mul_expr { add_op mul_expr } ;
+mul_expr       = unary_expr { mul_op unary_expr } ;
+unary_expr     = unary_op unary_expr | postfix_expr ;
+postfix_expr   = primary_expr { postfix_op } ;
+
+primary_expr   = literal
+               | IDENT
+               | "self"
+               | "Self"
+               | struct_lit
+               | array_lit
+               | fn_expr
+               | unsafe_expr
+               | "(" [ expr [ "," [ expr_list ] ] ] ")" ;
+
+(* Expressions disallowing top-level struct literals (if/while/for/match)     *)
+
+cond_expr      = cond_or [ ".." cond_or ] ;
+cond_or        = cond_and { "||" cond_and } ;
+cond_and       = cond_cmp { "&&" cond_cmp } ;
+cond_cmp       = cond_bitor [ cmp_op cond_bitor ] ;
+cond_bitor     = cond_bitxor { "|" cond_bitxor } ;
+cond_bitxor    = cond_bitand { "^" cond_bitand } ;
+cond_bitand    = cond_shift { "&" cond_shift } ;
+cond_shift     = cond_add { shift_op cond_add } ;
+cond_add       = cond_mul { add_op cond_mul } ;
+cond_mul       = cond_unary { mul_op cond_unary } ;
+cond_unary     = unary_op cond_unary | cond_postfix ;
+cond_postfix   = cond_primary { postfix_op } ;
+
+cond_primary   = literal
+               | IDENT
+               | "self"
+               | "Self"
+               | array_lit
+               | fn_expr
+               | unsafe_expr
+               | "(" [ expr [ "," [ expr_list ] ] ] ")" ;
+
+(* Shared expression constructs & operators                                   *)
+
+unsafe_expr    = "unsafe" "(" expr ")" ;
+
+struct_lit     = type_path [ "!" "(" type_list ")" ] "{" [ field_inits ] "}" ;
+field_inits    = field_init { "," field_init } [ "," ] ;
+field_init     = IDENT [ ":" expr ] ;
+
+array_lit      = "[" [ expr ( ";" expr | { "," expr } [ "," ] ) ] "]" ;
+fn_expr        = "func" "(" [ closure_params ] ")" [ "->" type ] block ;
+closure_params = closure_param { "," closure_param } [ "," ] ;
+closure_param  = IDENT ":" [ "in" | "inout" | "own" ] type ;
+expr_list      = expr { "," expr } [ "," ] ;
+
+postfix_op     = "." IDENT
+               | "!" "(" type_list ")"
+               | "(" [ expr_list ] ")"
+               | "[" expr "]"
+               | "?" ;
+
+assign_op      = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+               | "+%=" | "-%=" | "*%="
+               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+cmp_op         = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+shift_op       = "<<" | ">>" ;
+add_op         = "+" | "-" | "+%" | "-%" ;
+mul_op         = "*" | "/" | "%" | "*%" ;
+unary_op       = "-" | "!" | "~" | "*" ;
+
+literal        = INT_LIT
+               | FLOAT_LIT
+               | CHAR_LIT
+               | STRING_LIT
+               | CSTRING_LIT
+               | "true"
+               | "false" ;
+
+(* ========================================================================== *)
+(* Lexical grammar                                                            *)
+(*                                                                            *)
+(* Whitespace and line comments (`// ...`) are skipped between tokens.        *)
+(* Keywords and standalone `_` are excluded from IDENT.                       *)
+(* ========================================================================== *)
+
+IDENT          = ( letter | "_" ) { letter | dec_digit | "_" } ;
+                 (* excluding keywords and standalone "_" *)
+
+INT_LIT        = ( "0x" | "0X" ) hex_digit { hex_digit | "_" } [ int_suffix ]
+               | ( "0b" | "0B" ) bin_digit { bin_digit | "_" } [ int_suffix ]
+               | dec_digits [ int_suffix ] ;
+
+FLOAT_LIT      = dec_digits "." dec_digits [ exponent ] [ float_suffix ]
+               | dec_digits exponent [ float_suffix ] ;
+
+CHAR_LIT       = "'" ( char_escape | char_single ) "'" ;
+STRING_LIT     = '"' { char_escape | char_string } '"' ;
+CSTRING_LIT    = "c" STRING_LIT ;
+
+dec_digits     = dec_digit { dec_digit | "_" } ;
+exponent       = ( "e" | "E" ) [ "+" | "-" ] dec_digits ;
+int_suffix     = "i8" | "i16" | "i32" | "i64" | "isize"
+               | "u8" | "u16" | "u32" | "u64" | "usize" ;
+float_suffix   = "f32" | "f64" ;
+
+char_escape    = "\" ( "n" | "r" | "t" | "\" | "'" | '"' | "0" ) ;
+char_single    = ? any Unicode scalar value except "'", "\", and newline ? ;
+char_string    = ? any Unicode scalar value except '"', "\", and newline ? ;
+
+letter         = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J"
+               | "K" | "L" | "M" | "N" | "O" | "P" | "Q" | "R" | "S" | "T"
+               | "U" | "V" | "W" | "X" | "Y" | "Z"
+               | "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j"
+               | "k" | "l" | "m" | "n" | "o" | "p" | "q" | "r" | "s" | "t"
+               | "u" | "v" | "w" | "x" | "y" | "z" ;
+dec_digit      = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+hex_digit      = dec_digit
+               | "A" | "B" | "C" | "D" | "E" | "F"
+               | "a" | "b" | "c" | "d" | "e" | "f" ;
+bin_digit      = "0" | "1" ;

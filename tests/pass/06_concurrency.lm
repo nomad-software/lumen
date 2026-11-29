@@ -1,0 +1,66 @@
+// EXPECT_STDOUT: 30 200 60
+import std.io;
+
+func main() -> i32 {
+    // Structured concurrency: shared read + disjoint inout + Atomic + Mutex
+    let shared_base: i32 = 10;
+    var left_out: i32 = 0;
+    var right_out: i32 = 0;
+    let atom = Atomic.new!(i64)(0i64);
+    let mu = Mutex.new!(i32)(0);
+
+    scope {
+        spawn {
+            left_out = shared_base + 5;
+            for i in 0..100 {
+                let _ = i;
+                atom.fetchAdd(1i64);
+            }
+            mu.lock(func(v: inout i32) {
+                v += 25;
+            });
+        }
+        spawn {
+            right_out = shared_base + 5;
+            for i in 0..100 {
+                let _ = i;
+                atom.fetchAdd(1i64);
+            }
+            mu.lock(func(v: inout i32) {
+                v += 35;
+            });
+        }
+    }
+
+    var mu_total: i32 = 0;
+    mu.lock(func(v: inout i32) { mu_total = v; });
+
+    // Channel MPMC: multiple senders moved into tasks; recv returns None after senders drop
+    let (tx, rx) = channel!(i32)();
+    let tx2 = tx.clone();
+    scope {
+        spawn {
+            tx.send(11);
+            tx.send(19);
+            dispose(tx);
+        }
+        spawn {
+            tx2.send(20);
+            dispose(tx2);
+        }
+    }
+    var ch_sum: i32 = 0;
+    var running = true;
+    while running {
+        match rx.recv() {
+            Some(v) => { ch_sum += v; }
+            None => { running = false; }
+        }
+    }
+    if ch_sum != 50 {
+        return 1;
+    }
+
+    io.printf("%d %d %d\n", left_out + right_out, atom.load(), mu_total);
+    return 0;
+}

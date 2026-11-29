@@ -1,0 +1,90 @@
+// 07_closures_and_projections.lm — Function pointers, non-escaping closures, and projections.
+//
+// In Lumen, capturing closures are second-class (never heap-allocated or returned):
+//   - `func(A) -> R`        : plain function pointer (no captures, can be stored)
+//   - `in func(A) -> R`     : read-only capturing closure (non-escaping)
+//   - `inout func(A) -> R`  : mutating capturing closure (non-escaping)
+//
+// Run with:
+//   ./lumen run examples/07_closures_and_projections.lm
+
+import std.io;
+
+func square(x: i32) -> i32 {
+    return x * x;
+}
+
+// Accepts a plain function pointer (can be stored in structs or variables).
+func applyTwice(x: i32, f: func(i32) -> i32) -> i32 {
+    return f(f(x));
+}
+
+// Accepts a read-only closure (`in func`), which may read outer locals.
+func countMatching(xs: in[i32], pred: in func(i32) -> bool) -> usize {
+    var n: usize = 0usize;
+    for i in 0usize..xs.len() {
+        if pred(xs[i]) {
+            n += 1usize;
+        }
+    }
+    return n;
+}
+
+// Accepts a mutating closure (`inout func`), which may update outer `var`s.
+func forEachMut(xs: inout[i32], f: inout func(inout i32)) {
+    for i in 0usize..xs.len() {
+        f(xs[i]);
+    }
+}
+
+func main() -> i32 {
+    // 1. Plain function pointers can be stored in variables and passed around.
+    let op: func(i32) -> i32 = square;
+    let quad = applyTwice(3, op); // square(square(3)) = 81
+
+    // 2. Read-only closure capturing `threshold` by `in`.
+    let threshold = 10;
+    let data: [6]i32 = [4, 12, 7, 19, 10, 25];
+    let above = countMatching(data, func(v: i32) -> bool {
+            return v > threshold;
+    });
+
+    // 3. Mutating closure capturing `delta` (`in`) and `total` (`inout`).
+    var nums = List.new!(i32)();
+    for i in 1..6 {
+        nums.push(i);
+    }
+    let delta = 10;
+    var total = 0;
+    forEachMut(nums, func(v: inout i32) {
+            v += delta;
+            total += v;
+    });
+
+    // 4. Projection callbacks (`with` and `splitAt`) grant safe mutable interior access
+    //    without ever returning a reference.
+    nums.with(0usize, func(first: inout i32) {
+            first *= 2;
+    });
+
+    var left_sum = 0;
+    var right_sum = 0;
+    nums.splitAt(2usize, func(left: inout[i32], right: inout[i32]) {
+            for x in left {
+                left_sum += x;
+        }
+            for x in right {
+                right_sum += x;
+        }
+    });
+
+    if quad != 81 || above != 3usize || total != 65 || left_sum != 34 || right_sum != 42 {
+        return 1;
+    }
+
+    io.printf("applyTwice(3, square) = %d\n", quad);
+    io.printf("Values > %d: %u\n", threshold, above);
+    io.printf("After +10 transform: total=%d\n", total);
+    io.printf("After doubling [0] and splitAt(2): left=%d, right=%d\n", left_sum, right_sum);
+    return 0;
+}

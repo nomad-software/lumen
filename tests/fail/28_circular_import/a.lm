@@ -1,0 +1,2 @@
+import b;
+pub func fa() -> i32 { return b.fb(); }

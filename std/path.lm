@@ -1,0 +1,230 @@
+// Cross-platform path manipulation.
+
+func isSep(b: u8) -> bool {
+    return b == 47u8 || b == 92u8;
+}
+
+func isAbsBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    if isSep(bs[0usize]) { return true; }
+    if bs.len() >= 3usize && bs[1usize] == 58u8 && isSep(bs[2usize]) { return true; }
+    return false;
+}
+
+// Returns `true` if `p` is an absolute path (leading `'/'`/`'\\'` or Windows drive prefix like `"C:/"`).
+pub func isAbsolute(p: in str) -> bool {
+    return isAbsBytes(p.bytes());
+}
+
+func endsWithSepBytes(bs: in [u8]) -> bool {
+    return bs.len() > 0usize && isSep(bs[bs.len() - 1usize]);
+}
+
+// Joins two path segments with `'/'`, returning `b` directly if `b` is absolute or `a` is empty.
+pub func join(a: in str, b: in str) -> String {
+    if b.len() == 0usize { return String.from(a); }
+    if a.len() == 0usize || isAbsolute(b) { return String.from(b); }
+    var out = String.from(a);
+    if !endsWithSepBytes(a.bytes()) {
+        out.push('/');
+    }
+    out.pushStr(b);
+    return out;
+}
+
+// Joins three path segments sequentially using `join`.
+pub func join3(a: in str, b: in str, c: in str) -> String {
+    let ab = join(a, b);
+    return join(ab, c);
+}
+
+func trimTrailingSepsEnd(bs: in [u8]) -> usize {
+    var end = bs.len();
+    while end > 1usize && isSep(bs[end - 1usize]) {
+        end -= 1usize;
+    }
+    return end;
+}
+
+func lastSepIdx(bs: in [u8], end: usize) -> isize {
+    var last: isize = -1isize;
+    for i in 0usize..end {
+        if isSep(bs[i]) {
+            last = cast!(isize)(i);
+        }
+    }
+    return last;
+}
+
+// Returns the parent directory of `p`, or `"."` if `p` has no directory separator, or `"/"` at root.
+pub func parent(p: in str) -> String {
+    let end = trimTrailingSepsEnd(p.bytes());
+    if end == 0usize { return String.from("."); }
+    let idx = lastSepIdx(p.bytes(), end);
+    if idx < 0isize { return String.from("."); }
+    if idx == 0isize { return String.from("/"); }
+    return String.from(p[0usize..cast!(usize)(idx)]);
+}
+
+func fileNameBounds(bs: in [u8]) -> (usize, usize) {
+    let end = trimTrailingSepsEnd(bs);
+    if end == 0usize { return (0usize, 0usize); }
+    if end == 1usize && isSep(bs[0usize]) { return (0usize, 0usize); }
+    let idx = lastSepIdx(bs, end);
+    if idx < 0isize { return (0usize, end); }
+    return (cast!(usize)(idx) + 1usize, end);
+}
+
+// Returns the final path component of `p`, or an empty string for `""` or root `"/"`.
+pub func fileName(p: in str) -> String {
+    let (s, e) = fileNameBounds(p.bytes());
+    return String.from(p[s..e]);
+}
+
+func lastDotInRange(bs: in [u8], start: usize, end: usize) -> usize {
+    var dot = end;
+    var i = start;
+    while i < end {
+        if bs[i] == 46u8 && i > start {
+            dot = i;
+        }
+        i += 1usize;
+    }
+    return dot;
+}
+
+// Returns the file name of `p` without its final extension (preserving leading dots such as `".hidden"`).
+pub func fileStem(p: in str) -> String {
+    let (s, e) = fileNameBounds(p.bytes());
+    let dot = lastDotInRange(p.bytes(), s, e);
+    return String.from(p[s..dot]);
+}
+
+// Returns the file extension of `p` without the leading dot, or `None` if absent or hidden-only.
+pub func extension(p: in str) -> Option!(String) {
+    let (s, e) = fileNameBounds(p.bytes());
+    let dot = lastDotInRange(p.bytes(), s, e);
+    if dot >= e || dot + 1usize >= e {
+        return None;
+    }
+    return Some(String.from(p[dot + 1usize..e]));
+}
+
+func strEqLocal(a: in str, b: in str) -> bool {
+    return a == b;
+}
+
+// Returns `true` if `p` has an extension equal to `ext` (without a leading dot).
+pub func hasExtension(p: in str, ext: in str) -> bool {
+    match extension(p) {
+        Some(e) => { return strEqLocal(e, ext); }
+        None => { return false; }
+    }
+}
+
+// Returns a copy of `p` with its final extension replaced by `ext` (or removed if `ext` is empty).
+pub func withExtension(p: in str, ext: in str) -> String {
+    let (s, e) = fileNameBounds(p.bytes());
+    let dot = lastDotInRange(p.bytes(), s, e);
+    var out = String.from(p[0usize..dot]);
+    if ext.len() > 0usize {
+        out.push('.');
+        out.pushStr(ext);
+    }
+    return out;
+}
+
+func splitComponentsBytes(p: in str, bs: in [u8], out: inout List!(String)) {
+    var i: usize = 0usize;
+    if bs.len() > 0usize && isSep(bs[0usize]) {
+        out.push(String.from("/"));
+        while i < bs.len() && isSep(bs[i]) { i += 1usize; }
+    }
+    while i < bs.len() {
+        let start = i;
+        while i < bs.len() && !isSep(bs[i]) { i += 1usize; }
+        if i > start {
+            out.push(String.from(p[start..i]));
+        }
+        while i < bs.len() && isSep(bs[i]) { i += 1usize; }
+    }
+}
+
+// Splits `p` into non-empty path components, including a leading `"/"` for rooted paths.
+pub func splitComponents(p: in str) -> List!(String) {
+    var out = List.new!(String)();
+    splitComponentsBytes(p, p.bytes(), out);
+    return out;
+}
+
+// Lexically normalizes `p` by collapsing redundant separators, resolving `.` and `..`, and returning `"."` if empty.
+pub func normalize(p: in str) -> String {
+    let abs = isAbsolute(p);
+    let comps = splitComponents(p);
+    var stack = List.new!(String)();
+    for i in 0usize..comps.len() {
+        var seg = String.new();
+        comps.withRef(i, func(s: in String) { seg = s.clone(); });
+        if strEqLocal(seg, "/") || strEqLocal(seg, ".") || seg.len() == 0usize {
+            continue;
+        }
+        if strEqLocal(seg, "..") {
+            if stack.len() > 0usize {
+                var top_is_dotdot = false;
+                stack.withRef(stack.len() - 1usize, func(t: in String) {
+                    if strEqLocal(t, "..") { top_is_dotdot = true; }
+                });
+                if !top_is_dotdot {
+                    let _ = stack.pop();
+                    continue;
+                }
+            }
+            if !abs {
+                stack.push(seg);
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+    var out = String.new();
+    if abs { out.push('/'); }
+    for i in 0usize..stack.len() {
+        if i > 0usize { out.push('/'); }
+        stack.withRef(i, func(s: in String) { out.pushStr(s); });
+    }
+    if out.len() == 0usize {
+        return String.from(".");
+    }
+    return out;
+}
+
+// Computes a relative path from `base` to `p` after normalizing both paths, returning `"."` when equal.
+pub func relativeTo(p: in str, base: in str) -> String {
+    let np = normalize(p);
+    let nb = normalize(base);
+    let pc = splitComponents(np);
+    let bc = splitComponents(nb);
+    var common: usize = 0usize;
+    while common < pc.len() && common < bc.len() {
+        var sa = String.new();
+        var sb = String.new();
+        pc.withRef(common, func(a: in String) { sa = a.clone(); });
+        bc.withRef(common, func(b: in String) { sb = b.clone(); });
+        if !strEqLocal(sa, sb) { break; }
+        common += 1usize;
+    }
+    var out = String.new();
+    var first = true;
+    for _ in common..bc.len() {
+        if !first { out.push('/'); }
+        out.pushStr("..");
+        first = false;
+    }
+    for i in common..pc.len() {
+        if !first { out.push('/'); }
+        pc.withRef(i, func(s: in String) { out.pushStr(s); });
+        first = false;
+    }
+    if out.len() == 0usize { return String.from("."); }
+    return out;
+}

@@ -1,0 +1,6 @@
+// EXPECT_ERROR: borrowed
+func bad(opt: Option!(str)) -> str {
+    let local = String.from("temp");
+    return opt.unwrapOr(local[0usize..2usize]);
+}
+func main() {}

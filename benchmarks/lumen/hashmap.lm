@@ -1,0 +1,29 @@
+// Benchmark: hashmap
+// Standard-library hash map: 200,000 i64 inserts followed by 200,000 lookups
+// using `std.collections.Map` (8-byte SWAR control groups, triangular probing).
+
+import std.collections;
+import std.collections.{get, insert};
+import std.io;
+import std.time;
+import std.time.{asNs, elapsed};
+
+func main() {
+    let n: i64 = 200000i64;
+    let t0 = time.now();
+    var m = collections.mapNew!(i64, i64)();
+    for i in 0i64..n {
+        let k = (i *% 2654435761i64) ^ (i >> 7i64);
+        let _ = m.insert(k, i);
+    }
+    var sum: i64 = 0i64;
+    for i in 0i64..n {
+        let k = (i *% 2654435761i64) ^ (i >> 7i64);
+        match m.get(k) {
+            Some(v) => { sum += v; }
+            None => {}
+        }
+    }
+    let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
+    io.printf("BENCH hashmap %f %d\n", elapsed_ms, sum);
+}

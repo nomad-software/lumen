@@ -1,0 +1,7 @@
+// EXPECT_ERROR: exclusivity
+func readStr(s: in String) { let _ = s.len(); }
+func consumeAndGetFn(s: own String) -> func(in String) { return readStr; }
+func main() {
+    let s = String.from("hello");
+    consumeAndGetFn(s)(s);
+}

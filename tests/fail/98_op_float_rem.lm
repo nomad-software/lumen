@@ -1,0 +1,5 @@
+// EXPECT_ERROR: integer
+func main() {
+    let x = 1.5 % 0.5;
+    let _ = x;
+}

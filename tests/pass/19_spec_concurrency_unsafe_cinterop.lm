@@ -1,0 +1,163 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok-conc-unsafe-cinterop
+// Spec conformance: §7.6 (Allocators/Arena/Rc), §8.1-8.5 (scope/spawn disjoint fields,
+// join-before-drop, conditional unsafe impl Send, closure inside spawn with return/?,
+// Atomics, Mutex, Channels), §9.1-9.6 (unsafe block/expr, nested raw pointers,
+// extern "C", export "C", @layout(C)), §12 (ZSTs).
+
+import std.io;
+
+// Conditional unsafe impl Send
+struct SyncBox!(T) {
+    val: T,
+}
+unsafe impl!(T: Send) Send for SyncBox!(T);
+
+struct DisjointPair {
+    a: i32,
+    b: i32,
+}
+
+struct ScopeDropOrder {
+    flag: *inout Atomic!(i32),
+}
+
+func drop(self: inout ScopeDropOrder) {
+    unsafe { (*self.flag).store(2); }
+}
+
+@layout(C)
+struct CPoint {
+    x: i32,
+    y: i32,
+}
+
+export "C" func lmSpecCPointSum(p: CPoint, cb: func(i32) -> i32) -> i32 {
+    return cb(p.x + p.y);
+}
+
+func addOne(x: i32) -> i32 { return x + 1; }
+
+extern "C" {
+    func strlen(s: *const u8) -> usize;
+    func memcmp(a: *const void, b: *const void, n: usize) -> i32;
+}
+
+struct Empty {}
+
+func sendAndDrop(s: own Sender!(i32), v: i32) {
+    s.send(v);
+}
+
+func writeSecondPtr(xs: in [*inout i32], v: i32) {
+    unsafe { *(xs[1usize]) = v; }
+}
+
+func main() -> i32 {
+    // 1. Disjoint struct fields across sibling spawn tasks & scope body (§8.2)
+    var dp = DisjointPair { a: 1, b: 2 };
+    scope {
+        spawn { dp.a += 10; }
+        spawn { dp.b += 20; }
+    }
+    if dp.a != 11 || dp.b != 22 { return 1; }
+
+    // 2. Scope joins tasks BEFORE dropping variables declared inside scope (§8.1)
+    var state = Atomic.new(0);
+    let sp = unsafe(__addrOfMut!(Atomic!(i32))(state));
+    scope {
+        let _guard = ScopeDropOrder { flag: sp };
+        spawn {
+            // Task must finish before _guard is dropped!
+            state.store(1);
+        }
+    }
+    // After scope: task set 1, THEN _guard drop set 2
+    if state.load() != 2 { return 2; }
+
+    // 3. Conditional unsafe impl!(T: Send) Send
+    let sb = SyncBox!(i32) { val: 42 };
+    var out_v = 0;
+    scope {
+        spawn { out_v = sb.val; }
+    }
+    if out_v != 42 { return 3; }
+
+    // 4. Closure inside spawn can use return & ? (§6.6, §8.1)
+    var cl_res = 0;
+    scope {
+        spawn {
+            let helper = func(x: i32) -> Result!(i32, i32) {
+                let v = Ok!(i32, i32)(x)?;
+                return Ok(v + 5);
+            };
+            cl_res = helper(7).unwrapOr(0);
+        }
+    }
+    if cl_res != 12 { return 4; }
+
+    // 5. Channel MPMC + None when all senders dropped (§8.4)
+    let (tx, rx) = channel!(i32)();
+    let tx2 = tx.clone();
+    scope {
+        spawn { sendAndDrop(tx, 10); }
+        spawn { sendAndDrop(tx2, 20); }
+    }
+    var ch_sum = 0;
+    while true {
+        match rx.recv() {
+            Some(v) => { ch_sum += v; }
+            None => { break; }
+        }
+    }
+    if ch_sum != 30 { return 5; }
+
+    // 6. Arena + Allocator handle outlives Arena drop (§7.6)
+    var escaped = List.new!(i32)();
+    {
+        let arena = Arena.withCap(1024usize);
+        var tmp = List.newIn!(i32)(arena.allocator());
+        tmp.push(100);
+        tmp.push(200);
+        escaped = tmp;
+    } // arena dropped here, but escaped holds refcounted Allocator!
+    if escaped.len() != 2usize || escaped[0usize] != 100 || escaped[1usize] != 200 { return 6; }
+
+    // 7. Nested raw pointers & slice of mutable pointers (§3.7, §9.5)
+    var x = 10;
+    var y = 20;
+    let px: *inout i32 = unsafe(__addrOfMut!(i32)(x));
+    let py: *inout i32 = unsafe(__addrOfMut!(i32)(y));
+    let cpx: *const i32 = unsafe(__addrOf!(i32)(x));
+    let p_cpx: *const *const i32 = unsafe(__addrOf!(*const i32)(cpx));
+    let p_px: *const *inout i32 = unsafe(__addrOf!(*inout i32)(px));
+    var ptr_arr: [2]*inout i32 = [px, py];
+    unsafe {
+        if **p_cpx != 10 { return 7; }
+        **p_px = 15;
+        if x != 15 { return 8; }
+        writeSecondPtr(ptr_arr[0usize..2usize], 25);
+        if y != 25 { return 9; }
+        // unsafe(expr) as lvalue and move
+        unsafe(*px) = 33;
+        if x != 33 { return 10; }
+    }
+    let s1 = String.from("moved-via-unsafe");
+    let s2 = unsafe(s1);
+    if s2.len() != 16usize { return 11; }
+
+    // 8. extern "C" and export "C" + @layout(C)
+    let len = unsafe(strlen(c"hello".ptr()));
+    if len != 5usize { return 12; }
+    let eq = unsafe(memcmp(cast!(*const void)(c"abc".ptr()), cast!(*const void)(c"abc".ptr()), 3usize));
+    if eq != 0 { return 13; }
+    let cp = CPoint { x: 10, y: 20 };
+    if lmSpecCPointSum(cp, addOne) != 31 { return 14; }
+
+    // 9. ZST Empty struct
+    let e = Empty {};
+    let _ = e;
+
+    io.printf("ok-conc-unsafe-cinterop\n");
+    return 0;
+}

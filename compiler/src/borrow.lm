@@ -1,0 +1,1544 @@
+// Ownership, move tracking, call-site exclusivity, loop borrow protection,
+// and scope/spawn data-race & Send verification.
+
+import common.{Span, StrId, StrPool, DiagList, SliceRange, strIs, diagError};
+import ast.{
+    AstStore, ClosureCapture,
+    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    PAT_IDENT, PAT_VARIANT, PAT_TUPLE, PAT_STRUCT,
+    EXPR_IDENT, EXPR_SELF, EXPR_TUPLE, EXPR_ARRAY_LIT, EXPR_ARRAY_REPEAT, EXPR_STRUCT_LIT,
+    EXPR_CLOSURE, EXPR_UNSAFE, EXPR_MATCH, EXPR_UNARY, EXPR_BINARY, EXPR_RANGE,
+    EXPR_FIELD, EXPR_INDEX, EXPR_SLICE, EXPR_CALL, EXPR_TRY,
+    BOP_AND, BOP_OR,
+    AOP_ASSIGN,
+    STMT_BLOCK, STMT_LET, STMT_EXPR, STMT_ASSIGN, STMT_RETURN, STMT_BREAK, STMT_CONTINUE,
+    STMT_IF, STMT_MATCH, STMT_WHILE, STMT_FOR, STMT_SCOPE, STMT_SPAWN, STMT_UNSAFE,
+    DECL_FUNC,
+    CALL_PANIC, CALL_BUILTIN_METHOD, CALL_FN_PTR
+};
+import module.{ModGraph};
+import types.{TypeCtx, SymId, SYM_VAR, SYM_PARAM, TY_SLICE, TY_STR, TY_FUNC, typeIsCopy, typeIsSend};
+
+const MAX_PLACE_DEPTH: usize = 32usize;
+
+struct PlacePath {
+    root: SymId,
+    steps: [32]i32, // >=0: struct field idx, -1: index/slice
+    depth: usize,
+}
+
+func placePathZero() -> PlacePath {
+    return PlacePath { root: -1, steps: [0; 32], depth: 0usize };
+}
+
+func extractPlacePath(tc: in TypeCtx, ast: in AstStore, pool: in StrPool, eid: i32, out: inout PlacePath) -> bool {
+    out = placePathZero();
+    var rev: [32]i32 = [0; 32];
+    var rlen: usize = 0usize;
+    var overflow = false;
+    var cur = eid;
+    while cur >= 0 {
+        let e = ast.exprs[cast!(usize)(cur)];
+        if e.kind == EXPR_UNSAFE {
+            cur = e.a;
+        } else if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+            if e.resolved_sym >= 0 {
+                let k = tc.syms[cast!(usize)(e.resolved_sym)].kind;
+                if k == SYM_VAR || k == SYM_PARAM {
+                    out.root = e.resolved_sym;
+                    for i in 0usize..rlen {
+                        out.steps[i] = rev[rlen - 1usize - i];
+                    }
+                    if overflow && rlen > 0usize {
+                        out.steps[rlen - 1usize] = -1;
+                    }
+                    out.depth = rlen;
+                    return true;
+                }
+            }
+            return false;
+        } else if e.kind == EXPR_FIELD && e.field_idx >= 0 {
+            if rlen < MAX_PLACE_DEPTH {
+                rev[rlen] = e.field_idx;
+                rlen += 1usize;
+            } else {
+                // Shift right so root-most steps are kept and leaf-most collapse to -1
+                for k in 0usize..(MAX_PLACE_DEPTH - 1usize) {
+                    rev[k] = rev[k + 1usize];
+                }
+                rev[MAX_PLACE_DEPTH - 1usize] = e.field_idx;
+                overflow = true;
+            }
+            cur = e.a;
+        } else if e.kind == EXPR_INDEX || e.kind == EXPR_SLICE {
+            if rlen < MAX_PLACE_DEPTH {
+                rev[rlen] = -1;
+                rlen += 1usize;
+            } else {
+                for k in 0usize..(MAX_PLACE_DEPTH - 1usize) {
+                    rev[k] = rev[k + 1usize];
+                }
+                rev[MAX_PLACE_DEPTH - 1usize] = -1;
+                overflow = true;
+            }
+            cur = e.a;
+        } else if e.kind == EXPR_CALL && e.call_kind == CALL_BUILTIN_METHOD && e.b >= 0 && e.builtin_name > 0 &&
+                  (strIs(pool, e.builtin_name, "String.bytes") || strIs(pool, e.builtin_name, "str.bytes")) {
+            if rlen < MAX_PLACE_DEPTH {
+                rev[rlen] = -1;
+                rlen += 1usize;
+            } else {
+                overflow = true;
+            }
+            cur = e.b;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+func extractRootSym(tc: in TypeCtx, ast: in AstStore, pool: in StrPool, eid: i32) -> SymId {
+    var cur = eid;
+    while cur >= 0 {
+        let e = ast.exprs[cast!(usize)(cur)];
+        if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+            if e.resolved_sym >= 0 {
+                let k = tc.syms[cast!(usize)(e.resolved_sym)].kind;
+                if k == SYM_VAR || k == SYM_PARAM { return e.resolved_sym; }
+            }
+            return -1;
+        } else if e.kind == EXPR_FIELD || e.kind == EXPR_INDEX || e.kind == EXPR_SLICE || e.kind == EXPR_UNSAFE {
+            cur = e.a;
+        } else if e.kind == EXPR_CALL && e.call_kind == CALL_BUILTIN_METHOD && e.b >= 0 && e.builtin_name > 0 &&
+                  (strIs(pool, e.builtin_name, "String.bytes") || strIs(pool, e.builtin_name, "str.bytes")) {
+            cur = e.b;
+        } else {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+func matchScrutMode(tc: inout TypeCtx, ast: in AstStore, scrut_id: i32) -> i32 {
+    if scrut_id >= 0 {
+        let sty = ast.exprs[cast!(usize)(scrut_id)].resolved_ty;
+        if sty >= 0 && typeIsCopy(tc, sty) { return MODE_COPY; }
+    }
+    var cur = scrut_id;
+    while cur >= 0 {
+        let e = ast.exprs[cast!(usize)(cur)];
+        if e.kind == EXPR_UNSAFE { cur = e.a; }
+        else if e.kind == EXPR_FIELD && e.field_idx >= 0 { cur = e.a; }
+        else if e.kind == EXPR_INDEX { cur = e.a; }
+        else { break; }
+    }
+    if cur < 0 { return MODE_OWN; }
+    let scrut = ast.exprs[cast!(usize)(cur)];
+    if (scrut.kind == EXPR_IDENT || scrut.kind == EXPR_SELF) && scrut.resolved_sym >= 0 {
+        let ssi = tc.syms[cast!(usize)(scrut.resolved_sym)];
+        if (ssi.kind == SYM_PARAM || ssi.kind == SYM_VAR) &&
+           (ssi.param_mode == MODE_IN || ssi.param_mode == MODE_INOUT) {
+            return ssi.param_mode;
+        }
+    }
+    return MODE_OWN;
+}
+
+func placesOverlap(a: PlacePath, b: PlacePath) -> bool {
+    if a.root < 0 || b.root < 0 || a.root != b.root { return false; }
+    var n = a.depth;
+    if b.depth < n { n = b.depth; }
+    for i in 0usize..n {
+        if a.steps[i] >= 0 && b.steps[i] >= 0 {
+            if a.steps[i] != b.steps[i] { return false; }
+        } else {
+            return true;
+        }
+    }
+    return true;
+}
+
+func builtinRecvMode(pool: in StrPool, bname: StrId) -> i32 {
+    if bname <= 0 { return MODE_IN; }
+    if strIs(pool, bname, "Alloc.intoInner") ||
+       strIs(pool, bname, "Option.unwrapOr") || strIs(pool, bname, "Option.orPanic") || strIs(pool, bname, "Option.map") ||
+       strIs(pool, bname, "Result.unwrapOr") || strIs(pool, bname, "Result.orPanic") ||
+       strIs(pool, bname, "Result.map") || strIs(pool, bname, "Result.mapErr") {
+        return MODE_OWN;
+    }
+    if strIs(pool, bname, "String.push") || strIs(pool, bname, "String.pushStr") || strIs(pool, bname, "String.clear") ||
+       strIs(pool, bname, "List.push") || strIs(pool, bname, "List.tryPush") || strIs(pool, bname, "List.pop") || strIs(pool, bname, "List.take") ||
+       strIs(pool, bname, "List.swapRemove") || strIs(pool, bname, "List.replace") || strIs(pool, bname, "List.swap") ||
+       strIs(pool, bname, "List.truncate") || strIs(pool, bname, "List.clear") || strIs(pool, bname, "List.with") ||
+       strIs(pool, bname, "List.splitAt") || strIs(pool, bname, "Alloc.with") || strIs(pool, bname, "Arena.reset") ||
+       strIs(pool, bname, "slice.swap") || strIs(pool, bname, "slice.splitAt") {
+        return MODE_INOUT;
+    }
+    return MODE_IN;
+}
+
+// =========================================================================
+// Variable move state tracking
+// =========================================================================
+
+struct VarState {
+    sym: SymId,
+    moved: bool,
+    is_borrowed_in_loop: bool,
+    decl_loop_depth: i32,
+}
+
+struct MatchBorrow {
+    place: PlacePath,
+    mode: i32,
+}
+
+struct BorrowCtx {
+    vars: List!(VarState),
+    match_borrows: List!(MatchBorrow),
+    in_place_proj: bool,
+    loop_depth: i32,
+    closure_depth: i32,
+    outer_var_floor: usize,
+    terminated: bool,
+    loop_break_moved: List!(bool),
+    loop_cont_moved: List!(bool),
+}
+
+func findVarIdx(bc: in BorrowCtx, sym: SymId) -> i32 {
+    for i in 0usize..bc.vars.len() {
+        if bc.vars[i].sym == sym { return cast!(i32)(i); }
+    }
+    return -1;
+}
+
+func registerVar(bc: inout BorrowCtx, sym: SymId) {
+    if sym < 0 { return; }
+    let idx = findVarIdx(bc, sym);
+    if idx >= 0 {
+        var vs = bc.vars[cast!(usize)(idx)];
+        vs.moved = false;
+        vs.decl_loop_depth = bc.loop_depth;
+        bc.vars[cast!(usize)(idx)] = vs;
+        return;
+    }
+    bc.vars.push(VarState {
+        sym: sym,
+        moved: false,
+        is_borrowed_in_loop: false,
+        decl_loop_depth: bc.loop_depth,
+    });
+}
+
+func registerPatternVars(bc: inout BorrowCtx, ast: in AstStore, pid: i32) {
+    if pid < 0 { return; }
+    let p = ast.pats[cast!(usize)(pid)];
+    if p.kind == PAT_IDENT {
+        if !p.is_enum_unit && p.resolved_sym >= 0 {
+            registerVar(bc, p.resolved_sym);
+        }
+    } else if p.kind == PAT_VARIANT || p.kind == PAT_TUPLE {
+        for i in 0..p.children.count {
+            registerPatternVars(bc, ast, ast.ints[cast!(usize)(p.children.start + i)]);
+        }
+    } else if p.kind == PAT_STRUCT {
+        for i in 0..p.children.count {
+            registerPatternVars(bc, ast, ast.field_pats[cast!(usize)(p.children.start + i)].pat_id);
+        }
+    }
+}
+
+func cloneBoolList(xs: in List!(bool)) -> List!(bool) {
+    var out = List.new!(bool)();
+    for i in 0usize..xs.len() { out.push(xs[i]); }
+    return out;
+}
+
+func snapshotMoved(bc: in BorrowCtx) -> List!(bool) {
+    var snap = List.new!(bool)();
+    for i in 0usize..bc.vars.len() {
+        snap.push(bc.vars[i].moved);
+    }
+    return snap;
+}
+
+func restoreMoved(bc: inout BorrowCtx, snap: in List!(bool)) {
+    var n = snap.len();
+    if bc.vars.len() < n { n = bc.vars.len(); }
+    for i in 0usize..n {
+        var vs = bc.vars[i];
+        vs.moved = snap[i];
+        bc.vars[i] = vs;
+    }
+}
+
+func mergeMovedOr(bc: inout BorrowCtx, snap: in List!(bool)) {
+    var n = snap.len();
+    if bc.vars.len() < n { n = bc.vars.len(); }
+    for i in 0usize..n {
+        if snap[i] {
+            var vs = bc.vars[i];
+            vs.moved = true;
+            bc.vars[i] = vs;
+        }
+    }
+}
+
+// =========================================================================
+// Call-site exclusivity checking
+// =========================================================================
+
+struct Access {
+    place: PlacePath,
+    mode: i32,
+    span: Span,
+    slot: i32,
+    is_subexpr: bool,
+    is_view: bool,
+}
+
+func placeHasIndexOrSlice(p: in PlacePath) -> bool {
+    for i in 0usize..p.depth {
+        if p.steps[i] < 0 { return true; }
+    }
+    return false;
+}
+
+func checkExclusivity(pool: inout StrPool, diags: inout DiagList, accs: in List!(Access)) {
+    let n = accs.len();
+    for i in 0usize..n {
+        let ai = accs[i];
+        let i_excl = (ai.mode == MODE_INOUT || ai.mode == MODE_OWN);
+        var j = i + 1usize;
+        while j < n {
+            let aj = accs[j];
+            if ai.slot != aj.slot && placesOverlap(ai.place, aj.place) {
+                var conflict = false;
+                if !ai.is_subexpr && !aj.is_subexpr {
+                    let j_excl = (aj.mode == MODE_INOUT || aj.mode == MODE_OWN);
+                    if i_excl || j_excl { conflict = true; }
+                } else if ai.is_subexpr && !aj.is_subexpr {
+                    if ai.mode == MODE_OWN || (ai.mode == MODE_INOUT && aj.is_view) { conflict = true; }
+                } else if !ai.is_subexpr && aj.is_subexpr {
+                    if aj.mode == MODE_OWN || (aj.mode == MODE_INOUT && ai.is_view) { conflict = true; }
+                } else {
+                    if ai.mode == MODE_OWN || aj.mode == MODE_OWN { conflict = true; }
+                }
+                if conflict {
+                    diagError(diags, pool, aj.span, "exclusivity violation: place is already accessed in this call");
+                    return;
+                }
+            }
+            j += 1usize;
+        }
+    }
+}
+
+func collectSubexprMutOrMove(tc: inout TypeCtx, ast: in AstStore, pool: in StrPool, eid: i32, slot: i32, out: inout List!(Access)) {
+    if eid < 0 { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    if e.kind == EXPR_CALL {
+        if e.call_kind == CALL_FN_PTR {
+            collectSubexprMutOrMove(tc, ast, pool, e.a, slot, out);
+        }
+        if e.b >= 0 {
+            var rm = MODE_IN;
+            if e.resolved_sym >= 0 && tc.syms[cast!(usize)(e.resolved_sym)].param_modes.count > 0 {
+                rm = tc.ints[cast!(usize)(tc.syms[cast!(usize)(e.resolved_sym)].param_modes.start)];
+            } else if e.call_kind == CALL_BUILTIN_METHOD && e.builtin_name > 0 {
+                rm = builtinRecvMode(pool, e.builtin_name);
+            }
+            let rty = ast.exprs[cast!(usize)(e.b)].resolved_ty;
+            if rm == MODE_INOUT || (rm == MODE_OWN && !typeIsCopy(tc, rty)) {
+                var rp = placePathZero();
+                if extractPlacePath(tc, ast, pool, e.b, rp) {
+                    out.push(Access { place: rp, mode: rm, span: ast.exprs[cast!(usize)(e.b)].span, slot: slot, is_subexpr: true, is_view: false });
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, e.b, slot, out);
+        }
+        for i in 0..e.list1.count {
+            let arg_id = ast.ints[cast!(usize)(e.list1.start + i)];
+            let arg = ast.exprs[cast!(usize)(arg_id)];
+            var pm = MODE_IN;
+            if i < e.list2.count { pm = ast.ints[cast!(usize)(e.list2.start + i)]; }
+            if pm == MODE_INOUT || (pm == MODE_OWN && !typeIsCopy(tc, arg.resolved_ty)) {
+                var ap = placePathZero();
+                if extractPlacePath(tc, ast, pool, arg_id, ap) {
+                    out.push(Access { place: ap, mode: pm, span: arg.span, slot: slot, is_subexpr: true, is_view: false });
+                }
+            }
+            if arg.kind == EXPR_CLOSURE {
+                for c in 0..arg.list2.count {
+                    let cap = ast.captures[cast!(usize)(arg.list2.start + c)];
+                    if cap.mode == MODE_INOUT || cap.mode == MODE_OWN {
+                        var cp = placePathZero();
+                        cp.root = cap.var_sym;
+                        out.push(Access { place: cp, mode: cap.mode, span: arg.span, slot: slot, is_subexpr: true, is_view: false });
+                    }
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, arg_id, slot, out);
+        }
+        return;
+    }
+    if e.kind == EXPR_BINARY || e.kind == EXPR_INDEX || e.kind == EXPR_SLICE || e.kind == EXPR_RANGE {
+        collectSubexprMutOrMove(tc, ast, pool, e.a, slot, out);
+        collectSubexprMutOrMove(tc, ast, pool, e.b, slot, out);
+        return;
+    }
+    if e.kind == EXPR_UNARY || e.kind == EXPR_FIELD || e.kind == EXPR_UNSAFE || e.kind == EXPR_TRY || e.kind == EXPR_ARRAY_REPEAT {
+        collectSubexprMutOrMove(tc, ast, pool, e.a, slot, out);
+        return;
+    }
+    if e.kind == EXPR_TUPLE || e.kind == EXPR_ARRAY_LIT {
+        for i in 0..e.list1.count {
+            let ce = ast.ints[cast!(usize)(e.list1.start + i)];
+            let cex = ast.exprs[cast!(usize)(ce)];
+            if !typeIsCopy(tc, cex.resolved_ty) {
+                var cp = placePathZero();
+                if extractPlacePath(tc, ast, pool, ce, cp) {
+                    out.push(Access { place: cp, mode: MODE_OWN, span: cex.span, slot: slot, is_subexpr: true, is_view: false });
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, ce, slot, out);
+        }
+        return;
+    }
+    if e.kind == EXPR_STRUCT_LIT {
+        for i in 0..e.list2.count {
+            let ve = ast.field_inits[cast!(usize)(e.list2.start + i)].val_expr;
+            let vex = ast.exprs[cast!(usize)(ve)];
+            if !typeIsCopy(tc, vex.resolved_ty) {
+                var vp = placePathZero();
+                if extractPlacePath(tc, ast, pool, ve, vp) {
+                    out.push(Access { place: vp, mode: MODE_OWN, span: vex.span, slot: slot, is_subexpr: true, is_view: false });
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, ve, slot, out);
+        }
+        return;
+    }
+    if e.kind == EXPR_MATCH {
+        let sm = matchScrutMode(tc, ast, e.a);
+        let st = ast.exprs[cast!(usize)(e.a)].resolved_ty;
+        if sm == MODE_INOUT || (sm == MODE_OWN && !typeIsCopy(tc, st)) {
+            var sp = placePathZero();
+            if extractPlacePath(tc, ast, pool, e.a, sp) {
+                out.push(Access { place: sp, mode: sm, span: ast.exprs[cast!(usize)(e.a)].span, slot: slot, is_subexpr: true, is_view: false });
+            }
+        }
+        collectSubexprMutOrMove(tc, ast, pool, e.a, slot, out);
+        for i in 0..e.list1.count {
+            let arm = ast.match_expr_arms[cast!(usize)(e.list1.start + i)];
+            let bex = ast.exprs[cast!(usize)(arm.body_expr)];
+            if !typeIsCopy(tc, bex.resolved_ty) {
+                var bp = placePathZero();
+                if extractPlacePath(tc, ast, pool, arm.body_expr, bp) {
+                    out.push(Access { place: bp, mode: MODE_OWN, span: bex.span, slot: slot, is_subexpr: true, is_view: false });
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, arm.body_expr, slot, out);
+        }
+        return;
+    }
+}
+
+func exprTouchesPlaceMutOrMove(tc: inout TypeCtx, ast: in AstStore, pool: in StrPool, eid: i32, target: PlacePath) -> bool {
+    if eid < 0 { return false; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    if e.kind == EXPR_IDENT || e.kind == EXPR_SELF { return false; }
+    if e.kind == EXPR_CALL {
+        if e.call_kind == CALL_FN_PTR {
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, e.a, target) { return true; }
+        }
+        if e.b >= 0 {
+            var rp = placePathZero();
+            if extractPlacePath(tc, ast, pool, e.b, rp) && placesOverlap(rp, target) {
+                var is_mut_recv = false;
+                let rty = ast.exprs[cast!(usize)(e.b)].resolved_ty;
+                if e.resolved_sym >= 0 && tc.syms[cast!(usize)(e.resolved_sym)].param_modes.count > 0 {
+                    let rm = tc.ints[cast!(usize)(tc.syms[cast!(usize)(e.resolved_sym)].param_modes.start)];
+                    is_mut_recv = (rm == MODE_INOUT || (rm == MODE_OWN && !typeIsCopy(tc, rty)));
+                } else if e.call_kind == CALL_BUILTIN_METHOD && e.builtin_name > 0 {
+                    let rm = builtinRecvMode(pool, e.builtin_name);
+                    is_mut_recv = (rm == MODE_INOUT || (rm == MODE_OWN && !typeIsCopy(tc, rty)));
+                }
+                if is_mut_recv { return true; }
+            }
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, e.b, target) { return true; }
+        }
+        for i in 0..e.list1.count {
+            let arg_id = ast.ints[cast!(usize)(e.list1.start + i)];
+            var pm = MODE_COPY;
+            if i < e.list2.count { pm = ast.ints[cast!(usize)(e.list2.start + i)]; }
+            let arg = ast.exprs[cast!(usize)(arg_id)];
+            var ap = placePathZero();
+            if (pm == MODE_INOUT || (pm == MODE_OWN && !typeIsCopy(tc, arg.resolved_ty))) &&
+               extractPlacePath(tc, ast, pool, arg_id, ap) && placesOverlap(ap, target) {
+                return true;
+            }
+            if arg.kind == EXPR_CLOSURE {
+                for c in 0..arg.list2.count {
+                    let cap = ast.captures[cast!(usize)(arg.list2.start + c)];
+                    var cp = placePathZero();
+                    cp.root = cap.var_sym;
+                    if cap.mode == MODE_INOUT && placesOverlap(cp, target) { return true; }
+                }
+            }
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, arg_id, target) { return true; }
+        }
+        return false;
+    }
+    if e.kind == EXPR_BINARY || e.kind == EXPR_INDEX || e.kind == EXPR_SLICE || e.kind == EXPR_RANGE {
+        return exprTouchesPlaceMutOrMove(tc, ast, pool, e.a, target) ||
+               exprTouchesPlaceMutOrMove(tc, ast, pool, e.b, target);
+    }
+    if e.kind == EXPR_UNARY || e.kind == EXPR_FIELD || e.kind == EXPR_UNSAFE || e.kind == EXPR_TRY || e.kind == EXPR_ARRAY_REPEAT {
+        return exprTouchesPlaceMutOrMove(tc, ast, pool, e.a, target);
+    }
+    if e.kind == EXPR_TUPLE || e.kind == EXPR_ARRAY_LIT {
+        for i in 0..e.list1.count {
+            let ce = ast.ints[cast!(usize)(e.list1.start + i)];
+            let cex = ast.exprs[cast!(usize)(ce)];
+            var cp = placePathZero();
+            if !typeIsCopy(tc, cex.resolved_ty) && extractPlacePath(tc, ast, pool, ce, cp) && placesOverlap(cp, target) {
+                return true;
+            }
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, ce, target) { return true; }
+        }
+        return false;
+    }
+    if e.kind == EXPR_STRUCT_LIT {
+        for i in 0..e.list2.count {
+            let ve = ast.field_inits[cast!(usize)(e.list2.start + i)].val_expr;
+            let vex = ast.exprs[cast!(usize)(ve)];
+            var vp = placePathZero();
+            if !typeIsCopy(tc, vex.resolved_ty) && extractPlacePath(tc, ast, pool, ve, vp) && placesOverlap(vp, target) {
+                return true;
+            }
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, ve, target) { return true; }
+        }
+        return false;
+    }
+    if e.kind == EXPR_MATCH {
+        let sm = matchScrutMode(tc, ast, e.a);
+        let st = ast.exprs[cast!(usize)(e.a)].resolved_ty;
+        var sp = placePathZero();
+        if (sm == MODE_INOUT || (sm == MODE_OWN && !typeIsCopy(tc, st))) &&
+           extractPlacePath(tc, ast, pool, e.a, sp) && placesOverlap(sp, target) {
+            return true;
+        }
+        if exprTouchesPlaceMutOrMove(tc, ast, pool, e.a, target) { return true; }
+        for i in 0..e.list1.count {
+            let arm = ast.match_expr_arms[cast!(usize)(e.list1.start + i)];
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, arm.body_expr, target) { return true; }
+        }
+        return false;
+    }
+    return false;
+}
+
+// =========================================================================
+// Scope / Spawn access collector
+// =========================================================================
+
+struct TaskAccess {
+    group_id: i32,
+    sym: SymId,
+    place: PlacePath,
+    mode: i32,
+    span: Span,
+}
+
+func placePathEq(a: PlacePath, b: PlacePath) -> bool {
+    if a.root != b.root || a.depth != b.depth { return false; }
+    for i in 0usize..a.depth {
+        if a.steps[i] != b.steps[i] { return false; }
+    }
+    return true;
+}
+
+func taskAccessAdd(al: inout List!(TaskAccess), tc: in TypeCtx, group_id: i32, place: PlacePath, mode: i32, sp: Span) {
+    let sym = place.root;
+    if sym < 0 { return; }
+    let k = tc.syms[cast!(usize)(sym)].kind;
+    if k != SYM_VAR && k != SYM_PARAM { return; }
+    for i in 0usize..al.len() {
+        let ta = al[i];
+        if ta.group_id == group_id && placePathEq(ta.place, place) {
+            if mode == MODE_OWN || (mode == MODE_INOUT && ta.mode == MODE_IN) {
+                var ta2 = ta;
+                ta2.mode = mode;
+                al[i] = ta2;
+            }
+            return;
+        }
+    }
+    al.push(TaskAccess { group_id: group_id, sym: sym, place: place, mode: mode, span: sp });
+}
+
+func symInList(list: in List!(SymId), sym: SymId) -> bool {
+    for i in 0usize..list.len() {
+        if list[i] == sym { return true; }
+    }
+    return false;
+}
+
+func collectPatLocals(ast: in AstStore, pid: i32, locals: inout List!(SymId)) {
+    if pid < 0 { return; }
+    let p = ast.pats[cast!(usize)(pid)];
+    if p.kind == PAT_IDENT && !p.is_enum_unit && p.resolved_sym >= 0 {
+        locals.push(p.resolved_sym);
+    } else if p.kind == PAT_VARIANT || p.kind == PAT_TUPLE {
+        for i in 0..p.children.count {
+            collectPatLocals(ast, ast.ints[cast!(usize)(p.children.start + i)], locals);
+        }
+    } else if p.kind == PAT_STRUCT {
+        for i in 0..p.children.count {
+            collectPatLocals(ast, ast.field_pats[cast!(usize)(p.children.start + i)].pat_id, locals);
+        }
+    }
+}
+
+func collectExprAccesses(tc: inout TypeCtx, ast: in AstStore, pool: in StrPool, eid: i32,
+                         use_mode: i32, group_id: i32, al: inout List!(TaskAccess), locals: inout List!(SymId)) {
+    if eid < 0 { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+        if e.resolved_sym >= 0 {
+            let si = tc.syms[cast!(usize)(e.resolved_sym)];
+            if (si.kind == SYM_VAR || si.kind == SYM_PARAM) && !symInList(locals, e.resolved_sym) {
+                var m = use_mode;
+                if m == MODE_OWN && typeIsCopy(tc, si.ty) { m = MODE_IN; }
+                if m == MODE_COPY { m = MODE_IN; }
+                var pp = placePathZero();
+                pp.root = e.resolved_sym;
+                taskAccessAdd(al, tc, group_id, pp, m, e.span);
+            }
+        }
+        return;
+    }
+    if e.kind == EXPR_FIELD {
+        if e.field_idx >= 0 {
+            var pp = placePathZero();
+            if extractPlacePath(tc, ast, pool, eid, pp) && !symInList(locals, pp.root) {
+                var m = MODE_IN;
+                if use_mode == MODE_INOUT { m = MODE_INOUT; }
+                taskAccessAdd(al, tc, group_id, pp, m, e.span);
+                // Also collect any index expressions embedded in e.a
+                var cur = e.a;
+                while cur >= 0 {
+                    let ce = ast.exprs[cast!(usize)(cur)];
+                    if ce.kind == EXPR_FIELD { cur = ce.a; }
+                    else if ce.kind == EXPR_INDEX || ce.kind == EXPR_SLICE {
+                        collectExprAccesses(tc, ast, pool, ce.b, MODE_IN, group_id, al, locals);
+                        cur = ce.a;
+                    } else if ce.kind == EXPR_UNSAFE { cur = ce.a; }
+                    else { break; }
+                }
+            } else {
+                var bm = MODE_IN;
+                if use_mode == MODE_INOUT { bm = MODE_INOUT; }
+                collectExprAccesses(tc, ast, pool, e.a, bm, group_id, al, locals);
+            }
+        }
+        return;
+    }
+    if e.kind == EXPR_INDEX || e.kind == EXPR_SLICE {
+        var bm = MODE_IN;
+        if use_mode == MODE_INOUT { bm = MODE_INOUT; }
+        collectExprAccesses(tc, ast, pool, e.a, bm, group_id, al, locals);
+        collectExprAccesses(tc, ast, pool, e.b, MODE_IN, group_id, al, locals);
+        return;
+    }
+    if e.kind == EXPR_CALL {
+        if e.b >= 0 {
+            var rm = MODE_IN;
+            if e.resolved_sym >= 0 && tc.syms[cast!(usize)(e.resolved_sym)].param_modes.count > 0 {
+                rm = tc.ints[cast!(usize)(tc.syms[cast!(usize)(e.resolved_sym)].param_modes.start)];
+            } else if e.call_kind == CALL_BUILTIN_METHOD && e.builtin_name > 0 {
+                rm = builtinRecvMode(pool, e.builtin_name);
+            }
+            collectExprAccesses(tc, ast, pool, e.b, rm, group_id, al, locals);
+        } else if e.call_kind == CALL_FN_PTR {
+            collectExprAccesses(tc, ast, pool, e.a, MODE_IN, group_id, al, locals);
+        }
+        for i in 0..e.list1.count {
+            var pm = MODE_IN;
+            if i < e.list2.count { pm = ast.ints[cast!(usize)(e.list2.start + i)]; }
+            collectExprAccesses(tc, ast, pool, ast.ints[cast!(usize)(e.list1.start + i)], pm, group_id, al, locals);
+        }
+        return;
+    }
+    if e.kind == EXPR_CLOSURE {
+        for i in 0..e.list1.count {
+            let ps = ast.params[cast!(usize)(e.list1.start + i)].sym_id;
+            if ps >= 0 { locals.push(ps); }
+        }
+        collectStmtAccesses(tc, ast, pool, e.b, group_id, al, locals, false);
+        return;
+    }
+    if e.kind == EXPR_BINARY || e.kind == EXPR_RANGE {
+        collectExprAccesses(tc, ast, pool, e.a, MODE_IN, group_id, al, locals);
+        collectExprAccesses(tc, ast, pool, e.b, MODE_IN, group_id, al, locals);
+        return;
+    }
+    if e.kind == EXPR_UNARY || e.kind == EXPR_ARRAY_REPEAT {
+        collectExprAccesses(tc, ast, pool, e.a, MODE_IN, group_id, al, locals);
+        return;
+    }
+    if e.kind == EXPR_TUPLE || e.kind == EXPR_ARRAY_LIT {
+        for i in 0..e.list1.count {
+            collectExprAccesses(tc, ast, pool, ast.ints[cast!(usize)(e.list1.start + i)], MODE_OWN, group_id, al, locals);
+        }
+        return;
+    }
+    if e.kind == EXPR_STRUCT_LIT {
+        for i in 0..e.list2.count {
+            collectExprAccesses(tc, ast, pool, ast.field_inits[cast!(usize)(e.list2.start + i)].val_expr, MODE_OWN, group_id, al, locals);
+        }
+        return;
+    }
+    if e.kind == EXPR_UNSAFE {
+        collectExprAccesses(tc, ast, pool, e.a, use_mode, group_id, al, locals);
+        return;
+    }
+    if e.kind == EXPR_TRY {
+        collectExprAccesses(tc, ast, pool, e.a, MODE_OWN, group_id, al, locals);
+        return;
+    }
+    if e.kind == EXPR_MATCH {
+        let sm = matchScrutMode(tc, ast, e.a);
+        collectExprAccesses(tc, ast, pool, e.a, sm, group_id, al, locals);
+        for i in 0..e.list1.count {
+            let arm = ast.match_expr_arms[cast!(usize)(e.list1.start + i)];
+            collectPatLocals(ast, arm.pat_id, locals);
+            collectExprAccesses(tc, ast, pool, arm.body_expr, MODE_OWN, group_id, al, locals);
+        }
+    }
+}
+
+func collectStmtAccesses(tc: inout TypeCtx, ast: in AstStore, pool: in StrPool, sid: i32,
+                         group_id: i32, al: inout List!(TaskAccess), locals: inout List!(SymId), skip_spawns: bool) {
+    if sid < 0 { return; }
+    let st = ast.stmts[cast!(usize)(sid)];
+    if st.kind == STMT_BLOCK {
+        for i in 0..st.list1.count {
+            collectStmtAccesses(tc, ast, pool, ast.ints[cast!(usize)(st.list1.start + i)], group_id, al, locals, skip_spawns);
+        }
+    } else if st.kind == STMT_LET {
+        collectExprAccesses(tc, ast, pool, st.c, MODE_OWN, group_id, al, locals);
+        collectPatLocals(ast, st.a, locals);
+    } else if st.kind == STMT_EXPR {
+        collectExprAccesses(tc, ast, pool, st.a, MODE_IN, group_id, al, locals);
+    } else if st.kind == STMT_ASSIGN {
+        collectExprAccesses(tc, ast, pool, st.b, MODE_OWN, group_id, al, locals);
+        collectExprAccesses(tc, ast, pool, st.a, MODE_INOUT, group_id, al, locals);
+    } else if st.kind == STMT_RETURN {
+        collectExprAccesses(tc, ast, pool, st.a, MODE_OWN, group_id, al, locals);
+    } else if st.kind == STMT_IF {
+        collectExprAccesses(tc, ast, pool, st.a, MODE_IN, group_id, al, locals);
+        collectStmtAccesses(tc, ast, pool, st.b, group_id, al, locals, skip_spawns);
+        collectStmtAccesses(tc, ast, pool, st.c, group_id, al, locals, skip_spawns);
+    } else if st.kind == STMT_MATCH {
+        let sm = matchScrutMode(tc, ast, st.a);
+        collectExprAccesses(tc, ast, pool, st.a, sm, group_id, al, locals);
+        for i in 0..st.list1.count {
+            let arm = ast.match_stmt_arms[cast!(usize)(st.list1.start + i)];
+            collectPatLocals(ast, arm.pat_id, locals);
+            collectStmtAccesses(tc, ast, pool, arm.body_stmt, group_id, al, locals, skip_spawns);
+        }
+    } else if st.kind == STMT_WHILE {
+        collectExprAccesses(tc, ast, pool, st.a, MODE_IN, group_id, al, locals);
+        collectStmtAccesses(tc, ast, pool, st.b, group_id, al, locals, skip_spawns);
+    } else if st.kind == STMT_FOR {
+        collectExprAccesses(tc, ast, pool, st.b, MODE_IN, group_id, al, locals);
+        collectPatLocals(ast, st.a, locals);
+        collectStmtAccesses(tc, ast, pool, st.c, group_id, al, locals, skip_spawns);
+    } else if st.kind == STMT_SCOPE {
+        collectStmtAccesses(tc, ast, pool, st.a, group_id, al, locals, false);
+    } else if st.kind == STMT_SPAWN {
+        if !skip_spawns {
+            collectStmtAccesses(tc, ast, pool, st.a, group_id, al, locals, false);
+        }
+    } else if st.kind == STMT_UNSAFE {
+        collectStmtAccesses(tc, ast, pool, st.a, group_id, al, locals, skip_spawns);
+    }
+}
+
+// =========================================================================
+// Main borrow / move / exclusivity pass
+// =========================================================================
+
+func checkMatchBorrows(bc: in BorrowCtx, tc: in TypeCtx, ast: in AstStore,
+                       pool: inout StrPool, diags: inout DiagList, eid: i32, use_mode: i32) -> bool {
+    if bc.in_place_proj || bc.match_borrows.len() == 0usize { return false; }
+    var pp = placePathZero();
+    if !extractPlacePath(tc, ast, pool, eid, pp) { return false; }
+    let sp = ast.exprs[cast!(usize)(eid)].span;
+    for i in 0usize..bc.match_borrows.len() {
+        let mb = bc.match_borrows[i];
+        if placesOverlap(mb.place, pp) {
+            if mb.mode == MODE_INOUT {
+                diagError(diags, pool, sp, "cannot access variable while it is mutably borrowed by match");
+                return true;
+            }
+            if mb.mode == MODE_IN && (use_mode == MODE_INOUT || use_mode == MODE_OWN) {
+                diagError(diags, pool, sp, "cannot mutate or move variable while it is borrowed by match");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func checkUseOrMove(bc: inout BorrowCtx, tc: inout TypeCtx, ast: in AstStore,
+                    pool: inout StrPool, diags: inout DiagList, eid: i32, use_mode: i32) {
+    if eid < 0 || bc.terminated { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    let ty = e.resolved_ty;
+
+    if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+        if e.resolved_sym < 0 { return; }
+        let si = tc.syms[cast!(usize)(e.resolved_sym)];
+        if si.kind != SYM_VAR && si.kind != SYM_PARAM { return; }
+        let vidx = findVarIdx(bc, e.resolved_sym);
+        if vidx >= 0 {
+            let vs = bc.vars[cast!(usize)(vidx)];
+            if vs.moved {
+                diagError(diags, pool, e.span, "use of moved variable");
+                return;
+            }
+            if vs.is_borrowed_in_loop && (use_mode == MODE_INOUT || use_mode == MODE_OWN) {
+                diagError(diags, pool, e.span, "cannot mutate or move variable while it is being iterated over");
+                return;
+            }
+        }
+        if checkMatchBorrows(bc, tc, ast, pool, diags, eid, use_mode) { return; }
+        if use_mode == MODE_OWN && !typeIsCopy(tc, si.ty) {
+            if si.kind == SYM_PARAM && si.param_mode == MODE_IN {
+                diagError(diags, pool, e.span, "cannot move out of 'in' parameter");
+                return;
+            }
+            if si.kind == SYM_PARAM && si.param_mode == MODE_INOUT {
+                diagError(diags, pool, e.span, "cannot move out of 'inout' parameter");
+                return;
+            }
+            if si.kind == SYM_VAR && (si.param_mode == MODE_IN || si.param_mode == MODE_INOUT) {
+                diagError(diags, pool, e.span, "cannot move out of borrowed binding");
+                return;
+            }
+            if bc.closure_depth > 0 && vidx >= 0 && cast!(usize)(vidx) < bc.outer_var_floor {
+                diagError(diags, pool, e.span, "cannot move outer variable inside closure");
+                return;
+            }
+            if vidx >= 0 {
+                var vs = bc.vars[cast!(usize)(vidx)];
+                vs.moved = true;
+                bc.vars[cast!(usize)(vidx)] = vs;
+            }
+        }
+        return;
+    }
+
+    if use_mode == MODE_OWN && ty >= 0 && !typeIsCopy(tc, ty) {
+        if e.kind == EXPR_FIELD && e.field_idx >= 0 {
+            diagError(diags, pool, e.span, "cannot move out of struct field (move the whole struct or use replace/destructuring)");
+        } else if e.kind == EXPR_INDEX {
+            diagError(diags, pool, e.span, "cannot move out of indexed element (use take/replace/swapRemove)");
+        }
+    }
+}
+
+func borrowExpr(bc: inout BorrowCtx, tc: inout TypeCtx, ast: inout AstStore,
+                pool: inout StrPool, diags: inout DiagList, eid: i32, use_mode: i32) {
+    if eid < 0 || bc.terminated { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+
+    if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+        checkUseOrMove(bc, tc, ast, pool, diags, eid, use_mode);
+        return;
+    }
+    if e.kind == EXPR_FIELD {
+        if e.field_idx >= 0 {
+            var bm = MODE_IN;
+            if use_mode == MODE_INOUT { bm = MODE_INOUT; }
+            let _ = checkMatchBorrows(bc, tc, ast, pool, diags, eid, use_mode);
+            let saved_proj = bc.in_place_proj;
+            bc.in_place_proj = true;
+            borrowExpr(bc, tc, ast, pool, diags, e.a, bm);
+            bc.in_place_proj = saved_proj;
+            checkUseOrMove(bc, tc, ast, pool, diags, eid, use_mode);
+        }
+        return;
+    }
+    if e.kind == EXPR_INDEX || e.kind == EXPR_SLICE {
+        var bm = MODE_IN;
+        if use_mode == MODE_INOUT { bm = MODE_INOUT; }
+        let _ = checkMatchBorrows(bc, tc, ast, pool, diags, eid, use_mode);
+        var accs = List.new!(Access)();
+        var bp = placePathZero();
+        if extractPlacePath(tc, ast, pool, e.a, bp) {
+            accs.push(Access { place: bp, mode: bm, span: ast.exprs[cast!(usize)(e.a)].span, slot: 0, is_subexpr: false, is_view: true });
+        }
+        collectSubexprMutOrMove(tc, ast, pool, e.a, 0, accs);
+        var ip = placePathZero();
+        if extractPlacePath(tc, ast, pool, e.b, ip) {
+            accs.push(Access { place: ip, mode: MODE_IN, span: ast.exprs[cast!(usize)(e.b)].span, slot: 1, is_subexpr: false, is_view: false });
+        }
+        collectSubexprMutOrMove(tc, ast, pool, e.b, 1, accs);
+        checkExclusivity(pool, diags, accs);
+        let saved_proj = bc.in_place_proj;
+        bc.in_place_proj = true;
+        borrowExpr(bc, tc, ast, pool, diags, e.a, bm);
+        bc.in_place_proj = false;
+        borrowExpr(bc, tc, ast, pool, diags, e.b, MODE_IN);
+        bc.in_place_proj = saved_proj;
+        checkUseOrMove(bc, tc, ast, pool, diags, eid, use_mode);
+        return;
+    }
+    if e.kind == EXPR_BINARY || e.kind == EXPR_RANGE {
+        borrowExpr(bc, tc, ast, pool, diags, e.a, MODE_IN);
+        if e.kind == EXPR_BINARY && (e.op == BOP_AND || e.op == BOP_OR) {
+            let saved_t = bc.terminated;
+            let saved_m = snapshotMoved(bc);
+            borrowExpr(bc, tc, ast, pool, diags, e.b, MODE_IN);
+            mergeMovedOr(bc, saved_m);
+            bc.terminated = saved_t;
+        } else {
+            borrowExpr(bc, tc, ast, pool, diags, e.b, MODE_IN);
+        }
+        return;
+    }
+    if e.kind == EXPR_UNARY || e.kind == EXPR_ARRAY_REPEAT {
+        borrowExpr(bc, tc, ast, pool, diags, e.a, MODE_IN);
+        return;
+    }
+    if e.kind == EXPR_TUPLE || e.kind == EXPR_ARRAY_LIT {
+        for i in 0..e.list1.count {
+            let ce = ast.ints[cast!(usize)(e.list1.start + i)];
+            borrowExpr(bc, tc, ast, pool, diags, ce, MODE_OWN);
+        }
+        return;
+    }
+    if e.kind == EXPR_STRUCT_LIT {
+        for i in 0..e.list2.count {
+            let ve = ast.field_inits[cast!(usize)(e.list2.start + i)].val_expr;
+            borrowExpr(bc, tc, ast, pool, diags, ve, MODE_OWN);
+        }
+        return;
+    }
+    if e.kind == EXPR_UNSAFE {
+        borrowExpr(bc, tc, ast, pool, diags, e.a, use_mode);
+        return;
+    }
+    if e.kind == EXPR_TRY {
+        borrowExpr(bc, tc, ast, pool, diags, e.a, MODE_OWN);
+        return;
+    }
+    if e.kind == EXPR_CLOSURE {
+        let saved_moved = snapshotMoved(bc);
+        let saved_term = bc.terminated;
+        let saved_loop = bc.loop_depth;
+        let saved_cd = bc.closure_depth;
+        let saved_floor = bc.outer_var_floor;
+        let saved_break = cloneBoolList(bc.loop_break_moved);
+        let saved_cont = cloneBoolList(bc.loop_cont_moved);
+        bc.closure_depth += 1;
+        bc.outer_var_floor = bc.vars.len();
+        bc.terminated = false;
+        bc.loop_depth = 0;
+        bc.loop_break_moved = List.new!(bool)();
+        bc.loop_cont_moved = List.new!(bool)();
+        for i in 0..e.list1.count {
+            registerVar(bc, ast.params[cast!(usize)(e.list1.start + i)].sym_id);
+        }
+        borrowStmt(bc, tc, ast, pool, diags, e.b);
+        restoreMoved(bc, saved_moved);
+        bc.terminated = saved_term;
+        bc.loop_depth = saved_loop;
+        bc.closure_depth = saved_cd;
+        bc.outer_var_floor = saved_floor;
+        bc.loop_break_moved = saved_break;
+        bc.loop_cont_moved = saved_cont;
+        return;
+    }
+    if e.kind == EXPR_MATCH {
+        let sm = matchScrutMode(tc, ast, e.a);
+        borrowExpr(bc, tc, ast, pool, diags, e.a, sm);
+        var pushed_mb = false;
+        if sm == MODE_IN || sm == MODE_INOUT {
+            var mp = placePathZero();
+            if extractPlacePath(tc, ast, pool, e.a, mp) {
+                bc.match_borrows.push(MatchBorrow { place: mp, mode: sm });
+                pushed_mb = true;
+            }
+        }
+        let base = snapshotMoved(bc);
+        var merged = snapshotMoved(bc);
+        let nvars = base.len();
+        var any_live = false;
+        for i in 0..e.list1.count {
+            let arm = ast.match_expr_arms[cast!(usize)(e.list1.start + i)];
+            restoreMoved(bc, base);
+            bc.terminated = false;
+            registerPatternVars(bc, ast, arm.pat_id);
+            borrowExpr(bc, tc, ast, pool, diags, arm.body_expr, MODE_OWN);
+            if !bc.terminated {
+                any_live = true;
+                for v in 0usize..nvars {
+                    if bc.vars[v].moved { merged[v] = true; }
+                }
+            }
+        }
+        if pushed_mb {
+            let _ = bc.match_borrows.pop();
+        }
+        restoreMoved(bc, merged);
+        bc.terminated = (!any_live && e.list1.count > 0);
+        return;
+    }
+    if e.kind == EXPR_CALL {
+        if e.call_kind == CALL_PANIC {
+            if e.list1.count == 1 {
+                let a0 = ast.ints[cast!(usize)(e.list1.start)];
+                borrowExpr(bc, tc, ast, pool, diags, a0, MODE_IN);
+            }
+            bc.terminated = true;
+            return;
+        }
+
+        var accs = List.new!(Access)();
+        if e.call_kind == CALL_FN_PTR {
+            var fp = placePathZero();
+            if extractPlacePath(tc, ast, pool, e.a, fp) {
+                let fv = placeHasIndexOrSlice(fp);
+                accs.push(Access { place: fp, mode: MODE_IN, span: ast.exprs[cast!(usize)(e.a)].span, slot: -2, is_subexpr: false, is_view: fv });
+            }
+            collectSubexprMutOrMove(tc, ast, pool, e.a, -2, accs);
+        }
+        var recv_mode = MODE_IN;
+        if e.b >= 0 {
+            if e.resolved_sym >= 0 && tc.syms[cast!(usize)(e.resolved_sym)].param_modes.count > 0 {
+                recv_mode = tc.ints[cast!(usize)(tc.syms[cast!(usize)(e.resolved_sym)].param_modes.start)];
+            } else if e.call_kind == CALL_BUILTIN_METHOD && e.builtin_name > 0 {
+                recv_mode = builtinRecvMode(pool, e.builtin_name);
+            }
+            var rp = placePathZero();
+            if extractPlacePath(tc, ast, pool, e.b, rp) {
+                let rty = ast.exprs[cast!(usize)(e.b)].resolved_ty;
+                let rk = tc.types[cast!(usize)(rty)].kind;
+                let rv = placeHasIndexOrSlice(rp) || rk == TY_SLICE || rk == TY_STR;
+                var eff_rm = recv_mode;
+                if eff_rm == MODE_OWN && typeIsCopy(tc, rty) { eff_rm = MODE_COPY; }
+                accs.push(Access { place: rp, mode: eff_rm, span: ast.exprs[cast!(usize)(e.b)].span, slot: -1, is_subexpr: false, is_view: rv });
+            }
+            collectSubexprMutOrMove(tc, ast, pool, e.b, -1, accs);
+        }
+
+        for i in 0..e.list1.count {
+            let arg_id = ast.ints[cast!(usize)(e.list1.start + i)];
+            let arg = ast.exprs[cast!(usize)(arg_id)];
+            var pm = MODE_IN;
+            if i < e.list2.count { pm = ast.ints[cast!(usize)(e.list2.start + i)]; }
+            var ap = placePathZero();
+            if extractPlacePath(tc, ast, pool, arg_id, ap) {
+                var av = placeHasIndexOrSlice(ap);
+                if arg.resolved_ty >= 0 {
+                    let ak = tc.types[cast!(usize)(arg.resolved_ty)].kind;
+                    if ak == TY_SLICE || ak == TY_STR { av = true; }
+                }
+                if e.resolved_sym >= 0 {
+                    let fsi = tc.syms[cast!(usize)(e.resolved_sym)];
+                    var pidx = i;
+                    if e.b >= 0 { pidx = i + 1; }
+                    if pidx < fsi.param_types.count {
+                        let pt = tc.ints[cast!(usize)(fsi.param_types.start + pidx)];
+                        if pt >= 0 {
+                            let pk = tc.types[cast!(usize)(pt)].kind;
+                            if pk == TY_SLICE || pk == TY_STR { av = true; }
+                        }
+                    }
+                } else if e.call_kind == CALL_FN_PTR && e.a >= 0 {
+                    let cty = ast.exprs[cast!(usize)(e.a)].resolved_ty;
+                    if cty >= 0 && tc.types[cast!(usize)(cty)].kind == TY_FUNC {
+                        let cti = tc.types[cast!(usize)(cty)];
+                        if i < cti.items.count {
+                            let pt = tc.ints[cast!(usize)(cti.items.start + i)];
+                            if pt >= 0 {
+                                let pk = tc.types[cast!(usize)(pt)].kind;
+                                if pk == TY_SLICE || pk == TY_STR { av = true; }
+                            }
+                        }
+                    }
+                }
+                var eff_pm = pm;
+                if eff_pm == MODE_OWN && typeIsCopy(tc, arg.resolved_ty) { eff_pm = MODE_COPY; }
+                accs.push(Access { place: ap, mode: eff_pm, span: arg.span, slot: i, is_subexpr: false, is_view: av });
+            }
+            if arg.kind == EXPR_CLOSURE {
+                for c in 0..arg.list2.count {
+                    let cap = ast.captures[cast!(usize)(arg.list2.start + c)];
+                    var cp = placePathZero();
+                    cp.root = cap.var_sym;
+                    accs.push(Access { place: cp, mode: cap.mode, span: arg.span, slot: i, is_subexpr: false, is_view: false });
+                }
+            }
+            collectSubexprMutOrMove(tc, ast, pool, arg_id, i, accs);
+        }
+
+        checkExclusivity(pool, diags, accs);
+
+        if e.call_kind == CALL_FN_PTR {
+            borrowExpr(bc, tc, ast, pool, diags, e.a, MODE_IN);
+        }
+        if e.b >= 0 {
+            borrowExpr(bc, tc, ast, pool, diags, e.b, recv_mode);
+        }
+        for i in 0..e.list1.count {
+            let arg_id = ast.ints[cast!(usize)(e.list1.start + i)];
+            var pm = MODE_IN;
+            if i < e.list2.count { pm = ast.ints[cast!(usize)(e.list2.start + i)]; }
+            borrowExpr(bc, tc, ast, pool, diags, arg_id, pm);
+        }
+    }
+}
+
+func checkAssignTargetIndices(bc: inout BorrowCtx, tc: inout TypeCtx, ast: inout AstStore,
+                              pool: inout StrPool, diags: inout DiagList,
+                              eid: i32, has_tp: bool, tp: PlacePath, sp: Span) {
+    if eid < 0 { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    if e.kind == EXPR_FIELD || e.kind == EXPR_UNSAFE {
+        checkAssignTargetIndices(bc, tc, ast, pool, diags, e.a, has_tp, tp, sp);
+    } else if e.kind == EXPR_INDEX {
+        checkAssignTargetIndices(bc, tc, ast, pool, diags, e.a, has_tp, tp, sp);
+        if has_tp && exprTouchesPlaceMutOrMove(tc, ast, pool, e.b, tp) {
+            diagError(diags, pool, sp, "cannot mutate or move place while evaluating index expression");
+        }
+        borrowExpr(bc, tc, ast, pool, diags, e.b, MODE_IN);
+    }
+}
+
+func borrowAssignTargetBase(bc: inout BorrowCtx, tc: inout TypeCtx, ast: inout AstStore,
+                            pool: inout StrPool, diags: inout DiagList, eid: i32) {
+    if eid < 0 || bc.terminated { return; }
+    let e = ast.exprs[cast!(usize)(eid)];
+    if e.kind == EXPR_IDENT || e.kind == EXPR_SELF {
+        checkUseOrMove(bc, tc, ast, pool, diags, eid, MODE_INOUT);
+    } else if e.kind == EXPR_FIELD && e.field_idx >= 0 {
+        let _ = checkMatchBorrows(bc, tc, ast, pool, diags, eid, MODE_INOUT);
+        let saved_proj = bc.in_place_proj;
+        bc.in_place_proj = true;
+        borrowAssignTargetBase(bc, tc, ast, pool, diags, e.a);
+        bc.in_place_proj = saved_proj;
+    } else if e.kind == EXPR_INDEX {
+        let _ = checkMatchBorrows(bc, tc, ast, pool, diags, eid, MODE_INOUT);
+        let saved_proj = bc.in_place_proj;
+        bc.in_place_proj = true;
+        borrowAssignTargetBase(bc, tc, ast, pool, diags, e.a);
+        bc.in_place_proj = saved_proj;
+    } else if e.kind == EXPR_UNSAFE {
+        borrowAssignTargetBase(bc, tc, ast, pool, diags, e.a);
+    } else {
+        borrowExpr(bc, tc, ast, pool, diags, eid, MODE_INOUT);
+    }
+}
+
+func borrowStmt(bc: inout BorrowCtx, tc: inout TypeCtx, ast: inout AstStore,
+                pool: inout StrPool, diags: inout DiagList, sid: i32) {
+    if sid < 0 || bc.terminated { return; }
+    let st = ast.stmts[cast!(usize)(sid)];
+
+    if st.kind == STMT_BLOCK {
+        for i in 0..st.list1.count {
+            let ch = ast.ints[cast!(usize)(st.list1.start + i)];
+            borrowStmt(bc, tc, ast, pool, diags, ch);
+        }
+        return;
+    }
+    if st.kind == STMT_LET {
+        borrowExpr(bc, tc, ast, pool, diags, st.c, MODE_OWN);
+        registerPatternVars(bc, ast, st.a);
+        return;
+    }
+    if st.kind == STMT_EXPR {
+        borrowExpr(bc, tc, ast, pool, diags, st.a, MODE_IN);
+        return;
+    }
+    if st.kind == STMT_ASSIGN {
+        let target = ast.exprs[cast!(usize)(st.a)];
+        var tp = placePathZero();
+        let has_tp = extractPlacePath(tc, ast, pool, st.a, tp);
+
+        if has_tp && (tp.depth > 0usize || st.op != AOP_ASSIGN) {
+            if exprTouchesPlaceMutOrMove(tc, ast, pool, st.b, tp) {
+                diagError(diags, pool, st.span, "cannot mutate or move place while evaluating assignment RHS");
+            }
+        }
+
+        checkAssignTargetIndices(bc, tc, ast, pool, diags, st.a, has_tp, tp, st.span);
+        var rhs_mode = MODE_IN;
+        if st.op == AOP_ASSIGN { rhs_mode = MODE_OWN; }
+        borrowExpr(bc, tc, ast, pool, diags, st.b, rhs_mode);
+
+        if st.op == AOP_ASSIGN && (target.kind == EXPR_IDENT || target.kind == EXPR_SELF) && target.resolved_sym >= 0 {
+            let vidx = findVarIdx(bc, target.resolved_sym);
+            if vidx >= 0 {
+                var vs = bc.vars[cast!(usize)(vidx)];
+                if vs.is_borrowed_in_loop {
+                    diagError(diags, pool, target.span, "cannot assign to variable while it is being iterated over");
+                }
+                let _ = checkMatchBorrows(bc, tc, ast, pool, diags, st.a, MODE_INOUT);
+                if vs.moved && bc.outer_var_floor > 0usize && cast!(usize)(vidx) < bc.outer_var_floor {
+                    diagError(diags, pool, target.span, "cannot re-initialize moved outer variable inside closure or spawn");
+                }
+                vs.moved = false;
+                bc.vars[cast!(usize)(vidx)] = vs;
+            }
+        } else {
+            borrowAssignTargetBase(bc, tc, ast, pool, diags, st.a);
+        }
+        return;
+    }
+    if st.kind == STMT_RETURN {
+        if st.a >= 0 { borrowExpr(bc, tc, ast, pool, diags, st.a, MODE_OWN); }
+        bc.terminated = true;
+        return;
+    }
+    if st.kind == STMT_BREAK {
+        var n = bc.loop_break_moved.len();
+        if bc.vars.len() < n { n = bc.vars.len(); }
+        for i in 0usize..n {
+            if bc.vars[i].moved { bc.loop_break_moved[i] = true; }
+        }
+        bc.terminated = true;
+        return;
+    }
+    if st.kind == STMT_CONTINUE {
+        var n = bc.loop_cont_moved.len();
+        if bc.vars.len() < n { n = bc.vars.len(); }
+        for i in 0usize..n {
+            if bc.vars[i].moved { bc.loop_cont_moved[i] = true; }
+        }
+        bc.terminated = true;
+        return;
+    }
+    if st.kind == STMT_IF {
+        borrowExpr(bc, tc, ast, pool, diags, st.a, MODE_IN);
+        let before = snapshotMoved(bc);
+
+        borrowStmt(bc, tc, ast, pool, diags, st.b);
+        let then_term = bc.terminated;
+        let after_then = snapshotMoved(bc);
+
+        restoreMoved(bc, before);
+        bc.terminated = false;
+        if st.c >= 0 { borrowStmt(bc, tc, ast, pool, diags, st.c); }
+        let else_term = bc.terminated;
+
+        if then_term && else_term {
+            bc.terminated = true;
+        } else if then_term {
+            bc.terminated = false;
+        } else if else_term {
+            restoreMoved(bc, after_then);
+            bc.terminated = false;
+        } else {
+            mergeMovedOr(bc, after_then);
+            bc.terminated = false;
+        }
+        return;
+    }
+    if st.kind == STMT_MATCH {
+        let sm = matchScrutMode(tc, ast, st.a);
+        borrowExpr(bc, tc, ast, pool, diags, st.a, sm);
+        var pushed_mb = false;
+        if sm == MODE_IN || sm == MODE_INOUT {
+            var mp = placePathZero();
+            if extractPlacePath(tc, ast, pool, st.a, mp) {
+                bc.match_borrows.push(MatchBorrow { place: mp, mode: sm });
+                pushed_mb = true;
+            }
+        }
+        let base = snapshotMoved(bc);
+        var merged = snapshotMoved(bc);
+        let nvars = base.len();
+        var any_live = false;
+        for i in 0..st.list1.count {
+            let arm = ast.match_stmt_arms[cast!(usize)(st.list1.start + i)];
+            restoreMoved(bc, base);
+            bc.terminated = false;
+            registerPatternVars(bc, ast, arm.pat_id);
+            borrowStmt(bc, tc, ast, pool, diags, arm.body_stmt);
+            if !bc.terminated {
+                any_live = true;
+                for v in 0usize..nvars {
+                    if bc.vars[v].moved { merged[v] = true; }
+                }
+            }
+        }
+        if pushed_mb {
+            let _ = bc.match_borrows.pop();
+        }
+        restoreMoved(bc, merged);
+        bc.terminated = (!any_live && st.list1.count > 0);
+        return;
+    }
+    if st.kind == STMT_WHILE {
+        let before = snapshotMoved(bc);
+        let nvars = before.len();
+        borrowExpr(bc, tc, ast, pool, diags, st.a, MODE_IN);
+        let after_cond = snapshotMoved(bc);
+        let saved_break = cloneBoolList(bc.loop_break_moved);
+        let saved_cont = cloneBoolList(bc.loop_cont_moved);
+        var bm = List.new!(bool)();
+        var cm = List.new!(bool)();
+        for _ in 0usize..nvars { bm.push(false); cm.push(false); }
+        bc.loop_break_moved = bm;
+        bc.loop_cont_moved = cm;
+        bc.loop_depth += 1;
+        bc.terminated = false;
+        borrowStmt(bc, tc, ast, pool, diags, st.b);
+        for i in 0usize..nvars {
+            let moved_back = (!bc.terminated && bc.vars[i].moved) || bc.loop_cont_moved[i];
+            if !before[i] && moved_back {
+                diagError(diags, pool, st.span, "cannot move outer variable inside loop without re-initializing or breaking");
+            }
+        }
+        let body_term = bc.terminated;
+        let body_moved = snapshotMoved(bc);
+        let brk_moved = cloneBoolList(bc.loop_break_moved);
+        bc.loop_break_moved = saved_break;
+        bc.loop_cont_moved = saved_cont;
+        bc.loop_depth -= 1;
+        restoreMoved(bc, before);
+        mergeMovedOr(bc, after_cond);
+        mergeMovedOr(bc, brk_moved);
+        if !body_term { mergeMovedOr(bc, body_moved); }
+        bc.terminated = false;
+        return;
+    }
+    if st.kind == STMT_FOR {
+        borrowExpr(bc, tc, ast, pool, diags, st.b, MODE_IN);
+        var iter_sym: SymId = -1;
+        if !st.flag {
+            iter_sym = extractRootSym(tc, ast, pool, st.b);
+        }
+        var prev_borrowed = false;
+        if iter_sym >= 0 {
+            let iv = findVarIdx(bc, iter_sym);
+            if iv >= 0 {
+                var vs = bc.vars[cast!(usize)(iv)];
+                prev_borrowed = vs.is_borrowed_in_loop;
+                vs.is_borrowed_in_loop = true;
+                bc.vars[cast!(usize)(iv)] = vs;
+            }
+        }
+        let before = snapshotMoved(bc);
+        let nvars = before.len();
+        let saved_break = cloneBoolList(bc.loop_break_moved);
+        let saved_cont = cloneBoolList(bc.loop_cont_moved);
+        var bm = List.new!(bool)();
+        var cm = List.new!(bool)();
+        for _ in 0usize..nvars { bm.push(false); cm.push(false); }
+        bc.loop_break_moved = bm;
+        bc.loop_cont_moved = cm;
+        registerPatternVars(bc, ast, st.a);
+        bc.loop_depth += 1;
+        bc.terminated = false;
+        borrowStmt(bc, tc, ast, pool, diags, st.c);
+        for i in 0usize..nvars {
+            let moved_back = (!bc.terminated && bc.vars[i].moved) || bc.loop_cont_moved[i];
+            if !before[i] && moved_back {
+                diagError(diags, pool, st.span, "cannot move outer variable inside loop without re-initializing or breaking");
+            }
+        }
+        let body_term = bc.terminated;
+        let body_moved = snapshotMoved(bc);
+        let brk_moved = cloneBoolList(bc.loop_break_moved);
+        bc.loop_break_moved = saved_break;
+        bc.loop_cont_moved = saved_cont;
+        bc.loop_depth -= 1;
+        restoreMoved(bc, before);
+        mergeMovedOr(bc, brk_moved);
+        if !body_term { mergeMovedOr(bc, body_moved); }
+        bc.terminated = false;
+        if iter_sym >= 0 {
+            let iv2 = findVarIdx(bc, iter_sym);
+            if iv2 >= 0 {
+                var vs = bc.vars[cast!(usize)(iv2)];
+                vs.is_borrowed_in_loop = prev_borrowed;
+                bc.vars[cast!(usize)(iv2)] = vs;
+            }
+        }
+        return;
+    }
+    if st.kind == STMT_SCOPE {
+        let blk = ast.stmts[cast!(usize)(st.a)];
+        var spawns = List.new!(i32)();
+        for i in 0..blk.list1.count {
+            let ch_id = ast.ints[cast!(usize)(blk.list1.start + i)];
+            if ast.stmts[cast!(usize)(ch_id)].kind == STMT_SPAWN {
+                spawns.push(ch_id);
+            }
+        }
+        let scount = cast!(i32)(spawns.len());
+        var all_accs = List.new!(TaskAccess)();
+
+        for i in 0..scount {
+            let sp_id = spawns[cast!(usize)(i)];
+            let sp_body = ast.stmts[cast!(usize)(sp_id)].a;
+            var locs = List.new!(SymId)();
+            collectStmtAccesses(tc, ast, pool, sp_body, i, all_accs, locs, false);
+
+            let cap_start = cast!(i32)(ast.captures.len());
+            var cap_cnt: i32 = 0;
+            for k in 0usize..all_accs.len() {
+                let ta = all_accs[k];
+                if ta.group_id != i { continue; }
+                let ta_ty = tc.syms[cast!(usize)(ta.sym)].ty;
+                if !typeIsSend(tc, ta_ty) {
+                    diagError(diags, pool, ta.span, "cannot share or move non-Send variable across spawn");
+                }
+                var dup_idx: i32 = -1;
+                for ci in 0..cap_cnt {
+                    if ast.captures[cast!(usize)(cap_start + ci)].var_sym == ta.sym {
+                        dup_idx = cap_start + ci;
+                        break;
+                    }
+                }
+                if dup_idx >= 0 {
+                    var cc = ast.captures[cast!(usize)(dup_idx)];
+                    if ta.mode == MODE_OWN || (ta.mode == MODE_INOUT && cc.mode == MODE_IN) {
+                        cc.mode = ta.mode;
+                        ast.captures[cast!(usize)(dup_idx)] = cc;
+                    }
+                } else {
+                    ast.captures.push(ClosureCapture { var_sym: ta.sym, mode: ta.mode });
+                    cap_cnt += 1;
+                }
+            }
+            var spu = ast.stmts[cast!(usize)(sp_id)];
+            spu.list1 = SliceRange { start: cap_start, count: cap_cnt };
+            ast.stmts[cast!(usize)(sp_id)] = spu;
+        }
+
+        // Scope body accesses (group_id == scount), keeping top-level scope locals visible for race checks
+        var body_locs = List.new!(SymId)();
+        for i in 0..blk.list1.count {
+            let ch_id = ast.ints[cast!(usize)(blk.list1.start + i)];
+            let ch = ast.stmts[cast!(usize)(ch_id)];
+            if ch.kind == STMT_SPAWN { continue; }
+            if ch.kind == STMT_LET {
+                collectExprAccesses(tc, ast, pool, ch.c, MODE_OWN, scount, all_accs, body_locs);
+            } else {
+                collectStmtAccesses(tc, ast, pool, ch_id, scount, all_accs, body_locs, true);
+            }
+        }
+
+        // Pairwise exclusivity across distinct groups (using PlacePath so disjoint struct fields are allowed)
+        let total = all_accs.len();
+        for a in 0usize..total {
+            let ta = all_accs[a];
+            var b = a + 1usize;
+            while b < total {
+                let tb = all_accs[b];
+                if ta.group_id != tb.group_id && placesOverlap(ta.place, tb.place) {
+                    if ta.mode != MODE_IN || tb.mode != MODE_IN {
+                        diagError(diags, pool, tb.span,
+                                  "data race: variable cannot be mutated or moved concurrently across spawn tasks / scope body");
+                    }
+                }
+                b += 1usize;
+            }
+        }
+
+        // Borrow-check each spawn body & scope body
+        for i in 0..blk.list1.count {
+            let ch_id = ast.ints[cast!(usize)(blk.list1.start + i)];
+            let ch = ast.stmts[cast!(usize)(ch_id)];
+            if ch.kind == STMT_SPAWN {
+                let snap = snapshotMoved(bc);
+                let nvars = snap.len();
+                let saved_t = bc.terminated;
+                let saved_l = bc.loop_depth;
+                let saved_cd = bc.closure_depth;
+                let saved_floor = bc.outer_var_floor;
+                let saved_break = cloneBoolList(bc.loop_break_moved);
+                let saved_cont = cloneBoolList(bc.loop_cont_moved);
+                bc.terminated = false;
+                bc.loop_depth = 0;
+                bc.closure_depth = 0;
+                bc.outer_var_floor = bc.vars.len();
+                bc.loop_break_moved = List.new!(bool)();
+                bc.loop_cont_moved = List.new!(bool)();
+                borrowStmt(bc, tc, ast, pool, diags, ch.a);
+                bc.terminated = saved_t;
+                bc.loop_depth = saved_l;
+                bc.closure_depth = saved_cd;
+                bc.outer_var_floor = saved_floor;
+                bc.loop_break_moved = saved_break;
+                bc.loop_cont_moved = saved_cont;
+                for v in 0usize..nvars {
+                    if snap[v] {
+                        var vs = bc.vars[v];
+                        vs.moved = true;
+                        bc.vars[v] = vs;
+                    }
+                }
+                for c in 0..ch.list1.count {
+                    let cap = ast.captures[cast!(usize)(ch.list1.start + c)];
+                    if cap.mode == MODE_OWN {
+                        let cv = findVarIdx(bc, cap.var_sym);
+                        if cv >= 0 {
+                            var vs = bc.vars[cast!(usize)(cv)];
+                            vs.moved = true;
+                            bc.vars[cast!(usize)(cv)] = vs;
+                        }
+                    }
+                }
+            } else {
+                borrowStmt(bc, tc, ast, pool, diags, ch_id);
+            }
+        }
+        return;
+    }
+    if st.kind == STMT_UNSAFE {
+        borrowStmt(bc, tc, ast, pool, diags, st.a);
+    }
+}
+
+pub func borrowCheck(mg: in ModGraph, tc: inout TypeCtx, ast: inout AstStore,
+                     pool: inout StrPool, diags: inout DiagList) -> bool {
+    for mi in 0usize..mg.order.len() {
+        let mid = mg.order[mi];
+        let m = ast.mods[cast!(usize)(mid)];
+        if m.is_builtin_ns { continue; }
+        for di in 0..m.decls.count {
+            let did = ast.ints[cast!(usize)(m.decls.start + di)];
+            let d = ast.decls[cast!(usize)(did)];
+            if d.kind != DECL_FUNC || d.sym_id < 0 { continue; }
+            let sig = ast.fn_sigs[cast!(usize)(d.a)];
+
+            var bc = BorrowCtx {
+                vars: List.new!(VarState)(),
+                match_borrows: List.new!(MatchBorrow)(),
+                in_place_proj: false,
+                loop_depth: 0,
+                closure_depth: 0,
+                outer_var_floor: 0usize,
+                terminated: false,
+                loop_break_moved: List.new!(bool)(),
+                loop_cont_moved: List.new!(bool)(),
+            };
+            for p in 0..sig.params.count {
+                registerVar(bc, ast.params[cast!(usize)(sig.params.start + p)].sym_id);
+            }
+            borrowStmt(bc, tc, ast, pool, diags, d.b);
+        }
+    }
+    return diags.error_count == 0;
+}

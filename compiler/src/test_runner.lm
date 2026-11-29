@@ -1,0 +1,908 @@
+// Built-in test discovery, compilation, isolated execution, and deterministic runner (`lumen test`).
+
+import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strClone, strEq};
+import ast.{astStoreNew};
+import module.{ModMapping, Manifest, manifestEmpty, manifestLoad, modGraphNew, modGraphLoadTest, modGraphApplyMappings, isTestFilePath};
+import types.{tyCtxNew};
+import sema.{semaNew, semaCheck};
+import borrow.{borrowCheck};
+import ir.{irProgramNew, irBuildTest, irBuildBench};
+import codegen_c.{CodegenOpts, codegenEmitC11};
+import std.io;
+import std.fmt;
+import std.fs;
+import std.path;
+import std.os;
+import std.cmp;
+import std.cmp.{isGreater};
+import std.mem;
+import std.parse;
+import std.process;
+import std.process.{arg, env, run, output, success};
+import std.runtime;
+import std.time;
+
+pub struct TestCliOpts {
+    pub target_path: String,
+    pub filter: String,
+    pub deterministic: bool,
+    pub has_seed: bool,
+    pub seed: u64,
+    pub release: bool,
+    pub runtime_dir: String,
+    pub std_dir: String,
+    pub cc: String,
+    pub cflags: List!(String),
+    pub libs: List!(String),
+    pub libdirs: List!(String),
+    pub mod_maps: List!(ModMapping),
+}
+
+pub struct BenchCliOpts {
+    pub target_path: String,
+    pub filter: String,
+    pub benchtime_ms: u64,
+    pub count: usize,
+    pub format: String,
+    pub debug: bool,
+    pub runtime_dir: String,
+    pub std_dir: String,
+    pub cc: String,
+    pub cflags: List!(String),
+    pub libs: List!(String),
+    pub libdirs: List!(String),
+    pub mod_maps: List!(ModMapping),
+}
+
+struct TestJob {
+    qname: String,
+    bin_path: String,
+    idx: usize,
+    should_panic: bool,
+    deterministic: bool,
+    seed: u64,
+}
+
+struct TestOutcome {
+    job_idx: usize,
+    passed: bool,
+    exit_code: i32,
+    signal: i32,
+    stderr_text: String,
+    stdout_text: String,
+}
+
+func containsBytes(hay: in [u8], needle: in [u8]) -> bool {
+    if needle.len() == 0usize { return true; }
+    if needle.len() > hay.len() { return false; }
+    let lim = hay.len() - needle.len() + 1usize;
+    for i in 0usize..lim {
+        var ok = true;
+        for j in 0usize..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+func strContains(hay: in str, needle: in str) -> bool {
+    return containsBytes(hay.bytes(), needle.bytes());
+}
+
+func sortStrings(xs: inout List!(String)) {
+    let n = xs.len();
+    var i: usize = 1usize;
+    while i < n {
+        var j = i;
+        while j > 0usize {
+            var a = String.new();
+            var b = String.new();
+            xs.withRef(j - 1usize, func(s: in String) { a = s.clone(); });
+            xs.withRef(j, func(s: in String) { b = s.clone(); });
+            if cmp.ofStr(a, b).isGreater() {
+                xs.swap(j - 1usize, j);
+                j -= 1usize;
+            } else {
+                break;
+            }
+        }
+        i += 1usize;
+    }
+}
+
+func shouldSkipDir(name: in str) -> bool {
+    return strEq(name, ".git") || strEq(name, ".lumen") || strEq(name, "build");
+}
+
+func discoverTestFilesRec(dir: in str, out: inout List!(String)) {
+    match fs.readDir(dir) {
+        Err(_) => {}
+        Ok(entries) => {
+            for i in 0usize..entries.len() {
+                var name = String.new();
+                entries.withRef(i, func(s: in String) { name = s.clone(); });
+                let full = path.join(dir, name);
+                match fs.statNoFollow(full) {
+                    Ok(st) => {
+                        if st.is_dir && !st.is_symlink {
+                            if !shouldSkipDir(name) {
+                                discoverTestFilesRec(full, out);
+                            }
+                        } else if st.is_file && isTestFilePath(full) {
+                            out.push(full);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+func computeSiblingFile(test_file: in str) -> String {
+    // Strip "_test.lm" (8 bytes) and append ".lm"
+    let n = test_file.len();
+    if n <= 8usize { return String.new(); }
+    var cand = String.from(test_file[0usize..n - 8usize]);
+    cand.pushStr(".lm");
+    if fs.isFile(cand) {
+        return cand;
+    }
+    return String.new();
+}
+
+func bytesToLossyString(bs: in [u8]) -> String {
+    match String.fromUtf8(bs) {
+        Ok(s) => { return s; }
+        Err(_) => { return String.from("<non-utf8 output>"); }
+    }
+}
+
+func runSingleJob(job: in TestJob, job_idx: usize) -> TestOutcome {
+    var cmd = process.commandNew(job.bin_path);
+    cmd.arg("--run-idx");
+    let idx_s = fmt.u64Str(cast!(u64)(job.idx));
+    cmd.arg(idx_s);
+    cmd.env("LUMEN_TEST_RUNNER", "1");
+    if job.deterministic {
+        let seed_s = fmt.u64Str(job.seed);
+        cmd.env("LUMEN_DET_SEED", seed_s);
+    }
+    match cmd.output() {
+        Err(err_msg) => {
+            return TestOutcome {
+                job_idx: job_idx,
+                passed: false,
+                exit_code: -1,
+                signal: 0,
+                stderr_text: err_msg,
+                stdout_text: String.new(),
+            };
+        }
+        Ok(po) => {
+            let ok_raw = po.status.success();
+            var passed = ok_raw;
+            if job.should_panic { passed = !ok_raw; }
+            return TestOutcome {
+                job_idx: job_idx,
+                passed: passed,
+                exit_code: po.status.code,
+                signal: po.status.signal,
+                stderr_text: bytesToLossyString(po.stderr[0usize..po.stderr.len()]),
+                stdout_text: bytesToLossyString(po.stdout[0usize..po.stdout.len()]),
+            };
+        }
+    }
+}
+
+func workerLoop(wid: usize, nworkers: usize, total: usize, jobs: in List!(TestJob),
+                next_idx: in Atomic!(usize), results_mu: in Mutex!(List!(TestOutcome))) {
+    if wid >= nworkers { return; }
+    while true {
+        let idx = next_idx.fetchAdd(1usize);
+        if idx >= total { break; }
+        var slot: Option!(TestOutcome) = None;
+        jobs.withRef(idx, func(j: in TestJob) { slot = Some(runSingleJob(j, idx)); });
+        results_mu.lock(func(v: inout List!(TestOutcome)) {
+            let taken = mem.replace!(Option!(TestOutcome))(slot, None);
+            match taken {
+                Some(r) => { v.push(r); }
+                None => {}
+            }
+        });
+    }
+}
+
+func runJobsParallel(jobs: in List!(TestJob), max_workers: usize) -> List!(TestOutcome) {
+    let total = jobs.len();
+    var out = List.new!(TestOutcome)();
+    if total == 0usize { return out; }
+
+    if max_workers <= 1usize || total == 1usize {
+        for i in 0usize..total {
+            var res = TestOutcome {
+                job_idx: i, passed: false, exit_code: -1, signal: 0,
+                stderr_text: String.new(), stdout_text: String.new(),
+            };
+            jobs.withRef(i, func(j: in TestJob) {
+                res = runSingleJob(j, i);
+            });
+            out.push(res);
+        }
+        return out;
+    }
+
+    var nworkers = max_workers;
+    if total < nworkers { nworkers = total; }
+
+    let next_idx = Atomic.new!(usize)(0usize);
+    let results_mu = Mutex.new!(List!(TestOutcome))(List.withCap!(TestOutcome)(total));
+
+    scope {
+        spawn { workerLoop(0usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(1usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(2usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(3usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(4usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(5usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(6usize, nworkers, total, jobs, next_idx, results_mu); }
+        spawn { workerLoop(7usize, nworkers, total, jobs, next_idx, results_mu); }
+    }
+
+    // Extract outcomes in original job order
+    var raw = List.new!(TestOutcome)();
+    results_mu.lock(func(v: inout List!(TestOutcome)) {
+        while v.len() > 0usize {
+            match v.pop() {
+                Some(item) => { raw.push(item); }
+                None => { break; }
+            }
+        }
+    });
+
+    for want in 0usize..total {
+        var found = false;
+        for i in 0usize..raw.len() {
+            var is_match = false;
+            raw.withRef(i, func(o: in TestOutcome) {
+                if o.job_idx == want { is_match = true; }
+            });
+            if is_match {
+                out.push(raw.swapRemove(i));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            out.push(TestOutcome {
+                job_idx: want, passed: false, exit_code: -1, signal: 0,
+                stderr_text: String.from("missing worker result"), stdout_text: String.new(),
+            });
+        }
+    }
+    return out;
+}
+
+func writeAllToTestFile(f: inout fs.File, data: in [u8]) -> bool {
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        match fs.write(f, data[pos..data.len()]) {
+            Ok(n) => {
+                if n == 0usize { return false; }
+                pos += n;
+            }
+            Err(_) => { return false; }
+        }
+    }
+    return true;
+}
+
+pub func runTestCommand(opts: in TestCliOpts) -> i32 {
+    var test_files = List.new!(String)();
+    if fs.isFile(opts.target_path) {
+        if !isTestFilePath(opts.target_path) {
+            io.eprintf("error: test target '%s' must end in '_test.lm'\n", opts.target_path);
+            return 1;
+        }
+        test_files.push(opts.target_path.clone());
+    } else if fs.isDir(opts.target_path) {
+        discoverTestFilesRec(opts.target_path, test_files);
+        sortStrings(test_files);
+    } else {
+        io.eprintf("error: test path '%s' does not exist\n", opts.target_path);
+        return 1;
+    }
+
+    if test_files.len() == 0usize {
+        io.printf("No *_test.lm files found in '%s'\n", opts.target_path);
+        return 0;
+    }
+
+    var seed = opts.seed;
+    if opts.deterministic && !opts.has_seed {
+        seed = time.now().ticks_ns ^ cast!(u64)(os.pid());
+        if seed == 0u64 { seed = 1u64; }
+    }
+
+    var jobs = List.new!(TestJob)();
+    var temp_bin_files = List.new!(fs.TempFile)();
+    var skipped: usize = 0usize;
+    var compile_errors: usize = 0usize;
+
+    let inc_flag = fmt.sprintf("-I%s", opts.runtime_dir);
+
+    for fi in 0usize..test_files.len() {
+        var tf = String.new();
+        test_files.withRef(fi, func(s: in String) { tf = s.clone(); });
+        let sibling = computeSiblingFile(tf);
+        let stem = path.fileStem(tf);
+
+        var mf = manifestEmpty();
+        match manifestLoad(tf) {
+            Ok(loaded_mf) => { mf = loaded_mf; }
+            Err(msg) => {
+                io.eprintf("error: %s\n", msg);
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+
+        var pool = strPoolNew();
+        var sm = srcMgrNew();
+        var diags = diagListNew();
+        var ast = astStoreNew();
+        var mg = modGraphNew();
+        mg.std_dir = opts.std_dir.clone();
+        modGraphApplyMappings(mg, mf.modules);
+        modGraphApplyMappings(mg, opts.mod_maps);
+        var tc = tyCtxNew();
+        var sema = semaNew(tc, pool);
+        var ir = irProgramNew();
+
+        if !modGraphLoadTest(mg, tf, sibling, ast, sm, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+        if !semaCheck(sema, mg, tc, ast, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+        if !borrowCheck(mg, tc, ast, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+
+        if sema.tests.len() == 0usize {
+            continue;
+        }
+
+        // Check if any non-skipped tests match the filter before compiling C
+        var matched_runnable: usize = 0usize;
+        for ti in 0usize..sema.tests.len() {
+            let te = sema.tests[ti];
+            let tname = strClone(pool, te.name_id);
+            let qname = fmt.sprintf("%s::%s", stem, tname);
+            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+                continue;
+            }
+            if te.skip_reason >= 0 {
+                let reason = strClone(pool, te.skip_reason);
+                io.printf("  SKIP %s (%s)\n", qname, reason);
+                skipped += 1usize;
+            } else {
+                matched_runnable += 1usize;
+            }
+        }
+        if matched_runnable == 0usize {
+            continue;
+        }
+
+        let _ = irBuildTest(ir, mg, sema, tc, ast, pool);
+
+        var c_out = String.withCap(65536usize);
+        let cg_opts = CodegenOpts {
+            release: opts.release,
+            emit_line_directives: !opts.release,
+            test_mode: true,
+            bench_mode: false,
+        };
+        let _ = codegenEmitC11(ir, sema, tc, ast, sm, pool, cg_opts, c_out);
+
+        var c_tf_opt: Option!(fs.TempFile) = None;
+        var c_file = String.new();
+        match fs.tempFileCreate("/tmp/lumen_test_c_") {
+            Ok(tf_c) => {
+                var t = tf_c;
+                if !writeAllToTestFile(t.file, c_out.bytes()) {
+                    io.eprintf("error: failed to write generated C11 file '%s'\n", t.path_str);
+                    compile_errors += 1usize;
+                    continue;
+                }
+                let _ = fs.close(t.file);
+                c_file = t.path_str.clone();
+                c_tf_opt = Some(t);
+            }
+            Err(_) => {
+                io.eprintf("error: failed to create temporary C11 file\n");
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+        var bin_tf_opt: Option!(fs.TempFile) = None;
+        var bin_path = String.new();
+        match fs.tempFileCreate("/tmp/lumen_test_bin_") {
+            Ok(tf_b) => {
+                var t = tf_b;
+                let _ = fs.close(t.file);
+                bin_path = t.path_str.clone();
+                bin_tf_opt = Some(t);
+            }
+            Err(_) => {
+                io.eprintf("error: failed to create temporary test executable path\n");
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+
+        var cc_bin = String.from(opts.cc);
+        if cc_bin.len() == 0usize && mf.cc.len() > 0usize {
+            cc_bin = String.from(mf.cc);
+        }
+        if cc_bin.len() == 0usize {
+            match os.getenv("CC") {
+                Some(env_cc) => {
+                    if env_cc.len() > 0usize { cc_bin = env_cc; }
+                    else { cc_bin = String.from("cc"); }
+                }
+                None => { cc_bin = String.from("cc"); }
+            }
+        }
+
+        var cc_cmd = process.commandNew(cc_bin);
+        cc_cmd.arg("-std=c11");
+        cc_cmd.arg("-fno-strict-aliasing");
+        if opts.release {
+            cc_cmd.arg("-O2");
+        } else {
+            cc_cmd.arg("-O0");
+            cc_cmd.arg("-g");
+        }
+        if opts.deterministic {
+            cc_cmd.arg("-DLUMEN_DETERMINISTIC");
+        }
+        cc_cmd.arg(inc_flag);
+        for k in 0usize..mf.cflags.len() {
+            mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+        }
+        for k in 0usize..opts.cflags.len() {
+            opts.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+        }
+        cc_cmd.arg("-x");
+        cc_cmd.arg("c");
+        cc_cmd.arg(c_file);
+        cc_cmd.arg("-o");
+        cc_cmd.arg(bin_path);
+        for k in 0usize..mf.libdirs.len() {
+            mf.libdirs.withRef(k, func(ld: in String) {
+                let fl = fmt.sprintf("-L%s", ld);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..opts.libdirs.len() {
+            opts.libdirs.withRef(k, func(ld: in String) {
+                let fl = fmt.sprintf("-L%s", ld);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..mf.libs.len() {
+            mf.libs.withRef(k, func(lb: in String) {
+                let fl = fmt.sprintf("-l%s", lb);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..opts.libs.len() {
+            opts.libs.withRef(k, func(lb: in String) {
+                let fl = fmt.sprintf("-l%s", lb);
+                cc_cmd.arg(fl);
+            });
+        }
+        cc_cmd.arg("-lpthread");
+        cc_cmd.arg("-lm");
+
+        var cc_rc = 1;
+        match cc_cmd.run() {
+            Ok(st) => { cc_rc = st.code; }
+            Err(_) => { cc_rc = 1; }
+        }
+        dispose(c_tf_opt);
+        if cc_rc != 0 {
+            io.eprintf("error: C compiler failed for test file '%s' (exit code %d)\n", tf, cc_rc);
+            dispose(bin_tf_opt);
+            compile_errors += 1usize;
+            continue;
+        }
+
+        match bin_tf_opt {
+            Some(bt) => { temp_bin_files.push(bt); }
+            None => {}
+        }
+        for ti in 0usize..sema.tests.len() {
+            let te = sema.tests[ti];
+            let tname = strClone(pool, te.name_id);
+            let qname = fmt.sprintf("%s::%s", stem, tname);
+            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+                continue;
+            }
+            if te.skip_reason >= 0 { continue; }
+            jobs.push(TestJob {
+                qname: qname,
+                bin_path: bin_path.clone(),
+                idx: ti,
+                should_panic: te.should_panic,
+                deterministic: opts.deterministic,
+                seed: seed,
+            });
+        }
+    }
+
+    var workers = runtime.cpuCount();
+    if opts.deterministic || workers == 0usize { workers = 1usize; }
+
+    let outcomes = runJobsParallel(jobs, workers);
+    var passed: usize = 0usize;
+    var failed: usize = 0usize;
+
+    for i in 0usize..outcomes.len() {
+        var qname = String.new();
+        var should_p = false;
+        var det = false;
+        var jseed: u64 = 0u64;
+        jobs.withRef(i, func(j: in TestJob) {
+            qname = j.qname.clone();
+            should_p = j.should_panic;
+            det = j.deterministic;
+            jseed = j.seed;
+        });
+
+        outcomes.withRef(i, func(o: in TestOutcome) {
+            if o.passed {
+                io.printf("  PASS %s\n", qname);
+                passed += 1usize;
+            } else {
+                io.eprintf("  FAIL %s", qname);
+                if should_p {
+                    io.eprintf(" (expected panic/trap, but exited cleanly)\n");
+                } else if o.signal != 0 {
+                    io.eprintf(" (signal %d)\n", o.signal);
+                } else {
+                    io.eprintf(" (exit code %d)\n", o.exit_code);
+                }
+                if o.stderr_text.len() > 0usize {
+                    io.eprintf("%s", o.stderr_text);
+                }
+                if o.stdout_text.len() > 0usize {
+                    io.eprintf("%s", o.stdout_text);
+                }
+                if det {
+                    io.eprintf("    replay: lumen test --deterministic --seed %u --filter %s\n", jseed, qname);
+                }
+                failed += 1usize;
+            }
+        });
+    }
+
+    temp_bin_files.clear();
+
+    if opts.deterministic {
+        io.printf("=== Lumen Test Suite (deterministic, seed=%u): %u passed, %u failed, %u skipped ===\n",
+                  seed, passed, failed, skipped);
+    } else {
+        io.printf("=== Lumen Test Suite: %u passed, %u failed, %u skipped ===\n",
+                  passed, failed, skipped);
+    }
+    if failed > 0usize || compile_errors > 0usize {
+        return 1;
+    }
+    return 0;
+}
+
+pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
+    var test_files = List.new!(String)();
+    if fs.isFile(opts.target_path) {
+        if !isTestFilePath(opts.target_path) {
+            io.eprintf("error: benchmark target '%s' must end in '_test.lm'\n", opts.target_path);
+            return 1;
+        }
+        test_files.push(opts.target_path.clone());
+    } else if fs.isDir(opts.target_path) {
+        discoverTestFilesRec(opts.target_path, test_files);
+        sortStrings(test_files);
+    } else {
+        io.eprintf("error: benchmark path '%s' does not exist\n", opts.target_path);
+        return 1;
+    }
+
+    if test_files.len() == 0usize {
+        io.printf("No *_test.lm files found in '%s'\n", opts.target_path);
+        return 0;
+    }
+
+    let is_go_fmt = strEq(opts.format, "go");
+    if is_go_fmt {
+        var cpus = runtime.cpuCount();
+        if cpus == 0usize { cpus = 1usize; }
+        io.printf("os: %s\narch: %s\ncpu: %u\n", runtime.osName(), runtime.archName(), cpus);
+    }
+
+    var ran: usize = 0usize;
+    var failed: usize = 0usize;
+    var skipped: usize = 0usize;
+    var compile_errors: usize = 0usize;
+
+    let inc_flag = fmt.sprintf("-I%s", opts.runtime_dir);
+    let release = !opts.debug;
+    let time_ms_s = fmt.u64Str(opts.benchtime_ms);
+    let count_s = fmt.u64Str(cast!(u64)(opts.count));
+
+    for fi in 0usize..test_files.len() {
+        var tf = String.new();
+        test_files.withRef(fi, func(s: in String) { tf = s.clone(); });
+        let sibling = computeSiblingFile(tf);
+        let stem = path.fileStem(tf);
+
+        var mf = manifestEmpty();
+        match manifestLoad(tf) {
+            Ok(loaded_mf) => { mf = loaded_mf; }
+            Err(msg) => {
+                io.eprintf("error: %s\n", msg);
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+
+        var pool = strPoolNew();
+        var sm = srcMgrNew();
+        var diags = diagListNew();
+        var ast = astStoreNew();
+        var mg = modGraphNew();
+        mg.std_dir = opts.std_dir.clone();
+        modGraphApplyMappings(mg, mf.modules);
+        modGraphApplyMappings(mg, opts.mod_maps);
+        var tc = tyCtxNew();
+        var sema = semaNew(tc, pool);
+        var ir = irProgramNew();
+
+        if !modGraphLoadTest(mg, tf, sibling, ast, sm, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+        if !semaCheck(sema, mg, tc, ast, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+        if !borrowCheck(mg, tc, ast, pool, diags) {
+            diagPrintAll(diags, sm, pool);
+            compile_errors += 1usize;
+            continue;
+        }
+
+        if sema.benchmarks.len() == 0usize {
+            continue;
+        }
+
+        var matched_runnable: usize = 0usize;
+        for bi in 0usize..sema.benchmarks.len() {
+            let be = sema.benchmarks[bi];
+            let bname = strClone(pool, be.name_id);
+            let qname = fmt.sprintf("%s::%s", stem, bname);
+            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+                continue;
+            }
+            if be.skip_reason >= 0 {
+                let reason = strClone(pool, be.skip_reason);
+                if !is_go_fmt {
+                    io.printf("  SKIP %s (%s)\n", qname, reason);
+                }
+                skipped += 1usize;
+            } else {
+                matched_runnable += 1usize;
+            }
+        }
+        if matched_runnable == 0usize {
+            continue;
+        }
+
+        let _ = irBuildBench(ir, mg, sema, tc, ast, pool);
+
+        var c_out = String.withCap(65536usize);
+        let cg_opts = CodegenOpts {
+            release: release,
+            emit_line_directives: !release,
+            test_mode: false,
+            bench_mode: true,
+        };
+        let _ = codegenEmitC11(ir, sema, tc, ast, sm, pool, cg_opts, c_out);
+
+        var c_tf_opt: Option!(fs.TempFile) = None;
+        var c_file = String.new();
+        match fs.tempFileCreate("/tmp/lumen_bench_c_") {
+            Ok(tf_c) => {
+                var t = tf_c;
+                if !writeAllToTestFile(t.file, c_out.bytes()) {
+                    io.eprintf("error: failed to write generated C11 file '%s'\n", t.path_str);
+                    compile_errors += 1usize;
+                    continue;
+                }
+                let _ = fs.close(t.file);
+                c_file = t.path_str.clone();
+                c_tf_opt = Some(t);
+            }
+            Err(_) => {
+                io.eprintf("error: failed to create temporary C11 file\n");
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+        var bin_tf_opt: Option!(fs.TempFile) = None;
+        var bin_path = String.new();
+        match fs.tempFileCreate("/tmp/lumen_bench_bin_") {
+            Ok(tf_b) => {
+                var t = tf_b;
+                let _ = fs.close(t.file);
+                bin_path = t.path_str.clone();
+                bin_tf_opt = Some(t);
+            }
+            Err(_) => {
+                io.eprintf("error: failed to create temporary benchmark executable path\n");
+                dispose(c_tf_opt);
+                compile_errors += 1usize;
+                continue;
+            }
+        }
+
+        var cc_bin = String.from(opts.cc);
+        if cc_bin.len() == 0usize && mf.cc.len() > 0usize {
+            cc_bin = String.from(mf.cc);
+        }
+        if cc_bin.len() == 0usize {
+            match os.getenv("CC") {
+                Some(env_cc) => {
+                    if env_cc.len() > 0usize { cc_bin = env_cc; }
+                    else { cc_bin = String.from("cc"); }
+                }
+                None => { cc_bin = String.from("cc"); }
+            }
+        }
+
+        var cc_cmd = process.commandNew(cc_bin);
+        cc_cmd.arg("-std=c11");
+        cc_cmd.arg("-fno-strict-aliasing");
+        if release {
+            cc_cmd.arg("-O2");
+        } else {
+            cc_cmd.arg("-O0");
+            cc_cmd.arg("-g");
+        }
+        cc_cmd.arg(inc_flag);
+        for k in 0usize..mf.cflags.len() {
+            mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+        }
+        for k in 0usize..opts.cflags.len() {
+            opts.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+        }
+        cc_cmd.arg("-x");
+        cc_cmd.arg("c");
+        cc_cmd.arg(c_file);
+        cc_cmd.arg("-o");
+        cc_cmd.arg(bin_path);
+        for k in 0usize..mf.libdirs.len() {
+            mf.libdirs.withRef(k, func(ld: in String) {
+                let fl = fmt.sprintf("-L%s", ld);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..opts.libdirs.len() {
+            opts.libdirs.withRef(k, func(ld: in String) {
+                let fl = fmt.sprintf("-L%s", ld);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..mf.libs.len() {
+            mf.libs.withRef(k, func(lb: in String) {
+                let fl = fmt.sprintf("-l%s", lb);
+                cc_cmd.arg(fl);
+            });
+        }
+        for k in 0usize..opts.libs.len() {
+            opts.libs.withRef(k, func(lb: in String) {
+                let fl = fmt.sprintf("-l%s", lb);
+                cc_cmd.arg(fl);
+            });
+        }
+        cc_cmd.arg("-lpthread");
+        cc_cmd.arg("-lm");
+
+        var cc_rc = 1;
+        match cc_cmd.run() {
+            Ok(st) => { cc_rc = st.code; }
+            Err(_) => { cc_rc = 1; }
+        }
+        dispose(c_tf_opt);
+        if cc_rc != 0 {
+            io.eprintf("error: C compiler failed for benchmark file '%s' (exit code %d)\n", tf, cc_rc);
+            dispose(bin_tf_opt);
+            compile_errors += 1usize;
+            continue;
+        }
+
+        // Execute benchmarks serially (1 worker) for clean timing without cross-core contention
+        for bi in 0usize..sema.benchmarks.len() {
+            let be = sema.benchmarks[bi];
+            let bname = strClone(pool, be.name_id);
+            let qname = fmt.sprintf("%s::%s", stem, bname);
+            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+                continue;
+            }
+            if be.skip_reason >= 0 { continue; }
+
+            var cmd = process.commandNew(bin_path);
+            cmd.arg("--run-bench-idx");
+            let idx_s = fmt.u64Str(cast!(u64)(bi));
+            cmd.arg(idx_s);
+            cmd.env("LUMEN_BENCH_RUNNER", "1");
+            cmd.env("LUMEN_BENCH_TIME_MS", time_ms_s);
+            cmd.env("LUMEN_BENCH_COUNT", count_s);
+            cmd.env("LUMEN_BENCH_FORMAT", opts.format);
+            cmd.env("LUMEN_BENCH_PREFIX", qname);
+
+            match cmd.output() {
+                Err(err_msg) => {
+                    io.eprintf("  FAIL %s (%s)\n", qname, err_msg);
+                    failed += 1usize;
+                }
+                Ok(po) => {
+                    let stdout_text = bytesToLossyString(po.stdout[0usize..po.stdout.len()]);
+                    let stderr_text = bytesToLossyString(po.stderr[0usize..po.stderr.len()]);
+                    if po.status.success() {
+                        if stdout_text.len() > 0usize {
+                            io.printf("%s", stdout_text);
+                        } else if !is_go_fmt {
+                            io.printf("  BENCH %s (no measurements reported)\n", qname);
+                        }
+                        ran += 1usize;
+                    } else {
+                        io.eprintf("  FAIL %s", qname);
+                        if po.status.signal != 0 {
+                            io.eprintf(" (signal %d)\n", po.status.signal);
+                        } else {
+                            io.eprintf(" (exit code %d)\n", po.status.code);
+                        }
+                        if stderr_text.len() > 0usize {
+                            io.eprintf("%s", stderr_text);
+                        }
+                        if stdout_text.len() > 0usize {
+                            io.eprintf("%s", stdout_text);
+                        }
+                        failed += 1usize;
+                    }
+                }
+            }
+        }
+        dispose(bin_tf_opt);
+    }
+
+    if !is_go_fmt {
+        io.printf("=== Lumen Benchmark Suite: %u ran, %u failed, %u skipped ===\n",
+                  ran, failed, skipped);
+    }
+    if failed > 0usize || compile_errors > 0usize {
+        return 1;
+    }
+    return 0;
+}

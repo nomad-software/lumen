@@ -1,0 +1,218 @@
+// Zero-allocation primitive parsing from in str (freestanding *Into, hosted unquote).
+
+import std.utf8;
+
+// Errors returned by primitive string parsing and unquoting functions.
+pub enum Error {
+    // Input string was empty.
+    Empty,
+    // Input did not conform to the expected grammar or escape syntax.
+    InvalidSyntax,
+    // Parsed numeric value fell outside the target integer type's representable range.
+    Overflow,
+    // Caller-supplied destination buffer was too small to hold the unquoted output.
+    BufferTooSmall,
+}
+
+extern "C" {
+    func lm_rt_parse_f64(s: in [u8], out: inout f64) -> bool;
+}
+
+func bytesToU64(bs: in [u8]) -> Result!(u64, Error) {
+    if bs.len() == 0usize { return Err(Error.Empty); }
+    var acc: u64 = 0u64;
+    let max_div10: u64 = 1844674407370955161u64;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b < 48u8 || b > 57u8 { return Err(Error.InvalidSyntax); }
+        let d = cast!(u64)(b - 48u8);
+        if acc > max_div10 || (acc == max_div10 && d > 5u64) {
+            return Err(Error.Overflow);
+        }
+        acc = acc * 10u64 + d;
+    }
+    return Ok(acc);
+}
+
+// Parses a base-10 unsigned 64-bit integer from `s` with no sign or surrounding whitespace.
+// Returns `Err(Error.Empty)`, `Err(Error.InvalidSyntax)`, or `Err(Error.Overflow)`.
+pub func toU64(s: in str) -> Result!(u64, Error) {
+    return bytesToU64(s.bytes());
+}
+
+func bytesToI64(bs: in [u8]) -> Result!(i64, Error) {
+    if bs.len() == 0usize { return Err(Error.Empty); }
+    var neg = false;
+    var start: usize = 0usize;
+    if bs[0usize] == 45u8 {
+        neg = true;
+        start = 1usize;
+    } else if bs[0usize] == 43u8 {
+        start = 1usize;
+    }
+    if start >= bs.len() { return Err(Error.InvalidSyntax); }
+    let mag_res = bytesToU64(bs[start..bs.len()]);
+    match mag_res {
+        Err(e) => { return Err(e); }
+        Ok(mag) => {
+            if neg {
+                if mag > 9223372036854775808u64 { return Err(Error.Overflow); }
+                if mag == 9223372036854775808u64 {
+                    return Ok(-9223372036854775807i64 - 1i64);
+                }
+                return Ok(-cast!(i64)(mag));
+            } else {
+                if mag > 9223372036854775807u64 { return Err(Error.Overflow); }
+                return Ok(cast!(i64)(mag));
+            }
+        }
+    }
+}
+
+// Parses a base-10 signed 64-bit integer from `s` with an optional leading `'+'` or `'-'`.
+// Returns `Err(Error.Empty)`, `Err(Error.InvalidSyntax)`, or `Err(Error.Overflow)`.
+pub func toI64(s: in str) -> Result!(i64, Error) {
+    return bytesToI64(s.bytes());
+}
+
+// Parses a base-10 unsigned 32-bit integer from `s` with no sign or surrounding whitespace.
+// Returns `Err(Error.Empty)`, `Err(Error.InvalidSyntax)`, or `Err(Error.Overflow)`.
+pub func toU32(s: in str) -> Result!(u32, Error) {
+    let v = toU64(s)?;
+    if v > 4294967295u64 { return Err(Error.Overflow); }
+    return Ok(cast!(u32)(v));
+}
+
+// Parses a base-10 signed 32-bit integer from `s` with an optional leading `'+'` or `'-'`.
+// Returns `Err(Error.Empty)`, `Err(Error.InvalidSyntax)`, or `Err(Error.Overflow)`.
+pub func toI32(s: in str) -> Result!(i32, Error) {
+    let v = toI64(s)?;
+    if v < -2147483648i64 || v > 2147483647i64 { return Err(Error.Overflow); }
+    return Ok(cast!(i32)(v));
+}
+
+// Parses an IEEE-754 double-precision floating-point number from `s`.
+// Returns `Err(Error.Empty)` if `s` is empty, or `Err(Error.InvalidSyntax)` if parsing fails.
+pub func toF64(s: in str) -> Result!(f64, Error) {
+    if s.len() == 0usize { return Err(Error.Empty); }
+    var out: f64 = 0.0;
+    if !unsafe(lm_rt_parse_f64(s.bytes(), out)) {
+        return Err(Error.InvalidSyntax);
+    }
+    return Ok(out);
+}
+
+// Parses an IEEE-754 single-precision floating-point number from `s`.
+// Returns `Err(Error.Empty)` if `s` is empty, or `Err(Error.InvalidSyntax)` if parsing fails.
+pub func toF32(s: in str) -> Result!(f32, Error) {
+    let v = toF64(s)?;
+    return Ok(cast!(f32)(v));
+}
+
+// Parses a boolean literal (`"true"` or `"false"`) from `s`.
+// Returns `Err(Error.Empty)` if `s` is empty, or `Err(Error.InvalidSyntax)` otherwise.
+pub func toBool(s: in str) -> Result!(bool, Error) {
+    if s == "true" { return Ok(true); }
+    if s == "false" { return Ok(false); }
+    if s.len() == 0usize { return Err(Error.Empty); }
+    return Err(Error.InvalidSyntax);
+}
+
+func hexVal(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return cast!(i32)(b - 48u8); }
+    if b >= 65u8 && b <= 70u8 { return cast!(i32)(10u8 + (b - 65u8)); }
+    if b >= 97u8 && b <= 102u8 { return cast!(i32)(10u8 + (b - 97u8)); }
+    return -1;
+}
+
+func unquoteBytesInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if bs.len() < 2usize || bs[0usize] != 34u8 || bs[bs.len() - 1usize] != 34u8 {
+        return Err(Error.InvalidSyntax);
+    }
+    var i: usize = 1usize;
+    let end = bs.len() - 1usize;
+    var out_n: usize = 0usize;
+    while i < end {
+        let b = bs[i];
+        if b == 92u8 {
+            i += 1usize;
+            if i >= end { return Err(Error.InvalidSyntax); }
+            let esc = bs[i];
+            i += 1usize;
+            var wb: u8 = 0u8;
+            if esc == 110u8 { wb = 10u8; }
+            else if esc == 114u8 { wb = 13u8; }
+            else if esc == 116u8 { wb = 9u8; }
+            else if esc == 92u8 { wb = 92u8; }
+            else if esc == 34u8 { wb = 34u8; }
+            else if esc == 39u8 { wb = 39u8; }
+            else if esc == 48u8 { wb = 0u8; }
+            else if esc == 120u8 {
+                if i + 2usize > end { return Err(Error.InvalidSyntax); }
+                let h1 = hexVal(bs[i]);
+                let h2 = hexVal(bs[i + 1usize]);
+                if h1 < 0 || h2 < 0 { return Err(Error.InvalidSyntax); }
+                wb = cast!(u8)((h1 << 4) | h2);
+                i += 2usize;
+            } else if esc == 117u8 {
+                if i >= end || bs[i] != 123u8 { return Err(Error.InvalidSyntax); }
+                i += 1usize;
+                var cp: u32 = 0u32;
+                var digits = 0;
+                while i < end && bs[i] != 125u8 {
+                    let hv = hexVal(bs[i]);
+                    if hv < 0 || digits >= 6 { return Err(Error.InvalidSyntax); }
+                    cp = (cp << 4u32) | cast!(u32)(hv);
+                    digits += 1;
+                    i += 1usize;
+                }
+                if i >= end || bs[i] != 125u8 || digits == 0 { return Err(Error.InvalidSyntax); }
+                i += 1usize;
+                match char.fromU32(cp) {
+                    Some(c) => {
+                        var tmp: [4]u8 = [0u8; 4];
+                        let enc = utf8.encodeChar(c, tmp);
+                        if out_n + enc > dst.len() { return Err(Error.BufferTooSmall); }
+                        for k in 0usize..enc {
+                            dst[out_n + k] = tmp[k];
+                        }
+                        out_n += enc;
+                    }
+                    None => { return Err(Error.InvalidSyntax); }
+                }
+                continue;
+            } else {
+                return Err(Error.InvalidSyntax);
+            }
+            if out_n >= dst.len() { return Err(Error.BufferTooSmall); }
+            dst[out_n] = wb;
+            out_n += 1usize;
+        } else {
+            if out_n >= dst.len() { return Err(Error.BufferTooSmall); }
+            dst[out_n] = b;
+            out_n += 1usize;
+            i += 1usize;
+        }
+    }
+    return Ok(out_n);
+}
+
+// Unquotes a double-quoted string literal `s` into raw bytes in `dst`, returning the byte count written.
+// Supports `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, and `\u{H..H}` escapes.
+// Returns `Err(Error.InvalidSyntax)` on malformed quotes/escapes or `Err(Error.BufferTooSmall)` if `dst` is too small.
+pub func unquoteInto(s: in str, dst: inout [u8]) -> Result!(usize, Error) {
+    return unquoteBytesInto(s.bytes(), dst);
+}
+
+// Unquotes a double-quoted string literal `s` into an owned UTF-8 `String`.
+// Returns `Err(Error.InvalidSyntax)` if quotes/escapes are malformed or if the resulting bytes are not valid UTF-8.
+pub func unquote(s: in str) -> Result!(String, Error) {
+    var buf = List.withCap!(u8)(s.len());
+    for _ in 0usize..s.len() { buf.push(0u8); }
+    let n = unquoteInto(s, buf)?;
+    let slice_s = String.fromUtf8(buf[0usize..n]);
+    match slice_s {
+        Ok(st) => { return Ok(st); }
+        Err(_) => { return Err(Error.InvalidSyntax); }
+    }
+}

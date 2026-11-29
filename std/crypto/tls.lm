@@ -1,0 +1,206 @@
+// TLS 1.3 (RFC 8446) record framing, key schedule primitives, and AEAD RecordProtector.
+
+import std.crypto.sha256;
+import std.crypto.hkdf;
+import std.crypto.chacha20poly1305;
+import std.crypto.aesgcm;
+
+// TLS record content type for ChangeCipherSpec (20).
+pub const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20u8;
+// TLS record content type for Alert messages (21).
+pub const CONTENT_ALERT: u8 = 21u8;
+// TLS record content type for Handshake messages (22).
+pub const CONTENT_HANDSHAKE: u8 = 22u8;
+// TLS record content type for Application Data and TLS 1.3 encrypted records (23).
+pub const CONTENT_APP_DATA: u8 = 23u8;
+
+// TLS 1.2 legacy record protocol version (`0x0303`) used on the wire by TLS 1.3 records.
+pub const LEGACY_VERSION: u16 = 0x0303u16;
+
+// Supported TLS 1.3 AEAD cipher suites.
+pub enum CipherSuite {
+    // TLS_AES_128_GCM_SHA256 (0x1301): 16-byte AES-128-GCM key with SHA-256 HKDF.
+    TlsAes128GcmSha256,
+    // TLS_CHACHA20_POLY1305_SHA256 (0x1303): 32-byte ChaCha20-Poly1305 key with SHA-256 HKDF.
+    TlsChaCha20Poly1305Sha256,
+}
+
+// Errors returned by TLS record framing and AEAD protection functions.
+pub enum Error {
+    // Record framing was truncated, oversized on decode, or inner plaintext lacked a non-zero content type.
+    InvalidRecord,
+    // Record payload exceeded the TLS 1.3 maximum encrypted record length (16640 bytes).
+    PayloadTooLarge,
+    // Underlying AEAD encryption primitive reported an error.
+    CryptoError,
+    // AEAD authentication or decryption failed (corrupted ciphertext, tag, AAD, or sequence mismatch).
+    DecryptFailed,
+}
+
+// A framed TLS record consisting of header metadata and payload bytes.
+pub struct Record {
+    // Outer TLS record content type (e.g., `CONTENT_APP_DATA`).
+    pub content_type: u8,
+    // Two-byte legacy protocol version field (typically `LEGACY_VERSION`, `0x0303`).
+    pub legacy_version: u16,
+    // Record fragment payload bytes (at most 16640 bytes).
+    pub payload: List!(u8),
+}
+
+// Serializes `rec` into its 5-byte TLS record header followed by `rec.payload`.
+// Returns `Err(Error.PayloadTooLarge)` if `rec.payload.len() > 16640`.
+pub func encodeRecord(rec: in Record) -> Result!(List!(u8), Error) {
+    if rec.payload.len() > 16640usize { return Err(Error.PayloadTooLarge); }
+    var out = List.withCap!(u8)(5usize + rec.payload.len());
+    out.push(rec.content_type);
+    out.push(cast!(u8)(rec.legacy_version >> 8u16));
+    out.push(cast!(u8)(rec.legacy_version & 0xFFu16));
+    let n = cast!(u16)(rec.payload.len());
+    out.push(cast!(u8)(n >> 8u16));
+    out.push(cast!(u8)(n & 0xFFu16));
+    for i in 0usize..rec.payload.len() { out.push(rec.payload[i]); }
+    return Ok(out);
+}
+
+// Parses a single TLS record from the start of `src`, returning the decoded `Record` and total bytes consumed.
+// Returns `Err(Error.InvalidRecord)` if `src` has fewer than 5 bytes, the declared length exceeds 16640, or `src` is truncated.
+pub func decodeRecord(src: in [u8]) -> Result!((Record, usize), Error) {
+    if src.len() < 5usize { return Err(Error.InvalidRecord); }
+    let ct = src[0usize];
+    let ver = (cast!(u16)(src[1usize]) << 8u16) | cast!(u16)(src[2usize]);
+    let n = cast!(usize)((cast!(u16)(src[3usize]) << 8u16) | cast!(u16)(src[4usize]));
+    if n > 16640usize || 5usize + n > src.len() { return Err(Error.InvalidRecord); }
+    var payload = List.withCap!(u8)(n);
+    for i in 0usize..n { payload.push(src[5usize + i]); }
+    return Ok((Record { content_type: ct, legacy_version: ver, payload: payload }, 5usize + n));
+}
+
+// Computes RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, dst.len())` with the `"tls13 "` prefix using HKDF-SHA256.
+// Returns `false` if `dst.len()` exceeds the HKDF-SHA256 maximum output length (8160 bytes).
+pub func hkdfExpandLabel(secret: in [u8], label: in str, context: in [u8], dst: inout [u8]) -> bool {
+    let full_label_len = 6usize + label.len(); // "tls13 " + label
+    var info = List.withCap!(u8)(2usize + 1usize + full_label_len + 1usize + context.len());
+    let l16 = cast!(u16)(dst.len());
+    info.push(cast!(u8)(l16 >> 8u16));
+    info.push(cast!(u8)(l16 & 0xFFu16));
+    info.push(cast!(u8)(full_label_len));
+    appendBytes(info, "tls13 ".bytes());
+    appendBytes(info, label.bytes());
+    info.push(cast!(u8)(context.len()));
+    appendBytes(info, context);
+    return hkdf.expand(secret, info, dst);
+}
+
+func appendBytes(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() { dst.push(bs[i]); }
+}
+
+// Computes RFC 8446 §7.1 `Derive-Secret(secret, label, messages)` by hashing `messages` with SHA-256 and expanding 32 bytes.
+pub func deriveSecret(secret: in [u8], label: in str, messages: in [u8]) -> [32]u8 {
+    let th = sha256.hash(messages);
+    var out: [32]u8 = [0u8; 32];
+    let _ = hkdfExpandLabel(secret, label, th, out);
+    return out;
+}
+
+// Stateful TLS 1.3 AEAD record protector holding the traffic key, base IV, and monotonic per-record sequence number.
+pub struct RecordProtector {
+    suite: CipherSuite,
+    key: List!(u8),
+    iv: [12]u8,
+    seq: u64,
+}
+
+// Derives the traffic key and 12-byte IV from `secret` via `hkdfExpandLabel` and initializes a `RecordProtector` at sequence 0.
+pub func fromTrafficSecret(suite: CipherSuite, secret: in [u8]) -> RecordProtector {
+    var klen: usize = 16usize;
+    match suite {
+        CipherSuite.TlsAes128GcmSha256 => { klen = 16usize; }
+        CipherSuite.TlsChaCha20Poly1305Sha256 => { klen = 32usize; }
+    }
+    var key = List.withCap!(u8)(klen);
+    for _ in 0usize..klen { key.push(0u8); }
+    var iv: [12]u8 = [0u8; 12];
+    let empty_ctx = List.new!(u8)();
+    let _ = hkdfExpandLabel(secret, "key", empty_ctx, key);
+    let _ = hkdfExpandLabel(secret, "iv", empty_ctx, iv);
+    return RecordProtector { suite: suite, key: key, iv: iv, seq: 0u64 };
+}
+
+func computeNonce(iv: [12]u8, seq: u64) -> [12]u8 {
+    var n = iv;
+    for i in 0usize..8usize {
+        let b = cast!(u8)((seq >> cast!(u64)((7usize - i) * 8usize)) & 0xFFu64);
+        n[4usize + i] = n[4usize + i] ^ b;
+    }
+    return n;
+}
+
+// Encrypts `plaintext` and appends `inner_type` into a TLS 1.3 `CONTENT_APP_DATA` record, incrementing the sequence number on success.
+// Returns `Err(Error.CryptoError)` if the underlying AEAD seal fails.
+pub func sealRecord(self: inout RecordProtector, inner_type: u8, plaintext: in [u8]) -> Result!(Record, Error) {
+    let inner_len = plaintext.len() + 1usize;
+    var inner = List.withCap!(u8)(inner_len);
+    for i in 0usize..plaintext.len() { inner.push(plaintext[i]); }
+    inner.push(inner_type);
+
+    let ct_len = inner_len + 16usize;
+    let aad: [5]u8 = [
+        CONTENT_APP_DATA,
+        0x03u8, 0x03u8,
+        cast!(u8)((ct_len >> 8usize) & 0xFFusize),
+        cast!(u8)(ct_len & 0xFFusize),
+    ];
+    let nonce = computeNonce(self.iv, self.seq);
+    var out = List.withCap!(u8)(ct_len);
+    for _ in 0usize..ct_len { out.push(0u8); }
+
+    var ok = false;
+    match self.suite {
+        CipherSuite.TlsAes128GcmSha256 => {
+            if aesgcm.sealInto(self.key, nonce, aad, inner, out).isOk() { ok = true; }
+        }
+        CipherSuite.TlsChaCha20Poly1305Sha256 => {
+            if chacha20poly1305.sealInto(self.key, nonce, aad, inner, out).isOk() { ok = true; }
+        }
+    }
+    if !ok { return Err(Error.CryptoError); }
+    self.seq += 1u64;
+    return Ok(Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: out });
+}
+
+// Authenticates and decrypts an encrypted TLS 1.3 record, stripping trailing zero padding to return `(inner_content_type, plaintext)`.
+// Increments the sequence number on successful AEAD decryption; returns `Err(Error.DecryptFailed)` on authentication failure or `Err(Error.InvalidRecord)` if the decrypted inner plaintext contains only zero bytes.
+pub func openRecord(self: inout RecordProtector, rec: in Record) -> Result!((u8, List!(u8)), Error) {
+    if rec.payload.len() < 17usize { return Err(Error.DecryptFailed); }
+    let aad: [5]u8 = [
+        rec.content_type,
+        cast!(u8)(rec.legacy_version >> 8u16),
+        cast!(u8)(rec.legacy_version & 0xFFu16),
+        cast!(u8)((rec.payload.len() >> 8usize) & 0xFFusize),
+        cast!(u8)(rec.payload.len() & 0xFFusize),
+    ];
+    let nonce = computeNonce(self.iv, self.seq);
+    let inner_len = rec.payload.len() - 16usize;
+    var plain = List.withCap!(u8)(inner_len);
+    for _ in 0usize..inner_len { plain.push(0u8); }
+
+    var ok = false;
+    match self.suite {
+        CipherSuite.TlsAes128GcmSha256 => {
+            if aesgcm.openInto(self.key, nonce, aad, rec.payload, plain).isOk() { ok = true; }
+        }
+        CipherSuite.TlsChaCha20Poly1305Sha256 => {
+            if chacha20poly1305.openInto(self.key, nonce, aad, rec.payload, plain).isOk() { ok = true; }
+        }
+    }
+    if !ok { return Err(Error.DecryptFailed); }
+    self.seq += 1u64;
+    // Strip trailing zero padding to locate inner content_type
+    var end = plain.len();
+    while end > 0usize && plain[end - 1usize] == 0u8 { end -= 1usize; }
+    if end == 0usize { return Err(Error.InvalidRecord); }
+    let inner_type = plain[end - 1usize];
+    plain.truncate(end - 1usize);
+    return Ok((inner_type, plain));
+}

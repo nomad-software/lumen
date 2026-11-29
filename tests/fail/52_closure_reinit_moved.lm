@@ -1,0 +1,10 @@
+// EXPECT_ERROR: moved
+func neverCalls(f: inout func()) {}
+func main() {
+    var s = String.from("hello");
+    dispose(s);
+    neverCalls(func() {
+        s = String.from("reinit");
+    });
+    let _ = s.len();
+}

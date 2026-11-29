@@ -1,0 +1,730 @@
+// Linear-time Thompson NFA / PikeVM regular expression engine (ReDoS-safe).
+// Supports literals, `.`, `^`/`$`, character classes `[...]` / `[^...]`, shorthands
+// (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`), quantifiers (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`
+// and lazy forms), alternation `|`, and capturing/non-capturing groups `(...)` / `(?:...)`.
+
+import std.ascii;
+
+// Errors returned when compiling an invalid regular expression pattern.
+pub enum Error {
+    // General syntax error with a human-readable message (e.g. trailing backslash or stray `)`).
+    SyntaxError(String),
+    // Pattern exceeds the maximum limit of 31 explicit capturing groups (32 including group 0).
+    TooManyGroups,
+    // Opening `(` has no matching closing `)`.
+    UnclosedGroup,
+    // Opening `[` has no matching closing `]`.
+    UnclosedClass,
+    // Quantifier is misplaced, malformed, reversed (`min > max`), or exceeds repetition limit (`128`).
+    InvalidQuantifier,
+}
+
+// Byte range `[start, end)` of a regex match within the searched input text.
+pub struct Match {
+    // Inclusive starting byte offset of the match.
+    pub start: usize,
+    // Exclusive ending byte offset of the match.
+    pub end: usize,
+}
+
+// Captured byte ranges from a regular expression match.
+// Group `0` holds the entire match; groups `1..groupCount()` correspond to `(...)` subexpressions.
+pub struct Captures {
+    starts: List!(isize),
+    ends: List!(isize),
+}
+
+// Returns the total number of capture slots, including group `0` for the full match.
+pub func groupCount(self: in Captures) -> usize {
+    return self.starts.len();
+}
+
+// Returns the matched byte span for capture group `i`, or `None` if `i` is out of bounds
+// or the group did not participate in the match.
+pub func group(self: in Captures, i: usize) -> Option!(Match) {
+    if i >= self.starts.len() { return None; }
+    let s = self.starts[i];
+    let e = self.ends[i];
+    if s < 0isize || e < 0isize { return None; }
+    return Some(Match { start: cast!(usize)(s), end: cast!(usize)(e) });
+}
+
+// Bytecode instructions for PikeVM
+const OP_BYTE: i32 = 0i32;
+const OP_ANY: i32 = 1i32;       // any byte except '\n'
+const OP_CLASS: i32 = 2i32;     // arg = class index
+const OP_SPLIT: i32 = 3i32;     // out1, out2 (priority out1 > out2)
+const OP_JMP: i32 = 4i32;       // out1
+const OP_SAVE: i32 = 5i32;      // arg = slot index
+const OP_MATCH: i32 = 6i32;
+const OP_BOL: i32 = 7i32;       // ^
+const OP_EOL: i32 = 8i32;       // $
+
+struct Inst {
+    op: i32,
+    byte_val: u8,
+    arg: usize,
+    out1: usize,
+    out2: usize,
+}
+
+struct CharClass {
+    bits: [4]u64, // 256-bit bitmap for byte values
+}
+
+func classEmpty() -> CharClass {
+    return CharClass { bits: [0u64, 0u64, 0u64, 0u64] };
+}
+
+func classSet(cc: inout CharClass, b: u8) {
+    let idx = cast!(usize)(b) / 64usize;
+    let bit = cast!(u64)(b) % 64u64;
+    cc.bits[idx] = cc.bits[idx] | (1u64 << bit);
+}
+
+func classTest(cc: in CharClass, b: u8) -> bool {
+    let idx = cast!(usize)(b) / 64usize;
+    let bit = cast!(u64)(b) % 64u64;
+    return (cc.bits[idx] & (1u64 << bit)) != 0u64;
+}
+
+func classInvert(cc: inout CharClass) {
+    for i in 0usize..4usize { cc.bits[i] = ~cc.bits[i]; }
+}
+
+func classAddDigit(cc: inout CharClass, negate: bool) {
+    for b in 0u32..256u32 {
+        let bv = cast!(u8)(b);
+        let d = ascii.isDigit(bv);
+        if (d && !negate) || (!d && negate) { classSet(cc, bv); }
+    }
+}
+
+func classAddWord(cc: inout CharClass, negate: bool) {
+    for b in 0u32..256u32 {
+        let bv = cast!(u8)(b);
+        let w = ascii.isAlphaNum(bv) || bv == 95u8;
+        if (w && !negate) || (!w && negate) { classSet(cc, bv); }
+    }
+}
+
+func classAddSpace(cc: inout CharClass, negate: bool) {
+    for b in 0u32..256u32 {
+        let bv = cast!(u8)(b);
+        let sp = ascii.isSpace(bv);
+        if (sp && !negate) || (!sp && negate) { classSet(cc, bv); }
+    }
+}
+
+// Compiled regular expression bytecode executable in O(N * M) time via PikeVM.
+pub struct Regex {
+    prog: List!(Inst),
+    classes: List!(CharClass),
+    num_groups: usize,
+}
+
+// Recursive descent compiler -> PikeVM bytecode
+struct Compiler {
+    pat: List!(u8),
+    pos: usize,
+    prog: List!(Inst),
+    classes: List!(CharClass),
+    num_groups: usize,
+}
+
+func emitInst(c: inout Compiler, inst: Inst) -> usize {
+    let pc = c.prog.len();
+    c.prog.push(inst);
+    return pc;
+}
+
+func cloneSubprog(c: inout Compiler, start: usize, end: usize) {
+    let delta = c.prog.len() - start;
+    for pc in start..end {
+        var ins = c.prog[pc];
+        if ins.op == OP_SPLIT {
+            ins.out1 += delta;
+            ins.out2 += delta;
+        } else if ins.op == OP_JMP {
+            ins.out1 += delta;
+        }
+        c.prog.push(ins);
+    }
+}
+
+func parseEscapeByte(b: u8) -> u8 {
+    if b == 110u8 { return 10u8; } // \n
+    if b == 114u8 { return 13u8; } // \r
+    if b == 116u8 { return 9u8; }  // \t
+    return b;
+}
+
+func parseClass(c: inout Compiler) -> Result!(usize, Error) {
+    var cc = classEmpty();
+    var negated = false;
+    if c.pos < c.pat.len() && c.pat[c.pos] == 94u8 { // '^'
+        negated = true;
+        c.pos += 1usize;
+    }
+    var first = true;
+    while c.pos < c.pat.len() {
+        let ch = c.pat[c.pos];
+        if ch == 93u8 && !first { // ']'
+            c.pos += 1usize;
+            if negated { classInvert(cc); }
+            let idx = c.classes.len();
+            c.classes.push(cc);
+            return Ok(idx);
+        }
+        first = false;
+        var lo: u8 = ch;
+        var is_shorthand = false;
+        if ch == 92u8 { // '\'
+            c.pos += 1usize;
+            if c.pos >= c.pat.len() { return Err(Error.UnclosedClass); }
+            let esc = c.pat[c.pos];
+            c.pos += 1usize;
+            if esc == 100u8 { classAddDigit(cc, false); is_shorthand = true; }
+            else if esc == 68u8 { classAddDigit(cc, true); is_shorthand = true; }
+            else if esc == 119u8 { classAddWord(cc, false); is_shorthand = true; }
+            else if esc == 87u8 { classAddWord(cc, true); is_shorthand = true; }
+            else if esc == 115u8 { classAddSpace(cc, false); is_shorthand = true; }
+            else if esc == 83u8 { classAddSpace(cc, true); is_shorthand = true; }
+            else { lo = parseEscapeByte(esc); }
+        } else {
+            c.pos += 1usize;
+        }
+        if is_shorthand { continue; }
+        if c.pos + 1usize < c.pat.len() && c.pat[c.pos] == 45u8 && c.pat[c.pos + 1usize] != 93u8 {
+            c.pos += 1usize; // consume '-'
+            var hi = c.pat[c.pos];
+            c.pos += 1usize;
+            if hi == 92u8 && c.pos < c.pat.len() {
+                hi = parseEscapeByte(c.pat[c.pos]);
+                c.pos += 1usize;
+            }
+            if lo <= hi {
+                var cur: u32 = cast!(u32)(lo);
+                let lim: u32 = cast!(u32)(hi);
+                while cur <= lim {
+                    classSet(cc, cast!(u8)(cur));
+                    cur += 1u32;
+                }
+            }
+        } else {
+            classSet(cc, lo);
+        }
+    }
+    return Err(Error.UnclosedClass);
+}
+
+func parseUint(c: inout Compiler) -> Option!(usize) {
+    var v: usize = 0usize;
+    var any = false;
+    while c.pos < c.pat.len() && ascii.isDigit(c.pat[c.pos]) {
+        any = true;
+        v = v * 10usize + cast!(usize)(c.pat[c.pos] - 48u8);
+        c.pos += 1usize;
+    }
+    if !any { return None; }
+    return Some(v);
+}
+
+func parseAtom(c: inout Compiler) -> Result!(bool, Error) {
+    if c.pos >= c.pat.len() { return Ok(false); }
+    let ch = c.pat[c.pos];
+    if ch == 124u8 || ch == 41u8 { return Ok(false); } // '|' or ')'
+    if ch == 42u8 || ch == 43u8 || ch == 63u8 {
+        return Err(Error.InvalidQuantifier);
+    }
+    if ch == 94u8 { // '^'
+        c.pos += 1usize;
+        let _ = emitInst(c, Inst { op: OP_BOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        return Ok(true);
+    }
+    if ch == 36u8 { // '$'
+        c.pos += 1usize;
+        let _ = emitInst(c, Inst { op: OP_EOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        return Ok(true);
+    }
+    if ch == 46u8 { // '.'
+        c.pos += 1usize;
+        let _ = emitInst(c, Inst { op: OP_ANY, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        return Ok(true);
+    }
+    if ch == 91u8 { // '['
+        c.pos += 1usize;
+        let cid = parseClass(c)?;
+        let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize });
+        return Ok(true);
+    }
+    if ch == 40u8 { // '('
+        c.pos += 1usize;
+        var capturing = true;
+        if c.pos + 1usize < c.pat.len() && c.pat[c.pos] == 63u8 && c.pat[c.pos + 1usize] == 58u8 {
+            capturing = false;
+            c.pos += 2usize;
+        }
+        var gid: usize = 0usize;
+        if capturing {
+            if c.num_groups >= 32usize { return Err(Error.TooManyGroups); }
+            gid = c.num_groups;
+            c.num_groups += 1usize;
+            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize, out1: 0usize, out2: 0usize });
+        }
+        parseAlt(c)?;
+        if c.pos >= c.pat.len() || c.pat[c.pos] != 41u8 {
+            return Err(Error.UnclosedGroup);
+        }
+        c.pos += 1usize;
+        if capturing {
+            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize + 1usize, out1: 0usize, out2: 0usize });
+        }
+        return Ok(true);
+    }
+    if ch == 92u8 { // '\'
+        c.pos += 1usize;
+        if c.pos >= c.pat.len() { return Err(Error.SyntaxError(String.from("trailing backslash"))); }
+        let esc = c.pat[c.pos];
+        c.pos += 1usize;
+        if esc == 100u8 || esc == 68u8 || esc == 119u8 || esc == 87u8 || esc == 115u8 || esc == 83u8 {
+            var cc = classEmpty();
+            if esc == 100u8 { classAddDigit(cc, false); }
+            else if esc == 68u8 { classAddDigit(cc, true); }
+            else if esc == 119u8 { classAddWord(cc, false); }
+            else if esc == 87u8 { classAddWord(cc, true); }
+            else if esc == 115u8 { classAddSpace(cc, false); }
+            else { classAddSpace(cc, true); }
+            let cid = c.classes.len();
+            c.classes.push(cc);
+            let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize });
+            return Ok(true);
+        }
+        let lit = parseEscapeByte(esc);
+        let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: lit, arg: 0usize, out1: 0usize, out2: 0usize });
+        return Ok(true);
+    }
+    c.pos += 1usize;
+    let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: ch, arg: 0usize, out1: 0usize, out2: 0usize });
+    return Ok(true);
+}
+
+func insertSplitAt(c: inout Compiler, idx: usize, o1: usize, o2: usize) {
+    // Insert an instruction at idx and shift all subsequent targets >= idx by +1
+    c.prog.push(Inst { op: OP_MATCH, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+    var k = c.prog.len() - 1usize;
+    while k > idx {
+        var ins = c.prog[k - 1usize];
+        if ins.op == OP_SPLIT {
+            if ins.out1 >= idx { ins.out1 += 1usize; }
+            if ins.out2 >= idx { ins.out2 += 1usize; }
+        } else if ins.op == OP_JMP {
+            if ins.out1 >= idx { ins.out1 += 1usize; }
+        }
+        c.prog[k] = ins;
+        k -= 1usize;
+    }
+    c.prog[idx] = Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: o1, out2: o2 };
+}
+
+func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
+    let start = c.prog.len();
+    let ok = parseAtom(c)?;
+    if !ok { return Ok(false); }
+    let atom_end = c.prog.len();
+    if c.pos >= c.pat.len() { return Ok(true); }
+    let q = c.pat[c.pos];
+    if q == 42u8 || q == 43u8 || q == 63u8 { // *, +, ?
+        c.pos += 1usize;
+        var lazy = false;
+        if c.pos < c.pat.len() && c.pat[c.pos] == 63u8 {
+            lazy = true;
+            c.pos += 1usize;
+        }
+        if q == 63u8 { // ?
+            let after = atom_end + 1usize;
+            if lazy { insertSplitAt(c, start, after, start + 1usize); }
+            else { insertSplitAt(c, start, start + 1usize, after); }
+        } else if q == 43u8 { // +
+            let after = atom_end + 1usize;
+            if lazy {
+                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: after, out2: start });
+            } else {
+                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: start, out2: after });
+            }
+        } else { // *
+            let after = atom_end + 2usize;
+            if lazy { insertSplitAt(c, start, after, start + 1usize); }
+            else { insertSplitAt(c, start, start + 1usize, after); }
+            let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: start, out2: 0usize });
+        }
+    } else if q == 123u8 { // '{m,n}'
+        let save_pos = c.pos;
+        c.pos += 1usize;
+        match parseUint(c) {
+            None => { c.pos = save_pos; return Ok(true); }
+            Some(min_rep) => {
+                var max_rep = min_rep;
+                var unbounded = false;
+                if c.pos < c.pat.len() && c.pat[c.pos] == 44u8 {
+                    c.pos += 1usize;
+                    if c.pos < c.pat.len() && c.pat[c.pos] == 125u8 {
+                        unbounded = true;
+                    } else {
+                        match parseUint(c) {
+                            Some(mx) => { max_rep = mx; }
+                            None => { return Err(Error.InvalidQuantifier); }
+                        }
+                    }
+                }
+                if c.pos >= c.pat.len() || c.pat[c.pos] != 125u8 {
+                    return Err(Error.InvalidQuantifier);
+                }
+                c.pos += 1usize;
+                var lazy = false;
+                if c.pos < c.pat.len() && c.pat[c.pos] == 63u8 {
+                    lazy = true;
+                    c.pos += 1usize;
+                }
+                if !unbounded && max_rep < min_rep { return Err(Error.InvalidQuantifier); }
+                if max_rep > 128usize || min_rep > 128usize { return Err(Error.InvalidQuantifier); }
+                // Save atom copy
+                var saved = List.new!(Inst)();
+                for k in start..atom_end { saved.push(c.prog[k]); }
+                c.prog.truncate(start);
+                // Emit min_rep mandatory copies
+                for _ in 0usize..min_rep {
+                    let base = c.prog.len();
+                    let delta = base - start;
+                    for k in 0usize..saved.len() {
+                        var ins = saved[k];
+                        if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + base; ins.out2 = ins.out2 - start + base; }
+                        else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + base; }
+                        let _ = delta;
+                        c.prog.push(ins);
+                    }
+                }
+                if unbounded {
+                    let rep_start = c.prog.len();
+                    let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+                    let body_start = c.prog.len();
+                    for k in 0usize..saved.len() {
+                        var ins = saved[k];
+                        if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + body_start; ins.out2 = ins.out2 - start + body_start; }
+                        else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + body_start; }
+                        c.prog.push(ins);
+                    }
+                    let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: rep_start, out2: 0usize });
+                    let after = c.prog.len();
+                    var sp = c.prog[split_pc];
+                    if lazy { sp.out1 = after; sp.out2 = body_start; }
+                    else { sp.out1 = body_start; sp.out2 = after; }
+                    c.prog[split_pc] = sp;
+                } else {
+                    for _ in min_rep..max_rep {
+                        let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+                        let body_start = c.prog.len();
+                        for k in 0usize..saved.len() {
+                            var ins = saved[k];
+                            if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + body_start; ins.out2 = ins.out2 - start + body_start; }
+                            else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + body_start; }
+                            c.prog.push(ins);
+                        }
+                        let after = c.prog.len();
+                        var sp = c.prog[split_pc];
+                        if lazy { sp.out1 = after; sp.out2 = body_start; }
+                        else { sp.out1 = body_start; sp.out2 = after; }
+                        c.prog[split_pc] = sp;
+                    }
+                }
+            }
+        }
+    }
+    return Ok(true);
+}
+
+func parseConcat(c: inout Compiler) -> Result!(void, Error) {
+    while c.pos < c.pat.len() {
+        let ch = c.pat[c.pos];
+        if ch == 124u8 || ch == 41u8 { break; }
+        let ok = parseQuant(c)?;
+        if !ok { break; }
+    }
+    return Ok(());
+}
+
+func parseAlt(c: inout Compiler) -> Result!(void, Error) {
+    let first_start = c.prog.len();
+    parseConcat(c)?;
+    if c.pos >= c.pat.len() || c.pat[c.pos] != 124u8 {
+        return Ok(());
+    }
+    var jmps = List.new!(usize)();
+    var cur_start = first_start;
+    while c.pos < c.pat.len() && c.pat[c.pos] == 124u8 {
+        c.pos += 1usize;
+        let jmp_pc = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        jmps.push(jmp_pc);
+        let rhs_start = c.prog.len() + 1usize;
+        insertSplitAt(c, cur_start, cur_start + 1usize, rhs_start);
+        // Update previously recorded jmp indices shifted by +1
+        for k in 0usize..jmps.len() {
+            if jmps[k] >= cur_start { jmps[k] += 1usize; }
+        }
+        cur_start = rhs_start;
+        parseConcat(c)?;
+    }
+    let end_pc = c.prog.len();
+    for k in 0usize..jmps.len() {
+        let jpc = jmps[k];
+        var ins = c.prog[jpc];
+        ins.out1 = end_pc;
+        c.prog[jpc] = ins;
+    }
+    return Ok(());
+}
+
+func copyPat(bs: in [u8]) -> List!(u8) {
+    var out = List.withCap!(u8)(bs.len());
+    for i in 0usize..bs.len() { out.push(bs[i]); }
+    return out;
+}
+
+// Compiles regular expression pattern `pat` into a `Regex`, returning an `Error` on invalid syntax.
+pub func compile(pat: in str) -> Result!(Regex, Error) {
+    var c = Compiler {
+        pat: copyPat(pat.bytes()),
+        pos: 0usize,
+        prog: List.new!(Inst)(),
+        classes: List.new!(CharClass)(),
+        num_groups: 1usize,
+    };
+    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+    parseAlt(c)?;
+    if c.pos != c.pat.len() {
+        return Err(Error.SyntaxError(String.from("unexpected character in pattern")));
+    }
+    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 1usize, out1: 0usize, out2: 0usize });
+    let _ = emitInst(c, Inst { op: OP_MATCH, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+    let Compiler { pat: _, pos: _, prog, classes, num_groups } = c;
+    return Ok(Regex { prog: prog, classes: classes, num_groups: num_groups });
+}
+
+// PikeVM Execution (O(N * M) worst-case time, immune to catastrophic backtracking)
+struct Thread {
+    pc: usize,
+    saved: List!(isize),
+}
+
+func cloneSaved(s: in [isize]) -> List!(isize) {
+    var out = List.withCap!(isize)(s.len());
+    for i in 0usize..s.len() { out.push(s[i]); }
+    return out;
+}
+
+func addThread(re: in Regex, list: inout List!(Thread), visited: inout List!(usize), gen: usize,
+               pc: usize, saved: own List!(isize), pos: usize, text_len: usize) {
+    if visited[pc] == gen { return; }
+    visited[pc] = gen;
+    let ins = re.prog[pc];
+    if ins.op == OP_JMP {
+        addThread(re, list, visited, gen, ins.out1, saved, pos, text_len);
+    } else if ins.op == OP_SPLIT {
+        let s2 = cloneSaved(saved);
+        addThread(re, list, visited, gen, ins.out1, saved, pos, text_len);
+        addThread(re, list, visited, gen, ins.out2, s2, pos, text_len);
+    } else if ins.op == OP_SAVE {
+        var s = saved;
+        if ins.arg < s.len() { s[ins.arg] = cast!(isize)(pos); }
+        addThread(re, list, visited, gen, pc + 1usize, s, pos, text_len);
+    } else if ins.op == OP_BOL {
+        if pos == 0usize {
+            addThread(re, list, visited, gen, pc + 1usize, saved, pos, text_len);
+        }
+    } else if ins.op == OP_EOL {
+        if pos == text_len {
+            addThread(re, list, visited, gen, pc + 1usize, saved, pos, text_len);
+        }
+    } else {
+        list.push(Thread { pc: pc, saved: saved });
+    }
+}
+
+func pikeExec(re: in Regex, text: in [u8], search_start: usize) -> Option!(Captures) {
+    let nslots = re.num_groups * 2usize;
+    let ninst = re.prog.len();
+    var visited = List.withCap!(usize)(ninst);
+    for _ in 0usize..ninst { visited.push(0usize); }
+    var gen: usize = 1usize;
+
+    var cur = List.new!(Thread)();
+    var nxt = List.new!(Thread)();
+    var best_found = false;
+    var best_saved = List.withCap!(isize)(nslots);
+    for _ in 0usize..nslots { best_saved.push(-1isize); }
+
+    // Seed initial thread at search_start
+    var init_s = List.withCap!(isize)(nslots);
+    for _ in 0usize..nslots { init_s.push(-1isize); }
+    addThread(re, cur, visited, gen, 0usize, init_s, search_start, text.len());
+
+    var pos = search_start;
+    while true {
+        gen += 1usize;
+        nxt.clear();
+        var ti: usize = 0usize;
+        while ti < cur.len() {
+            var thr_pc: usize = 0usize;
+            var thr_saved = List.new!(isize)();
+            cur.withRef(ti, func(t: in Thread) {
+                thr_pc = t.pc;
+                thr_saved = cloneSaved(t.saved);
+            });
+            let ins = re.prog[thr_pc];
+            if ins.op == OP_MATCH {
+                best_found = true;
+                best_saved = thr_saved;
+                // Leftmost-first priority: stop processing lower-priority threads at this pos
+                break;
+            }
+            if pos < text.len() {
+                let b = text[pos];
+                var ok = false;
+                if ins.op == OP_BYTE { ok = (b == ins.byte_val); }
+                else if ins.op == OP_ANY { ok = (b != 10u8); }
+                else if ins.op == OP_CLASS {
+                    re.classes.withRef(ins.arg, func(cc: in CharClass) { ok = classTest(cc, b); });
+                }
+                if ok {
+                    addThread(re, nxt, visited, gen, thr_pc + 1usize, thr_saved, pos + 1usize, text.len());
+                }
+            }
+            ti += 1usize;
+        }
+
+        if pos >= text.len() { break; }
+        pos += 1usize;
+        // If we haven't found a match yet, also allow starting a new match at pos (unanchored search)
+        if !best_found {
+            var fresh = List.withCap!(isize)(nslots);
+            for _ in 0usize..nslots { fresh.push(-1isize); }
+            addThread(re, nxt, visited, gen, 0usize, fresh, pos, text.len());
+        }
+        if nxt.len() == 0usize && best_found { break; }
+        let tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+
+    if !best_found { return None; }
+    var starts = List.withCap!(isize)(re.num_groups);
+    var ends = List.withCap!(isize)(re.num_groups);
+    for g in 0usize..re.num_groups {
+        starts.push(best_saved[g * 2usize]);
+        ends.push(best_saved[g * 2usize + 1usize]);
+    }
+    return Some(Captures { starts: starts, ends: ends });
+}
+
+// Reports whether `self` matches anywhere within `text`.
+pub func isMatch(self: in Regex, text: in str) -> bool {
+    return pikeExec(self, text.bytes(), 0usize).isSome();
+}
+
+// Finds the leftmost-first match of `self` in `text` and returns its `Captures`, or `None` if no match exists.
+pub func captures(self: in Regex, text: in str) -> Option!(Captures) {
+    return pikeExec(self, text.bytes(), 0usize);
+}
+
+// Finds the byte span of the leftmost-first match of `self` in `text`, or `None` if no match exists.
+pub func find(self: in Regex, text: in str) -> Option!(Match) {
+    match pikeExec(self, text.bytes(), 0usize) {
+        None => { return None; }
+        Some(c) => { return c.group(0usize); }
+    }
+}
+
+func findAllBytes(re: in Regex, bs: in [u8]) -> List!(Match) {
+    var out = List.new!(Match)();
+    var pos: usize = 0usize;
+    while pos <= bs.len() {
+        match pikeExec(re, bs, pos) {
+            None => { break; }
+            Some(c) => {
+                match c.group(0usize) {
+                    None => { break; }
+                    Some(m) => {
+                        out.push(m);
+                        if m.end > pos { pos = m.end; }
+                        else { pos += 1usize; }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Finds all successive non-overlapping matches of `self` in `text`.
+pub func findAll(self: in Regex, text: in str) -> List!(Match) {
+    return findAllBytes(self, text.bytes());
+}
+
+func appendSlice(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() { dst.push(bs[i]); }
+}
+
+func replaceBytes(re: in Regex, bs: in [u8], rep: in [u8], all: bool) -> String {
+    var out = List.withCap!(u8)(bs.len());
+    var pos: usize = 0usize;
+    while pos <= bs.len() {
+        match pikeExec(re, bs, pos) {
+            None => { break; }
+            Some(c) => {
+                match c.group(0usize) {
+                    None => { break; }
+                    Some(m) => {
+                        appendSlice(out, bs[pos..m.start]);
+                        appendSlice(out, rep);
+                        pos = m.end;
+                        if !all { break; }
+                        if m.end == m.start {
+                            if pos < bs.len() { out.push(bs[pos]); }
+                            pos += 1usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if pos < bs.len() { appendSlice(out, bs[pos..bs.len()]); }
+    return String.fromUtf8(out).orPanic("valid utf8");
+}
+
+// Replaces the leftmost-first match of `self` in `text` with literal replacement string `rep`.
+pub func replace(self: in Regex, text: in str, rep: in str) -> String {
+    return replaceBytes(self, text.bytes(), rep.bytes(), false);
+}
+
+// Replaces all non-overlapping matches of `self` in `text` with literal replacement string `rep`.
+pub func replaceAll(self: in Regex, text: in str, rep: in str) -> String {
+    return replaceBytes(self, text.bytes(), rep.bytes(), true);
+}
+
+func splitBytes(re: in Regex, bs: in [u8]) -> List!(String) {
+    var out = List.new!(String)();
+    let ms = findAllBytes(re, bs);
+    var pos: usize = 0usize;
+    for i in 0usize..ms.len() {
+        let m = ms[i];
+        out.push(String.fromUtf8(bs[pos..m.start]).orPanic("valid utf8"));
+        pos = m.end;
+    }
+    out.push(String.fromUtf8(bs[pos..bs.len()]).orPanic("valid utf8"));
+    return out;
+}
+
+// Splits `text` on all non-overlapping matches of `self`, returning the substrings between matches.
+pub func split(self: in Regex, text: in str) -> List!(String) {
+    return splitBytes(self, text.bytes());
+}

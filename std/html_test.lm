@@ -1,0 +1,96 @@
+// Exhaustive unit tests for std.html.
+
+import std.testing.assert;
+
+@test
+func testEscape() {
+    assert.eqStr(escape(""), "", "escape empty");
+    assert.eqStr(escape("plain text 123"), "plain text 123", "escape plain");
+    assert.eqStr(escape("&"), "&amp;", "escape &");
+    assert.eqStr(escape("<"), "&lt;", "escape <");
+    assert.eqStr(escape(">"), "&gt;", "escape >");
+    assert.eqStr(escape("\""), "&quot;", "escape quote");
+    assert.eqStr(escape("'"), "&#39;", "escape apostrophe");
+    assert.eqStr(
+        escape("<a href=\"x&y\">'hi'</a>"),
+        "&lt;a href=&quot;x&amp;y&quot;&gt;&#39;hi&#39;&lt;/a&gt;",
+        "escape mixed html"
+    );
+    assert.eqStr(escape("café 日本語 🌍 <ok>"), "café 日本語 🌍 &lt;ok&gt;", "escape preserves utf8");
+}
+
+func scalarStr(cp: u32) -> String {
+    var s = String.new();
+    s.push(char.fromU32(cp).orPanic("valid scalar"));
+    return s;
+}
+
+@test
+func testUnescapeNamedAndRoundTrip() {
+    assert.eqStr(unescape(""), "", "unescape empty");
+    assert.eqStr(unescape("plain text"), "plain text", "unescape plain");
+    assert.eqStr(unescape("&amp;&lt;&gt;&quot;&apos;"), "&<>\"'", "unescape all ascii named");
+    var expected_nbsp = String.from("a");
+    expected_nbsp.push(char.fromU32(0xA0u32).orPanic("nbsp"));
+    expected_nbsp.push('b');
+    assert.eqStr(unescape("a&nbsp;b"), expected_nbsp, "unescape nbsp");
+
+    // Round-trip
+    let sample = "<script>alert(\"a & b's > 0\")</script> café 🌍";
+    assert.eqStr(unescape(escape(sample)), sample, "escape/unescape roundtrip");
+
+    // No double-unescaping
+    assert.eqStr(unescape("&amp;lt;"), "&lt;", "no double unescape named");
+    assert.eqStr(unescape("&amp;#65;"), "&#65;", "no double unescape numeric");
+}
+
+@test
+func testUnescapeNumericDecimalAndHex() {
+    assert.eqStr(unescape("&#65;&#66;&#67;"), "ABC", "decimal ascii");
+    assert.eqStr(unescape("&#39;"), "'", "decimal apostrophe");
+    assert.eqStr(unescape("&#160;"), scalarStr(0xA0u32), "decimal nbsp");
+    assert.eqStr(unescape("&#8364;"), "€", "decimal 3-byte utf8 euro");
+    assert.eqStr(unescape("&#128512;"), "😀", "decimal 4-byte utf8 emoji");
+    assert.eqStr(unescape("&#1114111;"), scalarStr(0x10FFFFu32), "decimal max unicode scalar");
+
+    assert.eqStr(unescape("&#x41;&#X42;&#x61;&#X66;"), "ABaf", "hex lower and upper");
+    assert.eqStr(unescape("&#x20ac;&#X20AC;"), "€€", "hex euro");
+    assert.eqStr(unescape("&#x1f600;&#X1F600;"), "😀😀", "hex emoji");
+    assert.eqStr(unescape("&#x10FFFF;"), scalarStr(0x10FFFFu32), "hex max unicode scalar");
+}
+
+@test
+func testUnescapeMalformedAndEdgeCases() {
+    // Unterminated / trailing ampersand
+    assert.eqStr(unescape("&"), "&", "bare &");
+    assert.eqStr(unescape("&lt"), "&lt", "unterminated named");
+    assert.eqStr(unescape("&#65"), "&#65", "unterminated dec");
+    assert.eqStr(unescape("&#x41"), "&#x41", "unterminated hex");
+    assert.eqStr(unescape("a & b"), "a & b", "ampersand in prose");
+
+    // Empty / unknown / case-sensitive named
+    assert.eqStr(unescape("&;"), "&;", "empty entity");
+    assert.eqStr(unescape("&#;"), "&#;", "empty dec entity");
+    assert.eqStr(unescape("&#x;"), "&#x;", "empty hex entity");
+    assert.eqStr(unescape("&#X;"), "&#X;", "empty HEX entity");
+    assert.eqStr(unescape("&unknown;"), "&unknown;", "unknown named entity");
+    assert.eqStr(unescape("&LT;"), "&LT;", "case sensitive named entity");
+
+    // Invalid digits and excessive length
+    assert.eqStr(unescape("&#12a;"), "&#12a;", "bad dec digit");
+    assert.eqStr(unescape("&#x1g;"), "&#x1g;", "bad hex digit");
+    assert.eqStr(unescape("&#-5;"), "&#-5;", "negative dec");
+    assert.eqStr(unescape("&#12345678;"), "&#12345678;", "too many dec digits");
+    assert.eqStr(unescape("&#x0000041;"), "&#x0000041;", "too many hex digits");
+    assert.eqStr(unescape("&abcdefghijklm;"), "&abcdefghijklm;", "overlong scan");
+
+    // Surrogates and out-of-range code points
+    assert.eqStr(unescape("&#xD800;"), "&#xD800;", "surrogate low");
+    assert.eqStr(unescape("&#xDFFF;"), "&#xDFFF;", "surrogate high");
+    assert.eqStr(unescape("&#x110000;"), "&#x110000;", "hex out of range");
+    assert.eqStr(unescape("&#1114112;"), "&#1114112;", "dec out of range");
+
+    // Adjacent ampersand before a valid entity
+    assert.eqStr(unescape("&&lt;"), "&<", "double amp before entity");
+    assert.eqStr(unescape("&&&amp;"), "&&&", "triple amp before amp");
+}

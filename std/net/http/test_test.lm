@@ -1,0 +1,56 @@
+// Exhaustive unit tests for std.net.http.test.
+
+import std.net.http;
+import std.net.http.{get, param, post, routerNew, setHeader, setStatus, writeBytes, writeStr};
+import std.testing.assert;
+
+func greetHandler(req: in Request, w: inout ResponseWriter) {
+    let who = req.param("name").unwrapOr(String.from("guest"));
+    w.setStatus(200u16);
+    w.setHeader("X-Query", req.query);
+    w.writeStr("hi ");
+    w.writeStr(who);
+}
+
+func submitHandler(req: in Request, w: inout ResponseWriter) {
+    w.setStatus(201u16);
+    w.setHeader("Content-Type", "application/octet-stream");
+    w.writeBytes(req.body);
+}
+
+@test
+func testRecorderDispatchAndHelpers() {
+    var router = routerNew();
+    router.get("/greet/:name", greetHandler);
+    router.post("/submit", submitHandler);
+
+    // 1. GET request with query string & path parameter
+    var req1 = request("GET", "/greet/lumen?lang=en");
+    assert.eqStr(req1.method, "GET", "method");
+    assert.eqStr(req1.path, "/greet/lumen", "path split from query");
+    assert.eqStr(req1.query, "lang=en", "query extracted");
+    assert.eqUsize(req1.body.len(), 0usize, "empty body");
+
+    let rec1 = dispatch(router, req1);
+    assert.eqUsize(cast!(usize)(rec1.status()), 200usize, "status 200");
+    assert.eqStr(rec1.body(), "hi lumen", "body");
+    assert.eqStr(rec1.header("x-query").orPanic("x-query"), "lang=en", "header ci lookup");
+    assert.isNone!(String)(rec1.header("X-Missing"), "missing header");
+
+    let resp1 = rec1.response();
+    assert.eqUsize(cast!(usize)(resp1.status), 200usize, "into Response status");
+    assert.eqStr(String.fromUtf8(resp1.body).orPanic("utf8"), "hi lumen", "into Response body");
+
+    // 2. POST requestWithBody
+    var req2 = requestWithBody("POST", "/submit", "raw-body".bytes());
+    let rec2 = dispatch(router, req2);
+    assert.eqUsize(cast!(usize)(rec2.status()), 201usize, "POST status 201");
+    assert.eqStr(rec2.body(), "raw-body", "POST body");
+    assert.eqStr(rec2.header("content-type").orPanic("ct"), "application/octet-stream", "ct");
+
+    // 3. Unmatched route returns 404
+    var req3 = request("GET", "/does-not-exist");
+    let rec3 = dispatch(router, req3);
+    assert.eqUsize(cast!(usize)(rec3.status()), 404usize, "404 status");
+    assert.eqStr(rec3.body(), "Not Found", "404 body");
+}

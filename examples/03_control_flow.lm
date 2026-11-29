@@ -1,0 +1,88 @@
+// 03_control_flow.lm — if/else, while, for ranges, match, and custom Iterable!(T).
+//
+// Run with:
+//   ./lumen run examples/03_control_flow.lm
+
+import std.io;
+
+// Any type implementing `Iterable!(T)` works with `for x in value`.
+// Iteration uses internal iteration: returning `false` from `f` stops the loop (`break`).
+struct Countdown: Iterable!(i32) {
+    start: i32,
+}
+
+func each(self: in Countdown, f: inout func(in i32) -> bool) {
+    var n = self.start;
+    while n > 0 {
+        if !f(n) {
+            return;
+        }
+        n -= 1;
+    }
+}
+
+func classify(n: i32) -> str {
+    // `match` can be used as an expression; all arms must be exhaustive.
+    return match n {
+        0 => "zero",
+        1 => "one",
+        2 => "two",
+        _ => "many",
+    };
+}
+
+func main() -> i32 {
+    // `if` conditions must be `bool`.
+    let temp = 22;
+    if temp >= 20 {
+        io.printf("Weather (%dC): warm\n", temp);
+    }else {
+        io.printf("Weather (%dC): cool\n", temp);
+    }
+
+    // Half-open range `0..10` compiles to a simple counter loop.
+    var sum = 0;
+    for i in 1..11 {
+        sum += i;
+    }
+
+    // `while` loop computing the 10th Fibonacci number.
+    var a = 0;
+    var b = 1;
+    var step = 0;
+    while step < 10 {
+        let next = a + b;
+        a = b;
+        b = next;
+        step += 1;
+    }
+
+    // Custom `Iterable!(i32)` with `continue` and `break`.
+    let cd = Countdown { start: 6 };
+    var even_sum = 0;
+    io.printf("Countdown (even numbers > 1):");
+    for n in cd {
+        if n % 2 != 0 {
+            continue;
+        }
+        if n < 2 {
+            break;
+        }
+        io.printf(" %d", n);
+        even_sum += n;
+    }
+    io.printf("\n");
+
+    // Iterating directly over a fixed-size array.
+    let values: [4]i32 = [0, 1, 2, 9];
+    for v in values {
+        io.printf("  %d -> %s\n", v, classify(v));
+    }
+
+    if sum != 55 || a != 55 || even_sum != 12 {
+        return 1;
+    }
+
+    io.printf("sum(1..11)=%d fib(10)=%d even_sum=%d\n", sum, a, even_sum);
+    return 0;
+}

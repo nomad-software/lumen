@@ -1,0 +1,13 @@
+// EXPECT_ERROR: loop
+func main() {
+    var s = String.from("hello");
+    var i = 0;
+    while i < 2 {
+        i += 1;
+        if i == 1 {
+            dispose(s);
+            continue;
+        }
+        let _ = s.len();
+    }
+}

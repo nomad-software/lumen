@@ -1,0 +1,5 @@
+// EXPECT_ERROR: empty or unterminated char
+func main() {
+    let c = '';
+    let _ = c;
+}

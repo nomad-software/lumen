@@ -1,0 +1,4 @@
+// EXPECT_ERROR: module
+import other.{Res};
+func drop(self: inout Res) {}
+func main() {}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: zero
+const X: i32 = 1 / 0;
+func main() { let _ = X; }

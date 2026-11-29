@@ -1,0 +1,146 @@
+// RFC 4648 Standard (`A-Z2-7`) and Extended Hex (`0-9A-V`) Base32 encoding and decoding.
+
+// Errors returned by Base32 encoding and decoding operations.
+pub enum Error {
+    BufferTooSmall, // Destination slice cannot hold the encoded or decoded output.
+    InvalidLength,  // Encoded input length is not a multiple of 8 bytes.
+    InvalidByte,    // Encoded input contains a byte outside the selected Base32 alphabet.
+    InvalidPadding, // Trailing `=` count is invalid or unused trailing bits are non-zero.
+}
+
+func encChar(v: u8, hex_mode: bool) -> u8 {
+    if hex_mode {
+        if v < 10u8 { return 48u8 + v; }      // 0-9
+        return 65u8 + (v - 10u8);             // A-V
+    }
+    if v < 26u8 { return 65u8 + v; }          // A-Z
+    return 50u8 + (v - 26u8);                 // 2-7
+}
+
+func decChar(b: u8, hex_mode: bool) -> Option!(u8) {
+    if hex_mode {
+        if b >= 48u8 && b <= 57u8 { return Some(b - 48u8); }
+        if b >= 65u8 && b <= 86u8 { return Some(b - 65u8 + 10u8); }
+        return None;
+    }
+    if b >= 65u8 && b <= 90u8 { return Some(b - 65u8); }
+    if b >= 50u8 && b <= 55u8 { return Some(b - 50u8 + 26u8); }
+    return None;
+}
+
+func encodeCoreInto(src: in [u8], dst: inout [u8], hex_mode: bool) -> Result!(usize, Error) {
+    let blocks = (src.len() + 4usize) / 5usize;
+    let need = blocks * 8usize;
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    var si: usize = 0usize;
+    var di: usize = 0usize;
+    while si < src.len() {
+        var rem = src.len() - si;
+        if rem > 5usize { rem = 5usize; }
+        var b0: u64 = cast!(u64)(src[si]);
+        var b1: u64 = 0u64;
+        var b2: u64 = 0u64;
+        var b3: u64 = 0u64;
+        var b4: u64 = 0u64;
+        if rem >= 2usize { b1 = cast!(u64)(src[si + 1usize]); }
+        if rem >= 3usize { b2 = cast!(u64)(src[si + 2usize]); }
+        if rem >= 4usize { b3 = cast!(u64)(src[si + 3usize]); }
+        if rem >= 5usize { b4 = cast!(u64)(src[si + 4usize]); }
+        let bits = (b0 << 32u64) | (b1 << 24u64) | (b2 << 16u64) | (b3 << 8u64) | b4;
+        var chars: usize = 8usize;
+        if rem == 1usize { chars = 2usize; }
+        else if rem == 2usize { chars = 4usize; }
+        else if rem == 3usize { chars = 5usize; }
+        else if rem == 4usize { chars = 7usize; }
+        for k in 0usize..8usize {
+            if k < chars {
+                let shift = cast!(u64)(35usize - k * 5usize);
+                dst[di + k] = encChar(cast!(u8)((bits >> shift) & 31u64), hex_mode);
+            } else {
+                dst[di + k] = 61u8;
+            }
+        }
+        si += rem;
+        di += 8usize;
+    }
+    return Ok(di);
+}
+
+func decodeCoreInto(src: in [u8], dst: inout [u8], hex_mode: bool) -> Result!(usize, Error) {
+    if src.len() == 0usize { return Ok(0usize); }
+    if (src.len() % 8usize) != 0usize { return Err(Error.InvalidLength); }
+    var pad: usize = 0usize;
+    while pad < 6usize && pad < src.len() && src[src.len() - 1usize - pad] == 61u8 {
+        pad += 1usize;
+    }
+    if pad == 2usize || pad == 5usize || pad > 6usize { return Err(Error.InvalidPadding); }
+    let data_len = src.len() - pad;
+    let out_len = (data_len * 5usize) / 8usize;
+    if dst.len() < out_len { return Err(Error.BufferTooSmall); }
+
+    var acc: u64 = 0u64;
+    var acc_bits: usize = 0usize;
+    var di: usize = 0usize;
+    for i in 0usize..data_len {
+        var v: u8 = 0u8;
+        match decChar(src[i], hex_mode) { Some(x) => { v = x; } None => { return Err(Error.InvalidByte); } }
+        acc = (acc << 5u64) | cast!(u64)(v);
+        acc_bits += 5usize;
+        if acc_bits >= 8usize {
+            acc_bits -= 8usize;
+            dst[di] = cast!(u8)((acc >> cast!(u64)(acc_bits)) & 0xFFu64);
+            di += 1usize;
+        }
+    }
+    if acc_bits > 0usize {
+        let mask = (1u64 << cast!(u64)(acc_bits)) - 1u64;
+        if (acc & mask) != 0u64 { return Err(Error.InvalidPadding); }
+    }
+    return Ok(di);
+}
+
+// Encodes `src` into `dst` using the standard RFC 4648 Base32 alphabet (`A-Z`, `2-7`) with `=` padding.
+// Returns the number of bytes written or `Error.BufferTooSmall`.
+pub func encodeStdInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return encodeCoreInto(src, dst, false); }
+
+// Decodes padded standard Base32 bytes from `src` into `dst`, returning bytes written.
+// Returns `Error.InvalidLength`, `Error.InvalidByte`, `Error.InvalidPadding`, or `Error.BufferTooSmall`.
+pub func decodeStdInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return decodeCoreInto(src, dst, false); }
+
+// Encodes `src` into `dst` using the RFC 4648 Extended Hex Base32 alphabet (`0-9`, `A-V`) with `=` padding.
+// Returns the number of bytes written or `Error.BufferTooSmall`.
+pub func encodeHexInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return encodeCoreInto(src, dst, true); }
+
+// Decodes padded Extended Hex Base32 bytes from `src` into `dst`, returning bytes written.
+// Returns `Error.InvalidLength`, `Error.InvalidByte`, `Error.InvalidPadding`, or `Error.BufferTooSmall`.
+pub func decodeHexInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) { return decodeCoreInto(src, dst, true); }
+
+func encodeAlloc(src: in [u8], hex_mode: bool) -> String {
+    let cap = ((src.len() + 4usize) / 5usize) * 8usize;
+    var buf = List.withCap!(u8)(cap);
+    for _ in 0usize..cap { buf.push(0u8); }
+    let n = encodeCoreInto(src, buf, hex_mode).orPanic("base32 encode");
+    buf.truncate(n);
+    return String.fromUtf8(buf).orPanic("base32 utf8");
+}
+
+func decodeAlloc(bs: in [u8], hex_mode: bool) -> Result!(List!(u8), Error) {
+    let cap = (bs.len() * 5usize) / 8usize + 1usize;
+    var out = List.withCap!(u8)(cap);
+    for _ in 0usize..cap { out.push(0u8); }
+    let n = decodeCoreInto(bs, out, hex_mode)?;
+    out.truncate(n);
+    return Ok(out);
+}
+
+// Encodes `src` into an owned padded standard Base32 `String`.
+pub func encodeStd(src: in [u8]) -> String { return encodeAlloc(src, false); }
+
+// Decodes a padded standard Base32 string `s` into an owned byte `List!(u8)`.
+pub func decodeStd(s: in str) -> Result!(List!(u8), Error) { return decodeAlloc(s.bytes(), false); }
+
+// Encodes `src` into an owned padded Extended Hex Base32 `String`.
+pub func encodeHex(src: in [u8]) -> String { return encodeAlloc(src, true); }
+
+// Decodes a padded Extended Hex Base32 string `s` into an owned byte `List!(u8)`.
+pub func decodeHex(s: in str) -> Result!(List!(u8), Error) { return decodeAlloc(s.bytes(), true); }

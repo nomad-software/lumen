@@ -1,0 +1,210 @@
+// Exhaustive unit tests for std.testing.bench.
+
+import std.testing.assert;
+
+@test
+func testRunnerDefaultsAndConfiguration() {
+    var r = runnerNew();
+    assert.eqUsize(r.warmup_iters, 10usize, "default warmup_iters");
+    assert.eqUsize(r.samples, 25usize, "default samples");
+    assert.eqUsize(r.iters_per_sample, 100usize, "default iters_per_sample");
+    assert.eqI64(cast!(i64)(r.bytes_per_op), 0i64, "default bytes_per_op");
+
+    r.withBytesPerOp(1024u64);
+    assert.eqI64(cast!(i64)(r.bytes_per_op), 1024i64, "withBytesPerOp");
+
+    r.withSampling(3usize, 5usize, 8usize);
+    assert.eqUsize(r.warmup_iters, 3usize, "updated warmup");
+    assert.eqUsize(r.samples, 5usize, "updated samples");
+    assert.eqUsize(r.iters_per_sample, 8usize, "updated iters_per_sample");
+
+    // Zero samples or iters_per_sample preserves prior non-zero values; warmup 0 is allowed
+    r.withSampling(0usize, 0usize, 0usize);
+    assert.eqUsize(r.warmup_iters, 0usize, "warmup 0 allowed");
+    assert.eqUsize(r.samples, 5usize, "zero samples ignored");
+    assert.eqUsize(r.iters_per_sample, 8usize, "zero iters ignored");
+}
+
+@test
+func testRunnerRunAndInvariants() {
+    var r = runnerNew();
+    r.withSampling(2usize, 5usize, 10usize);
+    r.withBytesPerOp(64u64);
+
+    var calls: usize = 0usize;
+    let res = r.run("spin_sum", func() {
+        var acc: u64 = 0u64;
+        for i in 0u64..20u64 { acc += i; }
+        let _ = acc;
+        calls += 1usize;
+    });
+
+    // Total calls = warmup + samples * iters_per_sample = 2 + 5 * 10 = 52
+    assert.eqUsize(calls, 52usize, "exact invocation count");
+    assert.eqStr(res.name, "spin_sum", "result name");
+    assert.eqUsize(res.samples, 5usize, "result samples");
+    assert.eqUsize(res.iters_per_sample, 10usize, "result iters_per_sample");
+    assert.eqI64(cast!(i64)(res.bytes_per_op), 64i64, "result bytes_per_op");
+
+    // Quantile ordering invariants
+    assert.isTrue(res.min_ns <= res.p50_ns, "min <= p50");
+    assert.isTrue(res.p50_ns <= res.p95_ns, "p50 <= p95");
+    assert.isTrue(res.p95_ns <= res.p99_ns, "p95 <= p99");
+    assert.isTrue(res.p99_ns <= res.max_ns, "p99 <= max");
+    assert.isTrue(res.mean_ns >= cast!(f64)(res.min_ns), "mean >= min");
+    assert.isTrue(res.mean_ns <= cast!(f64)(res.max_ns), "mean <= max");
+    assert.approxEq(res.allocs_per_op, 0.0, 0.0001, "run does not track allocs");
+    assert.approxEq(res.alloc_bytes_per_op, 0.0, 0.0001, "run alloc_bytes == 0");
+
+    let text = res.format();
+    assert.startsWith(text, "spin_sum: mean=", "format starts with name");
+    assert.contains(text, "p50=", "format has p50");
+    assert.contains(text, "p95=", "format has p95");
+    assert.contains(text, "p99=", "format has p99");
+    assert.notContains(text, "allocs=", "no allocs section for untracked run");
+}
+
+@test
+func testRunnerRunTrackedMeasuresAllocations() {
+    var r = runnerNew();
+    r.withSampling(1usize, 4usize, 5usize);
+    r.withBytesPerOp(128u64);
+
+    let res = r.runTracked("list_alloc", func(a: in Allocator) {
+        var xs = List.newIn!(u64)(a.clone());
+        for i in 0u64..8u64 {
+            xs.push(i);
+        }
+        dispose(xs);
+    });
+
+    assert.eqStr(res.name, "list_alloc", "tracked name");
+    assert.eqUsize(res.samples, 4usize, "tracked samples");
+    assert.eqUsize(res.iters_per_sample, 5usize, "tracked iters_per_sample");
+    assert.isTrue(res.allocs_per_op >= 1.0, "tracked allocs_per_op >= 1");
+    assert.isTrue(res.alloc_bytes_per_op >= 64.0, "tracked alloc_bytes_per_op >= 64");
+
+    let text = res.format();
+    assert.contains(text, "allocs=", "tracked format includes allocs");
+    assert.contains(text, "bytes=", "tracked format includes bytes");
+}
+
+@test
+func testBenchResultFormatDeterministic() {
+    let basic = BenchResult {
+        name: String.from("noop"),
+        samples: 10usize,
+        iters_per_sample: 100usize,
+        min_ns: 5u64,
+        p50_ns: 10u64,
+        p95_ns: 15u64,
+        p99_ns: 18u64,
+        max_ns: 20u64,
+        mean_ns: 10.0,
+        bytes_per_op: 0u64,
+        allocs_per_op: 0.0,
+        alloc_bytes_per_op: 0.0,
+    };
+    let s1 = basic.format();
+    assert.contains(s1, "noop: mean=", "basic name/mean");
+    assert.contains(s1, "p50=10 ns p95=15 ns p99=18 ns min=5 ns max=20 ns", "basic quantiles");
+    assert.notContains(s1, "throughput=", "no throughput when bytes_per_op == 0");
+    assert.notContains(s1, "allocs=", "no allocs when allocs_per_op == 0");
+
+    let full = BenchResult {
+        name: String.from("copy_1k"),
+        samples: 10usize,
+        iters_per_sample: 100usize,
+        min_ns: 80u64,
+        p50_ns: 100u64,
+        p95_ns: 120u64,
+        p99_ns: 130u64,
+        max_ns: 150u64,
+        mean_ns: 100.0,
+        bytes_per_op: 1000u64,
+        allocs_per_op: 2.0,
+        alloc_bytes_per_op: 256.0,
+    };
+    let s2 = full.format();
+    assert.contains(s2, "throughput=", "full has throughput");
+    assert.contains(s2, "MB/s", "full has MB/s");
+    assert.contains(s2, "allocs=", "full has allocs");
+    assert.contains(s2, "bytes=", "full has bytes");
+
+    assert.eqUsize(full.totalIters(), 1000usize, "totalIters == samples * iters_per_sample");
+
+    let line1 = basic.formatLine();
+    assert.contains(line1, "BENCH noop", "formatLine starts with BENCH name");
+    assert.contains(line1, "1000 iters", "formatLine includes iters");
+    assert.contains(line1, "10.00 ns/op", "formatLine includes ns/op");
+    assert.contains(line1, "p50=10ns p95=15ns p99=18ns", "formatLine includes quantiles");
+    assert.notContains(line1, "MB/s", "formatLine omits MB/s when bytes_per_op == 0");
+    assert.notContains(line1, "allocs/op", "formatLine omits allocs when 0");
+
+    let line2 = full.formatLine();
+    assert.contains(line2, "MB/s", "full formatLine includes MB/s");
+    assert.contains(line2, "256.00 B/op", "full formatLine includes B/op");
+    assert.contains(line2, "2.00 allocs/op", "full formatLine includes allocs/op");
+
+    let go1 = basic.formatGo();
+    assert.startsWith(go1, "Benchmarknoop-", "formatGo prefixes Benchmark and cpu suffix");
+    assert.contains(go1, "\t1000\t10.00 ns/op", "formatGo tab-separated iters and ns/op");
+    assert.notContains(go1, "MB/s", "basic formatGo omits MB/s");
+
+    let go2 = full.formatGo();
+    assert.startsWith(go2, "Benchmarkcopy_1k-", "full formatGo prefix");
+    assert.contains(go2, "\t256.00 B/op\t2.00 allocs/op", "full formatGo includes B/op and allocs/op");
+    assert.contains(go2, "MB/s", "full formatGo includes MB/s");
+}
+
+@test
+func testAdaptiveRunnerAndBlackBox() {
+    var r = runnerAdaptive(15u64);
+    assert.eqI64(cast!(i64)(r.target_ms), 15i64, "adaptive target_ms");
+
+    let res = r.run("adaptive_spin", func() {
+        var acc: u64 = 0u64;
+        for i in 0u64..16u64 {
+            acc += i;
+        }
+        blackBox(acc);
+    });
+
+    assert.eqStr(res.name, "adaptive_spin", "adaptive result name");
+    assert.isTrue(res.samples >= 1usize, "adaptive samples >= 1");
+    assert.isTrue(res.totalIters() >= 1usize, "adaptive totalIters >= 1");
+    assert.isTrue(res.min_ns <= res.p50_ns, "adaptive min <= p50");
+    assert.isTrue(res.p50_ns <= res.p95_ns, "adaptive p50 <= p95");
+    assert.isTrue(res.p95_ns <= res.p99_ns, "adaptive p95 <= p99");
+    assert.isTrue(res.p99_ns <= res.max_ns, "adaptive p99 <= max");
+    assert.isTrue(res.mean_ns >= cast!(f64)(res.min_ns), "adaptive mean >= min");
+    assert.isTrue(res.mean_ns <= cast!(f64)(res.max_ns), "adaptive mean <= max");
+
+    // Switching back to fixed mode via withSampling clears target_ms
+    r.withSampling(1usize, 3usize, 4usize);
+    assert.eqI64(cast!(i64)(r.target_ms), 0i64, "withSampling resets target_ms");
+    r.withTargetMs(20u64);
+    assert.eqI64(cast!(i64)(r.target_ms), 20i64, "withTargetMs sets target_ms");
+}
+
+@benchmark
+func benchSpinSum() {
+    measure("sum64", func() {
+        var acc: u64 = 0u64;
+        for i in 0u64..64u64 {
+            acc += i;
+        }
+        blackBox(acc);
+    });
+}
+
+@benchmark
+func benchListPushTracked() {
+    measureTrackedBytes("push16", 128u64, func(a: in Allocator) {
+        var xs = List.newIn!(u64)(a.clone());
+        for i in 0u64..16u64 {
+            xs.push(i);
+        }
+        blackBox(xs);
+    });
+}

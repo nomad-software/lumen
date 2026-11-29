@@ -1,0 +1,77 @@
+// RFC 4648 hexadecimal (Base16) encoding and decoding (freestanding `*Into` and hosted helpers).
+
+// Errors returned by hexadecimal encoding and decoding functions.
+pub enum Error {
+    BufferTooSmall, // Destination slice is too small to hold the encoded or decoded output.
+    OddLength,      // Hex input has an odd number of bytes and cannot form whole octets.
+    InvalidByte,    // Hex input contains a byte outside `[0-9a-fA-F]`.
+}
+
+func hexNib(v: u8) -> u8 {
+    if v < 10u8 { return 48u8 + v; }
+    return 87u8 + v; // 'a' - 10
+}
+
+func decNib(b: u8) -> Option!(u8) {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8); }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8); }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8); }
+    return None;
+}
+
+// Encodes `src` as lowercase hexadecimal ASCII bytes into `dst`, returning bytes written (`src.len() * 2`).
+// Returns `Error.BufferTooSmall` if `dst.len() < src.len() * 2`.
+pub func encodeInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    let need = src.len() * 2usize;
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    for i in 0usize..src.len() {
+        dst[i * 2usize] = hexNib(src[i] >> 4u8);
+        dst[i * 2usize + 1usize] = hexNib(src[i] & 0x0Fu8);
+    }
+    return Ok(need);
+}
+
+// Decodes uppercase or lowercase hexadecimal ASCII bytes from `src` into `dst`, returning bytes written.
+// Returns `Error.OddLength`, `Error.BufferTooSmall`, or `Error.InvalidByte` on invalid input.
+pub func decodeInto(src: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if (src.len() % 2usize) != 0usize { return Err(Error.OddLength); }
+    let need = src.len() / 2usize;
+    if dst.len() < need { return Err(Error.BufferTooSmall); }
+    for i in 0usize..need {
+        var hi: u8 = 0u8;
+        match decNib(src[i * 2usize]) {
+            Some(v) => { hi = v; }
+            None => { return Err(Error.InvalidByte); }
+        }
+        var lo: u8 = 0u8;
+        match decNib(src[i * 2usize + 1usize]) {
+            Some(v) => { lo = v; }
+            None => { return Err(Error.InvalidByte); }
+        }
+        dst[i] = (hi << 4u8) | lo;
+    }
+    return Ok(need);
+}
+
+// Encodes `src` into an owned lowercase hexadecimal `String`.
+pub func encode(src: in [u8]) -> String {
+    var buf = List.withCap!(u8)(src.len() * 2usize);
+    for _ in 0usize..(src.len() * 2usize) { buf.push(0u8); }
+    let _ = encodeInto(src, buf).orPanic("hex encode");
+    return String.fromUtf8(buf).orPanic("hex utf8");
+}
+
+func decodeBytes(bs: in [u8]) -> Result!(List!(u8), Error) {
+    if (bs.len() % 2usize) != 0usize { return Err(Error.OddLength); }
+    let n = bs.len() / 2usize;
+    var out = List.withCap!(u8)(n);
+    for _ in 0usize..n { out.push(0u8); }
+    let _ = decodeInto(bs, out)?;
+    return Ok(out);
+}
+
+// Decodes an uppercase or lowercase hexadecimal string `s` into an owned byte `List!(u8)`.
+// Returns `Error.OddLength` or `Error.InvalidByte` on malformed input.
+pub func decode(s: in str) -> Result!(List!(u8), Error) {
+    return decodeBytes(s.bytes());
+}

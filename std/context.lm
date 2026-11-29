@@ -1,0 +1,181 @@
+// Explicit cancellation and deadline propagation.
+
+import std.time;
+import std.time.{Duration, Instant, asNs, durationSince};
+
+extern "C" {
+    func malloc(sz: usize) -> *inout u8;
+    func free(p: *inout u8);
+}
+
+// Reason why a `Context` transitioned to the cancelled state.
+pub enum CancelReason {
+    // Explicitly cancelled via `CancelGuard.cancel` or by dropping the `CancelGuard`.
+    Cancelled,
+    // Automatically cancelled because the context's deadline or timeout elapsed.
+    DeadlineExceeded,
+}
+
+struct CtxShared {
+    refs: Atomic!(usize),
+    // 0 = active, 1 = cancelled, 2 = deadline exceeded
+    state: Atomic!(u8),
+}
+
+func allocShared(init_refs: usize) -> *inout CtxShared {
+    unsafe {
+        let raw = malloc(__sizeOf!(CtxShared)());
+        if cast!(usize)(raw) == 0usize { panic("context: out of memory"); }
+        let p = cast!(*inout CtxShared)(raw);
+        __ptrWrite!(CtxShared)(p, CtxShared {
+            refs: Atomic.new!(usize)(init_refs),
+            state: Atomic.new!(u8)(0u8),
+        });
+        return p;
+    }
+}
+
+func nullShared() -> *inout CtxShared {
+    return unsafe(cast!(*inout CtxShared)(0usize));
+}
+
+func isNullShared(p: *inout CtxShared) -> bool {
+    return unsafe(cast!(usize)(p)) == 0usize;
+}
+
+func releaseShared(p: *inout CtxShared) {
+    if isNullShared(p) { return; }
+    unsafe {
+        let prev = (*p).refs.fetchSub(1usize);
+        if prev == 1usize {
+            free(cast!(*inout u8)(p));
+        }
+    }
+}
+
+// Propagatable cancellation token with an optional monotonic deadline.
+// Safe to clone and send across tasks; all clones observe the same cancellation state.
+pub struct Context {
+    shared: *inout CtxShared,
+    has_deadline: bool,
+    deadline: Instant,
+}
+
+unsafe impl Send for Context;
+
+func drop(self: inout Context) {
+    releaseShared(self.shared);
+    self.shared = nullShared();
+}
+
+// Returns a new `Context` handle sharing the same cancellation state and deadline as `self`.
+pub func clone(self: in Context) -> Context {
+    if !isNullShared(self.shared) {
+        unsafe { let _ = (*self.shared).refs.fetchAdd(1usize); }
+    }
+    return Context {
+        shared: self.shared,
+        has_deadline: self.has_deadline,
+        deadline: self.deadline,
+    };
+}
+
+// RAII cancellation handle paired with a `Context`.
+// Calling `cancel` or dropping the guard cancels the associated `Context` and all of its clones.
+pub struct CancelGuard {
+    shared: *inout CtxShared,
+}
+
+unsafe impl Send for CancelGuard;
+
+// Marks the associated `Context` as cancelled with `CancelReason.Cancelled`.
+// Idempotent: if the context was already cancelled or expired, its existing reason is preserved.
+pub func cancel(self: inout CancelGuard) {
+    if !isNullShared(self.shared) {
+        unsafe { let _ = (*self.shared).state.compareExchange(0u8, 1u8); }
+    }
+}
+
+func drop(self: inout CancelGuard) {
+    self.cancel();
+    releaseShared(self.shared);
+    self.shared = nullShared();
+}
+
+// Returns a non-cancellable root `Context` with no deadline.
+pub func background() -> Context {
+    return Context {
+        shared: nullShared(),
+        has_deadline: false,
+        deadline: time.now(),
+    };
+}
+
+// Creates a cancellable `Context` paired with its controlling `CancelGuard`.
+pub func withCancel() -> (Context, CancelGuard) {
+    let sh = allocShared(2usize);
+    let ctx = Context {
+        shared: sh,
+        has_deadline: false,
+        deadline: time.now(),
+    };
+    let guard = CancelGuard { shared: sh };
+    return (ctx, guard);
+}
+
+// Creates a `Context` that automatically expires at the monotonic `deadline`, paired with a `CancelGuard` for early cancellation.
+pub func withDeadline(deadline: Instant) -> (Context, CancelGuard) {
+    let sh = allocShared(2usize);
+    let ctx = Context {
+        shared: sh,
+        has_deadline: true,
+        deadline: deadline,
+    };
+    let guard = CancelGuard { shared: sh };
+    return (ctx, guard);
+}
+
+// Creates a `Context` that automatically expires after `timeout` elapses, paired with a `CancelGuard` for early cancellation.
+pub func withTimeout(timeout: Duration) -> (Context, CancelGuard) {
+    let cur = time.now();
+    let dl = Instant { ticks_ns: cur.ticks_ns +% timeout.asNs() };
+    return withDeadline(dl);
+}
+
+// Returns `true` if this `Context` has been cancelled or its deadline has passed.
+pub func isCancelled(self: in Context) -> bool {
+    if !isNullShared(self.shared) {
+        let cur = unsafe((*self.shared).state.load());
+        if cur != 0u8 { return true; }
+    }
+    if self.has_deadline {
+        let cur = time.now();
+        if cur.ticks_ns >= self.deadline.ticks_ns {
+            if !isNullShared(self.shared) {
+                unsafe { let _ = (*self.shared).state.compareExchange(0u8, 2u8); }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns the `CancelReason` if this `Context` is cancelled or expired, or `None` if it is still active.
+pub func reason(self: in Context) -> Option!(CancelReason) {
+    if !self.isCancelled() { return None; }
+    if !isNullShared(self.shared) {
+        let st = unsafe((*self.shared).state.load());
+        if st == 2u8 { return Some(CancelReason.DeadlineExceeded); }
+    }
+    return Some(CancelReason.Cancelled);
+}
+
+// Returns the remaining `Duration` until this context's deadline (`0` if already elapsed), or `None` if it has no deadline.
+pub func remaining(self: in Context) -> Option!(Duration) {
+    if !self.has_deadline { return None; }
+    let cur = time.now();
+    if cur.ticks_ns >= self.deadline.ticks_ns {
+        return Some(time.ns(0u64));
+    }
+    return Some(self.deadline.durationSince(cur));
+}

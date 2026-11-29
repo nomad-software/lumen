@@ -1,0 +1,11 @@
+// EXPECT_ERROR: closure
+func callInout(f: inout func()) { f(); }
+func consume(s: own String) { let _ = s.len(); }
+func main() {
+    let s = String.from("hi");
+    callInout(func() {
+        callInout(func() {
+            consume(s);
+        });
+    });
+}

@@ -1,0 +1,236 @@
+// Exhaustive unit tests for std.algorithm.sets.
+
+import std.iter;
+import std.iter.{ListIntoIter, EmptyIter, intoIter, collectList, empty};
+import std.cmp.{Ordering};
+import std.testing.assert;
+
+struct TaggedOrd {
+    val: i64,
+    src: i64,
+}
+
+func cmp(self: in TaggedOrd, other: in TaggedOrd) -> Ordering {
+    if self.val < other.val { return Ordering.Less; }
+    if self.val > other.val { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+impl Ord for TaggedOrd;
+
+func listOf(xs: in [i64]) -> List!(i64) {
+    var out = List.withCap!(i64)(xs.len());
+    for i in 0usize..xs.len() { out.push(xs[i]); }
+    return out;
+}
+
+func assertListI64(got: in [i64], exp: in [i64], msg: in str) {
+    assert.eqUsize(got.len(), exp.len(), msg);
+    for i in 0usize..got.len() {
+        assert.eqI64(got[i], exp[i], msg);
+    }
+}
+
+@test
+func testUnion() {
+    // Empty cases
+    let ee = collectList!(i64, UnionIter!(i64, EmptyIter!(i64), EmptyIter!(i64)))(
+        empty!(i64)().union!(i64, EmptyIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(ee.len(), 0usize, "union empty+empty");
+
+    let el = collectList!(i64, UnionIter!(i64, EmptyIter!(i64), ListIntoIter!(i64)))(
+        empty!(i64)().union!(i64, EmptyIter!(i64), ListIntoIter!(i64))(listOf([1i64, 3i64]).intoIter())
+    );
+    assertListI64(el, [1i64, 3i64], "union empty+nonempty");
+
+    let le = collectList!(i64, UnionIter!(i64, ListIntoIter!(i64), EmptyIter!(i64)))(
+        listOf([2i64, 4i64]).intoIter().union!(i64, ListIntoIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assertListI64(le, [2i64, 4i64], "union nonempty+empty");
+
+    // Disjoint
+    let disj = collectList!(i64, UnionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 3i64, 5i64]).intoIter().union!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64, 6i64]).intoIter())
+    );
+    assertListI64(disj, [1i64, 2i64, 3i64, 4i64, 5i64, 6i64], "union disjoint");
+
+    // Identical
+    let ident = collectList!(i64, UnionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 3i64]).intoIter().union!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64, 3i64]).intoIter())
+    );
+    assertListI64(ident, [1i64, 2i64, 3i64], "union identical");
+
+    // Overlapping with different lengths
+    let ov = collectList!(i64, UnionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 5i64, 8i64]).intoIter().union!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 3i64, 5i64, 6i64, 9i64, 10i64]).intoIter())
+    );
+    assertListI64(ov, [1i64, 2i64, 3i64, 5i64, 6i64, 8i64, 9i64, 10i64], "union overlapping");
+}
+
+@test
+func testIntersection() {
+    let ee = collectList!(i64, IntersectionIter!(i64, EmptyIter!(i64), EmptyIter!(i64)))(
+        empty!(i64)().intersection!(i64, EmptyIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(ee.len(), 0usize, "inter empty+empty");
+
+    let el = collectList!(i64, IntersectionIter!(i64, EmptyIter!(i64), ListIntoIter!(i64)))(
+        empty!(i64)().intersection!(i64, EmptyIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64]).intoIter())
+    );
+    assert.eqUsize(el.len(), 0usize, "inter empty+nonempty");
+
+    let le = collectList!(i64, IntersectionIter!(i64, ListIntoIter!(i64), EmptyIter!(i64)))(
+        listOf([1i64, 2i64]).intoIter().intersection!(i64, ListIntoIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(le.len(), 0usize, "inter nonempty+empty");
+
+    let disj = collectList!(i64, IntersectionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 3i64, 5i64]).intoIter().intersection!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64, 6i64]).intoIter())
+    );
+    assert.eqUsize(disj.len(), 0usize, "inter disjoint");
+
+    let ident = collectList!(i64, IntersectionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 3i64]).intoIter().intersection!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64, 3i64]).intoIter())
+    );
+    assertListI64(ident, [1i64, 2i64, 3i64], "inter identical");
+
+    let ov = collectList!(i64, IntersectionIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 4i64, 6i64, 8i64]).intoIter().intersection!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 3i64, 6i64, 7i64, 8i64, 9i64]).intoIter())
+    );
+    assertListI64(ov, [2i64, 6i64, 8i64], "inter overlapping");
+}
+
+@test
+func testDifference() {
+    let ee = collectList!(i64, DifferenceIter!(i64, EmptyIter!(i64), EmptyIter!(i64)))(
+        empty!(i64)().difference!(i64, EmptyIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(ee.len(), 0usize, "diff empty-empty");
+
+    let el = collectList!(i64, DifferenceIter!(i64, EmptyIter!(i64), ListIntoIter!(i64)))(
+        empty!(i64)().difference!(i64, EmptyIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64]).intoIter())
+    );
+    assert.eqUsize(el.len(), 0usize, "diff empty-nonempty");
+
+    let le = collectList!(i64, DifferenceIter!(i64, ListIntoIter!(i64), EmptyIter!(i64)))(
+        listOf([1i64, 2i64, 3i64]).intoIter().difference!(i64, ListIntoIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assertListI64(le, [1i64, 2i64, 3i64], "diff nonempty-empty");
+
+    let disj = collectList!(i64, DifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 3i64, 5i64]).intoIter().difference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64, 6i64]).intoIter())
+    );
+    assertListI64(disj, [1i64, 3i64, 5i64], "diff disjoint");
+
+    let ident = collectList!(i64, DifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 3i64]).intoIter().difference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64, 3i64]).intoIter())
+    );
+    assert.eqUsize(ident.len(), 0usize, "diff identical");
+
+    let ov = collectList!(i64, DifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 3i64, 5i64, 7i64, 9i64]).intoIter().difference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64, 5i64, 8i64]).intoIter())
+    );
+    assertListI64(ov, [1i64, 3i64, 7i64, 9i64], "diff overlapping");
+}
+
+@test
+func testSymmetricDifference() {
+    let ee = collectList!(i64, SymmetricDifferenceIter!(i64, EmptyIter!(i64), EmptyIter!(i64)))(
+        empty!(i64)().symmetricDifference!(i64, EmptyIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assert.eqUsize(ee.len(), 0usize, "symdiff empty^empty");
+
+    let el = collectList!(i64, SymmetricDifferenceIter!(i64, EmptyIter!(i64), ListIntoIter!(i64)))(
+        empty!(i64)().symmetricDifference!(i64, EmptyIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64]).intoIter())
+    );
+    assertListI64(el, [2i64, 4i64], "symdiff empty^nonempty");
+
+    let le = collectList!(i64, SymmetricDifferenceIter!(i64, ListIntoIter!(i64), EmptyIter!(i64)))(
+        listOf([1i64, 3i64]).intoIter().symmetricDifference!(i64, ListIntoIter!(i64), EmptyIter!(i64))(empty!(i64)())
+    );
+    assertListI64(le, [1i64, 3i64], "symdiff nonempty^empty");
+
+    let disj = collectList!(i64, SymmetricDifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 3i64]).intoIter().symmetricDifference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 4i64]).intoIter())
+    );
+    assertListI64(disj, [1i64, 2i64, 3i64, 4i64], "symdiff disjoint");
+
+    let ident = collectList!(i64, SymmetricDifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 3i64]).intoIter().symmetricDifference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64, 3i64]).intoIter())
+    );
+    assert.eqUsize(ident.len(), 0usize, "symdiff identical");
+
+    let ov = collectList!(i64, SymmetricDifferenceIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        listOf([1i64, 2i64, 4i64, 5i64]).intoIter().symmetricDifference!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([2i64, 3i64, 5i64, 6i64]).intoIter())
+    );
+    assertListI64(ov, [1i64, 3i64, 4i64, 6i64], "symdiff overlapping");
+}
+
+@test
+func testMergeSortedAndStability() {
+    let ee = collectList!(i64, MergeSortedIter!(i64, EmptyIter!(i64), EmptyIter!(i64)))(
+        mergeSorted!(i64, EmptyIter!(i64), EmptyIter!(i64))(empty!(i64)(), empty!(i64)())
+    );
+    assert.eqUsize(ee.len(), 0usize, "merge empty+empty");
+
+    let el = collectList!(i64, MergeSortedIter!(i64, EmptyIter!(i64), ListIntoIter!(i64)))(
+        mergeSorted!(i64, EmptyIter!(i64), ListIntoIter!(i64))(empty!(i64)(), listOf([1i64, 2i64]).intoIter())
+    );
+    assertListI64(el, [1i64, 2i64], "merge empty+nonempty");
+
+    let le = collectList!(i64, MergeSortedIter!(i64, ListIntoIter!(i64), EmptyIter!(i64)))(
+        mergeSorted!(i64, ListIntoIter!(i64), EmptyIter!(i64))(listOf([1i64, 2i64]).intoIter(), empty!(i64)())
+    );
+    assertListI64(le, [1i64, 2i64], "merge nonempty+empty");
+
+    // Preserves duplicates across and within inputs
+    let m = collectList!(i64, MergeSortedIter!(i64, ListIntoIter!(i64), ListIntoIter!(i64)))(
+        mergeSorted!(i64, ListIntoIter!(i64), ListIntoIter!(i64))(listOf([1i64, 2i64, 2i64, 5i64]).intoIter(), listOf([2i64, 3i64, 5i64]).intoIter())
+    );
+    assertListI64(m, [1i64, 2i64, 2i64, 2i64, 3i64, 5i64, 5i64], "merge preserves duplicates");
+
+    // Stability: equal elements from `a` come before equal elements from `b`
+    var a = List.new!(TaggedOrd)();
+    a.push(TaggedOrd { val: 1i64, src: 1i64 });
+    a.push(TaggedOrd { val: 2i64, src: 1i64 });
+    var b = List.new!(TaggedOrd)();
+    b.push(TaggedOrd { val: 1i64, src: 2i64 });
+    b.push(TaggedOrd { val: 2i64, src: 2i64 });
+    let merged = collectList!(TaggedOrd, MergeSortedIter!(TaggedOrd, ListIntoIter!(TaggedOrd), ListIntoIter!(TaggedOrd)))(
+        mergeSorted!(TaggedOrd, ListIntoIter!(TaggedOrd), ListIntoIter!(TaggedOrd))(a.intoIter(), b.intoIter())
+    );
+    assert.eqUsize(merged.len(), 4usize, "merged tagged len");
+    assert.eqI64(merged[0usize].val, 1i64, "m[0].val");
+    assert.eqI64(merged[0usize].src, 1i64, "m[0] from a");
+    assert.eqI64(merged[1usize].val, 1i64, "m[1].val");
+    assert.eqI64(merged[1usize].src, 2i64, "m[1] from b");
+    assert.eqI64(merged[2usize].val, 2i64, "m[2].val");
+    assert.eqI64(merged[2usize].src, 1i64, "m[2] from a");
+    assert.eqI64(merged[3usize].val, 2i64, "m[3].val");
+    assert.eqI64(merged[3usize].src, 2i64, "m[3] from b");
+}
+
+@test
+func testSetAlgebraChainingWithStrings() {
+    var a = List.new!(String)();
+    a.push(String.from("apple"));
+    a.push(String.from("cherry"));
+    a.push(String.from("date"));
+
+    var b = List.new!(String)();
+    b.push(String.from("banana"));
+    b.push(String.from("cherry"));
+
+    var c = List.new!(String)();
+    c.push(String.from("banana"));
+    c.push(String.from("date"));
+
+    // (a ∪ b) \ c = ["apple", "cherry"]
+    let ab = union!(String, ListIntoIter!(String), ListIntoIter!(String))(a.intoIter(), b.intoIter());
+    let diff = difference!(String, UnionIter!(String, ListIntoIter!(String), ListIntoIter!(String)), ListIntoIter!(String))(ab, c.intoIter());
+    let res = collectList!(String, DifferenceIter!(String, UnionIter!(String, ListIntoIter!(String), ListIntoIter!(String)), ListIntoIter!(String)))(diff);
+    assert.eqUsize(res.len(), 2usize, "chained String set ops len");
+    assert.eqStr(res[0usize], "apple", "res[0]");
+    assert.eqStr(res[1usize], "cherry", "res[1]");
+}

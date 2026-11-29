@@ -1,0 +1,75 @@
+// Trap testing and manual test suite reporting.
+
+import std.os;
+import std.io;
+
+extern "C" {
+    func lm_rt_fork_quiet() -> i64;
+    func lm_rt_exit_raw(code: i32);
+    func lm_rt_wait_trapped(pid: i64) -> bool;
+}
+
+// Runs `f` in an isolated child process and returns true iff it traps/panics.
+// Only valid when executed under `lumen test`.
+pub func expectTrap(f: inout func()) -> bool {
+    if os.getenv("LUMEN_TEST_RUNNER").isNone() {
+        panic("std.testing.expectTrap is only valid under 'lumen test'");
+    }
+    let pid = unsafe(lm_rt_fork_quiet());
+    if pid < 0i64 {
+        panic("std.testing.expectTrap failed to fork worker subprocess");
+    }
+    if pid == 0i64 {
+        f();
+        unsafe(lm_rt_exit_raw(0));
+    }
+    return unsafe(lm_rt_wait_trapped(pid));
+}
+
+// Manual test suite accumulator that tracks passed, failed, and skipped test counts.
+pub struct TestSuite {
+    // Display name of the test suite.
+    pub name: String,
+    // Total number of recorded passing tests.
+    pub passed: usize,
+    // Total number of recorded failing tests.
+    pub failed: usize,
+    // Total number of recorded skipped tests.
+    pub skipped: usize,
+}
+
+// Creates a new `TestSuite` named `name` with all counters initialized to zero.
+pub func testSuiteNew(name: in str) -> TestSuite {
+    return TestSuite {
+        name: String.from(name),
+        passed: 0usize,
+        failed: 0usize,
+        skipped: 0usize,
+    };
+}
+
+// Records a passing test `test_name` and prints a `PASS` line to standard output.
+pub func pass(self: inout TestSuite, test_name: in str) {
+    self.passed += 1usize;
+    io.printf("  PASS %s\n", test_name);
+}
+
+// Records a failing test `test_name` with `reason` and prints a `FAIL` line to standard error.
+pub func fail(self: inout TestSuite, test_name: in str, reason: in str) {
+    self.failed += 1usize;
+    io.eprintf("  FAIL %s: %s\n", test_name, reason);
+}
+
+// Records a skipped test `test_name` with `reason` and prints a `SKIP` line to standard output.
+pub func skip(self: inout TestSuite, test_name: in str, reason: in str) {
+    self.skipped += 1usize;
+    io.printf("  SKIP %s (%s)\n", test_name, reason);
+}
+
+// Prints the suite summary line and returns `0` if `self.failed == 0`, or `1` otherwise.
+pub func summary(self: in TestSuite) -> i32 {
+    io.printf("=== %s: %u passed, %u failed, %u skipped ===\n",
+              self.name, self.passed, self.failed, self.skipped);
+    if self.failed > 0usize { return 1; }
+    return 0;
+}
