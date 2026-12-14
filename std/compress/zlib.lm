@@ -15,7 +15,7 @@ pub enum Error {
 }
 
 func adler32Sum(bs: in [u8]) -> u32 {
-    var a = hash.adler32New();
+    var a = hash.Adler32.new();
     a.write(bs);
     return a.finish();
 }

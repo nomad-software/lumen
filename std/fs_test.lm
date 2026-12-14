@@ -35,7 +35,7 @@ func testFileCreateOpenReadWriteSeekTruncateSyncStatClose() {
     let p = path.join(dir, "sample.bin");
 
     // create + write + sync + fileStat + truncate + close
-    var f = assert.isOk(create(p), "create file");
+    var f = assert.isOk(File.create(p), "create file");
     let w1 = assert.isOk(f.write("hello world!".bytes()), "write 12 bytes");
     assert.eqUsize(w1, 12usize, "wrote 12");
     let _ = assert.isOk(f.sync(), "sync file");
@@ -64,12 +64,12 @@ func testFileCreateOpenReadWriteSeekTruncateSyncStatClose() {
     match f.fileStat() { Err(Error.InvalidInput) => {} _ => { assert.fail("fileStat closed"); } }
 
     // openAppend adds bytes to end
-    var fa = assert.isOk(openAppend(p), "openAppend");
+    var fa = assert.isOk(File.openAppend(p), "openAppend");
     let _ = assert.isOk(fa.write("-lumen".bytes()), "append -lumen");
     let _ = assert.isOk(fa.close(), "close append");
 
     // open + seek (Start, Current, End) + read
-    var fr = assert.isOk(open(p), "open read");
+    var fr = assert.isOk(File.open(p), "open read");
     let pos_end = assert.isOk(fr.seek(SeekFrom.End(-5i64)), "seek End -5");
     assert.eqI64(cast!(i64)(pos_end), 6i64, "pos 6");
     var buf5: [5]u8 = [0u8; 5];
@@ -89,7 +89,7 @@ func testFileCreateOpenReadWriteSeekTruncateSyncStatClose() {
 
     // Missing file returns Err
     let missing = path.join(dir, "nope.txt");
-    let _ = assert.isErr(open(missing), "open missing fails");
+    let _ = assert.isErr(File.open(missing), "open missing fails");
 
     // Cleanup
     let _ = assert.isOk(remove(p), "remove sample");
@@ -206,7 +206,7 @@ func testMappedFileReadOnlyReadWriteAndEmpty() {
     let _ = assert.isOk(writeFile(p_nonempty, "memory mapped!"), "write mmap file");
     let _ = assert.isOk(writeFile(p_empty, ""), "write empty mmap file");
 
-    let mro = assert.isOk(mapReadOnly(p_nonempty), "mapReadOnly");
+    let mro = assert.isOk(MappedFile.openReadOnly(p_nonempty), "MappedFile.openReadOnly");
     assert.eqUsize(mro.len(), 14usize, "mro len 14");
     var got_ro = String.new();
     mro.withBytes(func(bs: in [u8]) {
@@ -214,7 +214,7 @@ func testMappedFileReadOnlyReadWriteAndEmpty() {
     });
     assert.eqStr(got_ro, "memory mapped!", "mro contents");
 
-    let mrw = assert.isOk(mapReadWrite(p_nonempty), "mapReadWrite");
+    let mrw = assert.isOk(MappedFile.openReadWrite(p_nonempty), "MappedFile.openReadWrite");
     assert.eqUsize(mrw.len(), 14usize, "mrw len 14");
     var got_rw = String.new();
     mrw.withBytes(func(bs: in [u8]) {
@@ -223,15 +223,15 @@ func testMappedFileReadOnlyReadWriteAndEmpty() {
     assert.eqStr(got_rw, "memory mapped!", "mrw contents");
 
     // Empty file maps with len 0 and empty slice
-    let me = assert.isOk(mapReadOnly(p_empty), "mapReadOnly empty");
+    let me = assert.isOk(MappedFile.openReadOnly(p_empty), "MappedFile.openReadOnly empty");
     assert.eqUsize(me.len(), 0usize, "empty mmap len 0");
     var empty_len: usize = 99usize;
     me.withBytes(func(bs: in [u8]) { empty_len = bs.len(); });
     assert.eqUsize(empty_len, 0usize, "empty withBytes len 0");
 
     // Missing file returns Err
-    let _ = assert.isErr(mapReadOnly(path.join(dir, "missing")), "mapReadOnly missing");
-    let _ = assert.isErr(mapReadWrite(path.join(dir, "missing")), "mapReadWrite missing");
+    let _ = assert.isErr(MappedFile.openReadOnly(path.join(dir, "missing")), "MappedFile.openReadOnly missing");
+    let _ = assert.isErr(MappedFile.openReadWrite(path.join(dir, "missing")), "MappedFile.openReadWrite missing");
 
     let _ = assert.isOk(remove(p_nonempty), "rm nonempty");
     let _ = assert.isOk(remove(p_empty), "rm empty");
@@ -246,7 +246,7 @@ func testTempFileDropAndPersist() {
     // Unpersisted TempFile is deleted on drop
     var dropped_path = String.new();
     {
-        var tf = assert.isOk(tempFileCreate(path.join(dir, "ephemeral_")), "tempFileCreate 1");
+        var tf = assert.isOk(TempFile.create(path.join(dir, "ephemeral_")), "TempFile.create 1");
         dropped_path = tf.path_str.clone();
         assert.isTrue(exists(dropped_path), "temp file exists before drop");
         let _ = assert.isOk(tf.file.write("temp data".bytes()), "write temp");
@@ -256,7 +256,7 @@ func testTempFileDropAndPersist() {
     // Persisted TempFile survives drop at destination
     let dest = path.join(dir, "persisted.txt");
     {
-        var tf2 = assert.isOk(tempFileCreate(path.join(dir, "keep_")), "tempFileCreate 2");
+        var tf2 = assert.isOk(TempFile.create(path.join(dir, "keep_")), "TempFile.create 2");
         let _ = assert.isOk(tf2.file.write("kept forever".bytes()), "write temp 2");
         let _ = assert.isOk(tf2.persist(dest), "persist temp");
         assert.eqStr(tf2.path_str, dest, "path_str updated after persist");
@@ -277,7 +277,7 @@ func testOsFsConfinementAndMemFs() {
     let _ = assert.isOk(mkdir(sub), "mkdir osfs sub");
     let _ = assert.isOk(writeFile(outside, "secret"), "write outside file");
 
-    var ofs = osFsNew(dir);
+    var ofs = OsFs.new(dir);
     let txt = fsRoundTrip!(OsFs)(ofs, "sub/note.txt", "confined ok");
     assert.eqStr(txt, "confined ok", "OsFs round-trip");
     assert.isTrue(ofs.pathExists("./sub/note.txt"), "OsFs dot segment allowed");
@@ -320,7 +320,7 @@ func testOsFsConfinementAndMemFs() {
     let _ = assert.isOk(remove(outside), "rm outside");
 
     // MemFs tests: create, read, overwrite, normalize, missing
-    var mfs = memFsNew();
+    var mfs = MemFs.new();
     assert.isFalse(mfs.pathExists("a/b.txt"), "memfs initially empty");
     let _ = assert.isErr(mfs.readFile("a/b.txt"), "memfs missing Err");
     let v1 = fsRoundTrip!(MemFs)(mfs, "a/./b.txt", "version 1");

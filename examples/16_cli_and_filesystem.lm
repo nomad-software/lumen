@@ -19,7 +19,7 @@ func strEq(a: in str, b: in str) -> bool {
 
 func main() -> i32 {
     // 1. Define a CLI parser with flags and options (`std.cli`).
-    var parser = cli.cliParserNew("note-tool", "Inspect virtual project files");
+    var parser = cli.CliParser.new("note-tool", "Inspect virtual project files");
     parser.addFlag("verbose", "v", "Enable verbose output");
     parser.addOption("format", "f", "Output format (short|full)");
 
@@ -62,7 +62,7 @@ func main() -> i32 {
     let dir = path.parent(normalized);
 
     // 3. Sandboxed in-memory filesystem (`std.fs.MemFs`) — great for tests and demos.
-    var mfs = fs.memFsNew();
+    var mfs = fs.MemFs.new();
     mfs.writeText("docs/guide.md", "# Lumen Guide\nMemory-safe systems programming.\n").orPanic("write");
     let exists = mfs.pathExists(normalized);
 

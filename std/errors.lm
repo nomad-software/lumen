@@ -17,7 +17,7 @@ pub struct ErrorContext {
 }
 
 // Creates an `ErrorContext` with the given `context` and `cause` descriptions.
-pub func wrap(context: in str, cause: in str) -> ErrorContext {
+pub func ErrorContext.wrap(context: in str, cause: in str) -> ErrorContext {
     return ErrorContext {
         context: String.from(context),
         cause: String.from(cause),
@@ -25,7 +25,7 @@ pub func wrap(context: in str, cause: in str) -> ErrorContext {
 }
 
 // Wraps any error implementing `Error` with additional `context`.
-pub func wrapError!(E: Error)(context: in str, err: in E) -> ErrorContext {
+pub func ErrorContext.wrapError!(E: Error)(context: in str, err: in E) -> ErrorContext {
     return ErrorContext {
         context: String.from(context),
         cause: err.message(),

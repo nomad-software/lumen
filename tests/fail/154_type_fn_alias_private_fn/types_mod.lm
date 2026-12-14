@@ -1,0 +1,3 @@
+pub struct Btn {
+    pub id: i32,
+}

@@ -42,7 +42,7 @@ pub struct Sha512 {
 }
 
 // Creates a new SHA-512 hasher initialized with the FIPS 180-4 SHA-512 initial hash values.
-pub func sha512New() -> Sha512 {
+pub func Sha512.new() -> Sha512 {
     return Sha512 {
         h: [
             0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
@@ -57,7 +57,7 @@ pub func sha512New() -> Sha512 {
 
 // Creates a new SHA-384 hasher initialized with the FIPS 180-4 SHA-384 initial hash values.
 // Finalize with `finish384` to obtain the truncated 48-byte SHA-384 digest.
-pub func sha384New() -> Sha512 {
+pub func Sha512.new384() -> Sha512 {
     return Sha512 {
         h: [
             0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64, 0x9159015a3070dd17u64, 0x152fecd8f70e5939u64,
@@ -190,7 +190,7 @@ pub func finish(self: inout Sha512) -> [64]u8 {
     return out;
 }
 
-// Finalizes a SHA-384 hasher (created via `sha384New`) and returns the 48-byte SHA-384 digest.
+// Finalizes a SHA-384 hasher (created via `Sha512.new384`) and returns the 48-byte SHA-384 digest.
 // Mutates the hasher state; do not call `write` or `finish384` again on the same instance.
 pub func finish384(self: inout Sha512) -> [48]u8 {
     let full = self.finish();
@@ -201,7 +201,7 @@ pub func finish384(self: inout Sha512) -> [48]u8 {
 
 // Computes the 64-byte SHA-512 digest of `data` in one shot.
 pub func hash(data: in [u8]) -> [64]u8 {
-    var st = sha512New();
+    var st = Sha512.new();
     st.write(data);
     return st.finish();
 }
@@ -214,7 +214,7 @@ pub func hashHex(data: in [u8]) -> String {
 
 // Computes the 48-byte SHA-384 digest of `data` in one shot.
 pub func hash384(data: in [u8]) -> [48]u8 {
-    var st = sha384New();
+    var st = Sha512.new384();
     st.write(data);
     return st.finish384();
 }

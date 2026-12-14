@@ -22,7 +22,7 @@ func triple(x: own i64) -> i64 {
 func main() -> i32 {
     // 1. Hash Map (`Map!(K, V)`): word frequency counter.
     let words: [6]str = ["lumen", "fast", "safe", "lumen", "safe", "lumen"];
-    var counts = collections.mapNew!(String, i64)();
+    var counts = collections.Map.new!(String, i64)();
     for i in 0usize..words.len() {
         let key = String.from(words[i]);
         let updated = counts.with(key, func(v: inout i64) {
@@ -35,8 +35,8 @@ func main() -> i32 {
     let lumen_count = counts.get(String.from("lumen")).orPanic("lumen count");
 
     // 2. Hash Set (`Set!(T)`) operations.
-    var s1 = collections.setNew!(i64)();
-    var s2 = collections.setNew!(i64)();
+    var s1 = collections.Set.new!(i64)();
+    var s2 = collections.Set.new!(i64)();
     let _ = s1.insert(1i64);
     let _ = s1.insert(2i64);
     let _ = s2.insert(2i64);
@@ -44,7 +44,7 @@ func main() -> i32 {
     s1.unionWith(s2);
 
     // 3. Max-Heap priority queue (`BinaryHeap!(T)`).
-    var heap = collections.binaryHeapNew!(i64)();
+    var heap = collections.BinaryHeap.new!(i64)();
     heap.push(15i64);
     heap.push(42i64);
     heap.push(7i64);
@@ -52,7 +52,7 @@ func main() -> i32 {
     let highest = heap.pop().orPanic("max element");
 
     // 4. Ordered BTreeMap (`BTreeMap!(K, V)`).
-    var scores = collections.btreeMapNew!(i64, String)();
+    var scores = collections.BTreeMap.new!(i64, String)();
     let _ = scores.insert(95i64, String.from("Alice"));
     let _ = scores.insert(72i64, String.from("Bob"));
     let _ = scores.insert(88i64, String.from("Carol"));

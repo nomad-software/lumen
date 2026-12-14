@@ -160,7 +160,7 @@ func bytesToLossyString(bs: in [u8]) -> String {
 }
 
 func runSingleJob(job: in TestJob, job_idx: usize) -> TestOutcome {
-    var cmd = process.commandNew(job.bin_path);
+    var cmd = process.Command.new(job.bin_path);
     cmd.arg("--run-idx");
     let idx_s = fmt.u64Str(cast!(u64)(job.idx));
     cmd.arg(idx_s);
@@ -321,7 +321,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
 
     var seed = opts.seed;
     if opts.deterministic && !opts.has_seed {
-        seed = time.now().ticks_ns ^ cast!(u64)(os.pid());
+        seed = time.Instant.now().ticks_ns ^ cast!(u64)(os.pid());
         if seed == 0u64 { seed = 1u64; }
     }
 
@@ -414,7 +414,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
 
         var c_tf_opt: Option!(fs.TempFile) = None;
         var c_file = String.new();
-        match fs.tempFileCreate("/tmp/lumen_test_c_") {
+        match fs.TempFile.create("/tmp/lumen_test_c_") {
             Ok(tf_c) => {
                 var t = tf_c;
                 if !writeAllToTestFile(t.file, c_out.bytes()) {
@@ -434,7 +434,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
         }
         var bin_tf_opt: Option!(fs.TempFile) = None;
         var bin_path = String.new();
-        match fs.tempFileCreate("/tmp/lumen_test_bin_") {
+        match fs.TempFile.create("/tmp/lumen_test_bin_") {
             Ok(tf_b) => {
                 var t = tf_b;
                 let _ = fs.close(t.file);
@@ -462,7 +462,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             }
         }
 
-        var cc_cmd = process.commandNew(cc_bin);
+        var cc_cmd = process.Command.new(cc_bin);
         cc_cmd.arg("-std=c11");
         cc_cmd.arg("-fno-strict-aliasing");
         if opts.release {
@@ -731,7 +731,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
 
         var c_tf_opt: Option!(fs.TempFile) = None;
         var c_file = String.new();
-        match fs.tempFileCreate("/tmp/lumen_bench_c_") {
+        match fs.TempFile.create("/tmp/lumen_bench_c_") {
             Ok(tf_c) => {
                 var t = tf_c;
                 if !writeAllToTestFile(t.file, c_out.bytes()) {
@@ -751,7 +751,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
         }
         var bin_tf_opt: Option!(fs.TempFile) = None;
         var bin_path = String.new();
-        match fs.tempFileCreate("/tmp/lumen_bench_bin_") {
+        match fs.TempFile.create("/tmp/lumen_bench_bin_") {
             Ok(tf_b) => {
                 var t = tf_b;
                 let _ = fs.close(t.file);
@@ -780,7 +780,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             }
         }
 
-        var cc_cmd = process.commandNew(cc_bin);
+        var cc_cmd = process.Command.new(cc_bin);
         cc_cmd.arg("-std=c11");
         cc_cmd.arg("-fno-strict-aliasing");
         if release {
@@ -851,7 +851,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             }
             if be.skip_reason >= 0 { continue; }
 
-            var cmd = process.commandNew(bin_path);
+            var cmd = process.Command.new(bin_path);
             cmd.arg("--run-bench-idx");
             let idx_s = fmt.u64Str(cast!(u64)(bi));
             cmd.arg(idx_s);

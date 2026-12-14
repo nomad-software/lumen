@@ -55,7 +55,7 @@ attr_args      = attr_arg { "," attr_arg } [ "," ] ;
 attr_arg       = IDENT [ "=" literal ]
                | literal ;
 
-fn_decl        = "func" IDENT [ generics ] "(" [ params ] ")" [ "->" type ] block ;
+fn_decl        = "func" [ IDENT "." ] IDENT [ generics ] "(" [ params ] ")" [ "->" type ] block ;
 fn_sig         = "func" IDENT [ generics ] "(" [ params ] ")" [ "->" type ] ";" ;
 params         = param { "," param } [ "," ] ;
 param          = ( IDENT | "self" ) ":" [ "in" | "inout" | "own" ] type ;

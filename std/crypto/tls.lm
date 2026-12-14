@@ -112,7 +112,7 @@ pub struct RecordProtector {
 }
 
 // Derives the traffic key and 12-byte IV from `secret` via `hkdfExpandLabel` and initializes a `RecordProtector` at sequence 0.
-pub func fromTrafficSecret(suite: CipherSuite, secret: in [u8]) -> RecordProtector {
+pub func RecordProtector.fromTrafficSecret(suite: CipherSuite, secret: in [u8]) -> RecordProtector {
     var klen: usize = 16usize;
     match suite {
         CipherSuite.TlsAes128GcmSha256 => { klen = 16usize; }

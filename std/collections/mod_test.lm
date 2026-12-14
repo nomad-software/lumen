@@ -22,8 +22,8 @@ impl Hash for Collider;
 
 @test
 func testMapBasicResizeTombstonesAndCallbacks() {
-    let tr = alloc.trackingGlobal();
-    var m = mapNewIn!(i64, String)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var m = Map.newIn!(i64, String)(tr.allocator());
     let _a = m.allocator();
 
     assert.isTrue(m.isEmpty(), "new map empty");
@@ -53,7 +53,7 @@ func testMapBasicResizeTombstonesAndCallbacks() {
     assert.eqStr(assert.isSome!(String)(m.get(10i64), "get after with"), "TEN!", "mutated via with");
 
     // Resize across multiple doublings (100 entries)
-    var m2 = mapNew!(i64, i64)();
+    var m2 = Map.new!(i64, i64)();
     for i in 0i64..100i64 {
         assert.isNone!(i64)(m2.insert(i, i * 10i64), "insert new");
     }
@@ -102,7 +102,7 @@ func testMapBasicResizeTombstonesAndCallbacks() {
 
 @test
 func testMapHashCollisionsAndOom() {
-    var m = mapNew!(Collider, i64)();
+    var m = Map.new!(Collider, i64)();
     // Insert 40 colliding keys (forces linear probing and resizing under 100% collision)
     for i in 0i64..40i64 {
         assert.isNone!(i64)(m.insert(Collider { id: i }, i * 3i64), "insert collider");
@@ -128,8 +128,8 @@ func testMapHashCollisionsAndOom() {
     assert.eqI64(assert.isSome!(i64)(m.get(Collider { id: 0i64 }), "reinserted 0"), 999i64, "val 999");
 
     // OOM via tiny fixed buffer allocator returns Err(AllocError) with (key, val)
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_map = mapNewIn!(i64, String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_map = Map.newIn!(i64, String)(alloc.allocator(fb));
     let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
         oom_map.tryInsert(123i64, String.from("payload")),
         "map tryInsert OOM"
@@ -142,8 +142,8 @@ func testMapHashCollisionsAndOom() {
 
 @test
 func testSetOperationsAndOom() {
-    let tr = alloc.trackingGlobal();
-    var s = setNewIn!(i64)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var s = Set.newIn!(i64)(tr.allocator());
     let _a = s.allocator();
 
     assert.isTrue(s.isEmpty(), "set empty");
@@ -160,31 +160,31 @@ func testSetOperationsAndOom() {
     assert.eqUsize(s.len(), 2usize, "len 2");
 
     // Algebra: unionWith, intersectWith, diffWith, isSubsetOf
-    var a = setNew!(i64)();
+    var a = Set.new!(i64)();
     let _ = a.insert(1i64); let _ = a.insert(2i64); let _ = a.insert(3i64);
-    var b = setNew!(i64)();
+    var b = Set.new!(i64)();
     let _ = b.insert(2i64); let _ = b.insert(3i64); let _ = b.insert(4i64);
 
-    let empty_set = setNew!(i64)();
+    let empty_set = Set.new!(i64)();
     assert.isTrue(empty_set.isSubsetOf(a), "empty subset of a");
     assert.isTrue(a.isSubsetOf(a), "a subset of a");
     assert.isFalse(a.isSubsetOf(b), "a not subset of b");
 
-    var u = setNew!(i64)();
+    var u = Set.new!(i64)();
     u.unionWith(a);
     u.unionWith(b);
     assert.eqUsize(u.len(), 4usize, "union len 4");
     assert.isTrue(a.isSubsetOf(u), "a subset of union");
     assert.isTrue(b.isSubsetOf(u), "b subset of union");
 
-    var inter = setNew!(i64)();
+    var inter = Set.new!(i64)();
     inter.unionWith(a);
     inter.intersectWith(b);
     assert.eqUsize(inter.len(), 2usize, "inter len 2");
     assert.isTrue(inter.contains(2i64) && inter.contains(3i64), "inter {2,3}");
     assert.isTrue(inter.isSubsetOf(a) && inter.isSubsetOf(b), "inter subset of both");
 
-    var diff = setNew!(i64)();
+    var diff = Set.new!(i64)();
     diff.unionWith(a);
     diff.diffWith(b);
     assert.eqUsize(diff.len(), 1usize, "diff len 1");
@@ -194,8 +194,8 @@ func testSetOperationsAndOom() {
     assert.isTrue(diff.isEmpty(), "set clear");
 
     // OOM via tiny fixed buffer
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_set = setNewIn!(String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_set = Set.newIn!(String)(alloc.allocator(fb));
     let err = assert.isErr!(bool, alloc.AllocError!(String))(
         oom_set.tryInsert(String.from("nope")),
         "set tryInsert OOM"
@@ -206,8 +206,8 @@ func testSetOperationsAndOom() {
 
 @test
 func testDequeWrapGrowRotateWithAndOom() {
-    let tr = alloc.trackingGlobal();
-    var d = dequeNewIn!(i64)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var d = Deque.newIn!(i64)(tr.allocator());
     let _a = d.allocator();
 
     assert.isTrue(d.isEmpty(), "deque empty");
@@ -254,14 +254,14 @@ func testDequeWrapGrowRotateWithAndOom() {
 
     // Deque.with out of bounds panics
     assert.panics(func() {
-            var dq = dequeNew!(i64)();
+            var dq = Deque.new!(i64)();
             dq.pushBack(1i64);
             dq.with(1usize, func(x: inout i64) { x = 2i64; });
     }, "Deque.with out of bounds must panic");
 
     // OOM on tryPushBack and tryPushFront
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_d = dequeNewIn!(String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_d = Deque.newIn!(String)(alloc.allocator(fb));
     let e1 = assert.isErr!(void, alloc.AllocError!(String))(oom_d.tryPushBack(String.from("bk")), "tryPushBack OOM");
     let AllocError { value: v1 } = e1;
     assert.eqStr(v1, "bk", "tryPushBack returned val");
@@ -272,8 +272,8 @@ func testDequeWrapGrowRotateWithAndOom() {
 
 @test
 func testBinaryHeap() {
-    let tr = alloc.trackingGlobal();
-    var h = binaryHeapNewIn!(i64)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var h = BinaryHeap.newIn!(i64)(tr.allocator());
     let _a = h.allocator();
 
     assert.isTrue(h.isEmpty(), "heap empty");
@@ -311,8 +311,8 @@ func testBinaryHeap() {
     assert.isTrue(h.isEmpty(), "heap cleared");
 
     // OOM via tiny fixed buffer
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_h = binaryHeapNewIn!(String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_h = BinaryHeap.newIn!(String)(alloc.allocator(fb));
     let err = assert.isErr!(void, alloc.AllocError!(String))(oom_h.tryPush(String.from("hi")), "heap tryPush OOM");
     let AllocError { value } = err;
     assert.eqStr(value, "hi", "heap OOM returns value");
@@ -320,8 +320,8 @@ func testBinaryHeap() {
 
 @test
 func testBitSet() {
-    let tr = alloc.trackingGlobal();
-    var bs = bitSetNewIn(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var bs = BitSet.newIn(tr.allocator());
     let _a = bs.allocator();
 
     assert.eqUsize(bs.len(), 0usize, "empty bitset len 0");
@@ -351,10 +351,10 @@ func testBitSet() {
     assert.eqUsize(assert.isSome!(usize)(bs.firstSet(), "firstSet 64"), 64usize, "firstSet == 64");
 
     // unionWith (other longer than self) and intersectWith (other shorter than self)
-    var a = bitSetNew();
+    var a = BitSet.new();
     a.set(1usize);
     a.set(5usize);
-    var b = bitSetNew();
+    var b = BitSet.new();
     b.set(5usize);
     b.set(200usize);
 
@@ -362,7 +362,7 @@ func testBitSet() {
     assert.eqUsize(a.countOnes(), 3usize, "union countOnes 3");
     assert.isTrue(a.test(1usize) && a.test(5usize) && a.test(200usize), "union bits");
 
-    var short_mask = bitSetNew();
+    var short_mask = BitSet.new();
     short_mask.set(5usize);
     a.intersectWith(short_mask);
     assert.eqUsize(a.countOnes(), 1usize, "intersect cleared higher word");
@@ -372,8 +372,8 @@ func testBitSet() {
 
 @test
 func testBTreeMapAndBTreeSet() {
-    let tr = alloc.trackingGlobal();
-    var m = btreeMapNewIn!(i64, String)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var m = BTreeMap.newIn!(i64, String)(tr.allocator());
     let _a = m.allocator();
 
     assert.isTrue(m.isEmpty(), "btreemap empty");
@@ -417,8 +417,8 @@ func testBTreeMapAndBTreeSet() {
     assert.isTrue(m.isEmpty(), "btreemap clear");
 
     // OOM on BTreeMap.tryInsert
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_bt = btreeMapNewIn!(i64, String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_bt = BTreeMap.newIn!(i64, String)(alloc.allocator(fb));
     let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
         oom_bt.tryInsert(7i64, String.from("seven")),
         "btreemap tryInsert OOM"
@@ -429,7 +429,7 @@ func testBTreeMapAndBTreeSet() {
     assert.eqStr(rv, "seven", "btree OOM val");
 
     // BTreeSet
-    var s = btreeSetNewIn!(i64)(tr.allocator());
+    var s = BTreeSet.newIn!(i64)(tr.allocator());
     let _sa = s.allocator();
     assert.isTrue(s.isEmpty(), "btreeset empty");
     assert.isNone!(i64)(s.minKey(), "btreeset empty min");
@@ -448,18 +448,18 @@ func testBTreeMapAndBTreeSet() {
     assert.isTrue(s.isEmpty(), "btreeset clear");
 
     // Also test global constructors
-    var gm = btreeMapNew!(i64, i64)();
+    var gm = BTreeMap.new!(i64, i64)();
     let _ = gm.insert(1i64, 2i64);
-    assert.eqUsize(gm.len(), 1usize, "global btreeMapNew");
-    var gs = btreeSetNew!(i64)();
+    assert.eqUsize(gm.len(), 1usize, "global BTreeMap.new");
+    var gs = BTreeSet.new!(i64)();
     let _ = gs.insert(1i64);
-    assert.eqUsize(gs.len(), 1usize, "global btreeSetNew");
+    assert.eqUsize(gs.len(), 1usize, "global BTreeSet.new");
 }
 
 @test
 func testLruCacheEvictionRecencyAndOom() {
     // cap == 0 is clamped to 1
-    var c1 = lruCacheNew!(i64, i64)(0usize);
+    var c1 = LruCache.new!(i64, i64)(0usize);
     assert.isNone!(i64)(c1.insert(1i64, 10i64), "cap1 ins 1");
     assert.eqUsize(c1.len(), 1usize, "cap1 len 1");
     assert.isNone!(i64)(c1.insert(2i64, 20i64), "cap1 ins 2 evicts 1");
@@ -468,8 +468,8 @@ func testLruCacheEvictionRecencyAndOom() {
     assert.isTrue(c1.contains(2i64), "2 present");
 
     // Capacity 3: verify get, with, overwrite refresh recency, while contains does NOT
-    let tr = alloc.trackingGlobal();
-    var c = lruCacheNewIn!(String, i64)(tr.allocator(), 3usize);
+    let tr = alloc.TrackingAllocator.global();
+    var c = LruCache.newIn!(String, i64)(tr.allocator(), 3usize);
     let _a = c.allocator();
 
     assert.isNone!(i64)(c.get(String.from("x")), "empty get");
@@ -498,8 +498,8 @@ func testLruCacheEvictionRecencyAndOom() {
     assert.eqI64(assert.isSome!(i64)(c.get(String.from("a")), "new a"), 100i64, "new a == 100");
 
     // OOM via tiny fixed buffer
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_c = lruCacheNewIn!(i64, String)(alloc.allocator(fb), 4usize);
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_c = LruCache.newIn!(i64, String)(alloc.allocator(fb), 4usize);
     let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
         oom_c.tryInsert(9i64, String.from("nine")),
         "lru tryInsert OOM"
@@ -512,8 +512,8 @@ func testLruCacheEvictionRecencyAndOom() {
 
 @test
 func testPoolAndGenerationalHandles() {
-    let tr = alloc.trackingGlobal();
-    var p = poolNewIn!(String)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var p = Pool.newIn!(String)(tr.allocator());
     let _a = p.allocator();
 
     assert.eqUsize(p.len(), 0usize, "pool empty");
@@ -553,17 +553,17 @@ func testPoolAndGenerationalHandles() {
     assert.eqStr(assert.isSome!(String)(p.get(h2), "get h2"), "beta_mod", "h2 untouched");
     assert.eqUsize(p.len(), 2usize, "pool len 2 again");
 
-    // Also exercise poolNew global constructor
-    var gp = poolNew!(i64)();
+    // Also exercise Pool.new global constructor
+    var gp = Pool.new!(i64)();
     let gh = gp.insert(42i64);
     assert.eqI64(assert.isSome!(i64)(gp.get(gh), "gp get"), 42i64, "gp val");
 }
 
 @test
 func testMapStringsDropTrackingAndSend() {
-    let tr = alloc.trackingGlobal();
+    let tr = alloc.TrackingAllocator.global();
     {
-        var m = mapNewIn!(String, String)(tr.allocator());
+        var m = Map.newIn!(String, String)(tr.allocator());
         // Exercise varying string lengths (0, 1, 7, 8, 9, 16, 25+ bytes)
         let _ = m.insert(String.from(""), String.from("empty"));
         let _ = m.insert(String.from("a"), String.from("one"));
@@ -605,7 +605,7 @@ func testMapStringsDropTrackingAndSend() {
     assert.eqI64(cast!(i64)(alloc.stats(tr).live_bytes), 0i64, "zero live bytes after Map drop");
 
     // Verify Map!(String, i64) is Send across scope/spawn
-    var sm = mapNew!(String, i64)();
+    var sm = Map.new!(String, i64)();
     let _ = sm.insert(String.from("alpha"), 42i64);
     var out_val: i64 = 0i64;
     scope {
@@ -621,8 +621,8 @@ func testMapStringsDropTrackingAndSend() {
 
 @test
 func testIndexedMapOrderIndexingAndCallbacks() {
-    let tr = alloc.trackingGlobal();
-    var m = indexedMapNewIn!(String, i64)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var m = IndexedMap.newIn!(String, i64)(tr.allocator());
     let _a = m.allocator();
 
     assert.isTrue(m.isEmpty(), "new indexed map empty");
@@ -717,7 +717,7 @@ func testIndexedMapOrderIndexingAndCallbacks() {
     assert.eqUsize(stopped, 2usize, "each early stop at 2");
 
     // Grow across multiple table doublings and verify exact insertion order
-    var big = indexedMapNew!(i64, i64)();
+    var big = IndexedMap.new!(i64, i64)();
     for i in 0i64..120i64 {
         let k = 1000i64 - i * 7i64;
         assert.isNone!(i64)(big.insert(k, i), "insert big");
@@ -742,7 +742,7 @@ func testIndexedMapOrderIndexingAndCallbacks() {
 @test
 func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
     // 1. shiftRemove / remove preserves exact insertion order
-    var m = indexedMapNew!(i64, i64)();
+    var m = IndexedMap.new!(i64, i64)();
     for i in 0i64..6i64 {
         let _ = m.insert(i * 10i64, i);
     }
@@ -794,7 +794,7 @@ func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
     assert.isTrue(m.isEmpty(), "empty after popping all");
 
     // 4. 100% hash collision stress test with mixed swapRemove, shiftRemove, and tombstone churn
-    var cm = indexedMapNew!(Collider, i64)();
+    var cm = IndexedMap.new!(Collider, i64)();
     for i in 0i64..40i64 {
         assert.isNone!(i64)(cm.insert(Collider { id: i }, i * 5i64), "insert collider");
     }
@@ -831,8 +831,8 @@ func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
     assert.eqUsize(cm.len(), 20usize, "20 odd colliders survive churn");
 
     // 5. OOM via tiny fixed buffer allocator returns Err(AllocError) with (key, val)
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_map = indexedMapNewIn!(i64, String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_map = IndexedMap.newIn!(i64, String)(alloc.allocator(fb));
     let err = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
         oom_map.tryInsert(77i64, String.from("payload")),
         "indexedMap tryInsert OOM"
@@ -845,8 +845,8 @@ func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
 
     // Also test OOM on entries.tryPush after index table succeeds (buffer large enough for table, too small for entries)
     // Table cap=16 uses 16 + 16*8 = 144 bytes; give 160 bytes so table allocates but List!(IndexedEntry) fails
-    let fb2 = alloc.fixedBufferOwned(160usize);
-    var oom_map2 = indexedMapNewIn!(i64, String)(alloc.allocator(fb2));
+    let fb2 = alloc.FixedBufferAllocator.owned(160usize);
+    var oom_map2 = IndexedMap.newIn!(i64, String)(alloc.allocator(fb2));
     let err2 = assert.isErr!(Option!(String), alloc.AllocError!((i64, String)))(
         oom_map2.tryInsert(88i64, String.from("second")),
         "indexedMap entries tryPush OOM"
@@ -860,8 +860,8 @@ func testIndexedMapSwapShiftRemovePopCollisionsAndOom() {
 
 @test
 func testIndexedSetOperationsIterationAndOom() {
-    let tr = alloc.trackingGlobal();
-    var s = indexedSetNewIn!(i64)(tr.allocator());
+    let tr = alloc.TrackingAllocator.global();
+    var s = IndexedSet.newIn!(i64)(tr.allocator());
     let _a = s.allocator();
 
     assert.isTrue(s.isEmpty(), "indexed set empty");
@@ -930,13 +930,13 @@ func testIndexedSetOperationsIterationAndOom() {
     assert.isTrue(s.isEmpty(), "empty after removals");
 
     // Order-preserving set algebra: unionWith, intersectWith, diffWith, isSubsetOf
-    var a = indexedSetNew!(i64)();
+    var a = IndexedSet.new!(i64)();
     let _ = a.insert(3i64); let _ = a.insert(1i64); let _ = a.insert(2i64);
-    var b = indexedSetNew!(i64)();
+    var b = IndexedSet.new!(i64)();
     let _ = b.insert(2i64); let _ = b.insert(4i64); let _ = b.insert(3i64);
 
     assert.isFalse(a.isSubsetOf(b), "a not subset of b");
-    var u = indexedSetNew!(i64)();
+    var u = IndexedSet.new!(i64)();
     u.unionWith(a);
     u.unionWith(b);
     // Expected order: [3, 1, 2, 4]
@@ -948,7 +948,7 @@ func testIndexedSetOperationsIterationAndOom() {
     assert.isTrue(a.isSubsetOf(u), "a subset of u");
     assert.isTrue(b.isSubsetOf(u), "b subset of u");
 
-    var inter = indexedSetNew!(i64)();
+    var inter = IndexedSet.new!(i64)();
     inter.unionWith(a);
     inter.intersectWith(b);
     // Preserves a's order: [3, 2]
@@ -956,7 +956,7 @@ func testIndexedSetOperationsIterationAndOom() {
     assert.eqI64(assert.isSome!(i64)(inter.getIndex(0usize), "i0"), 3i64, "i0 == 3");
     assert.eqI64(assert.isSome!(i64)(inter.getIndex(1usize), "i1"), 2i64, "i1 == 2");
 
-    var diff = indexedSetNew!(i64)();
+    var diff = IndexedSet.new!(i64)();
     diff.unionWith(a);
     diff.diffWith(b);
     // Preserves a's order: [1]
@@ -964,8 +964,8 @@ func testIndexedSetOperationsIterationAndOom() {
     assert.eqI64(assert.isSome!(i64)(diff.getIndex(0usize), "d0"), 1i64, "d0 == 1");
 
     // OOM via tiny fixed buffer
-    let fb = alloc.fixedBufferOwned(4usize);
-    var oom_s = indexedSetNewIn!(String)(alloc.allocator(fb));
+    let fb = alloc.FixedBufferAllocator.owned(4usize);
+    var oom_s = IndexedSet.newIn!(String)(alloc.allocator(fb));
     let err = assert.isErr!(bool, alloc.AllocError!(String))(
         oom_s.tryInsert(String.from("oom-item")),
         "indexedSet tryInsert OOM"
@@ -976,9 +976,9 @@ func testIndexedSetOperationsIterationAndOom() {
 
 @test
 func testIndexedStringsDropTrackingAndSend() {
-    let tr = alloc.trackingGlobal();
+    let tr = alloc.TrackingAllocator.global();
     {
-        var m = indexedMapNewIn!(String, String)(tr.allocator());
+        var m = IndexedMap.newIn!(String, String)(tr.allocator());
         for i in 0i64..100i64 {
             var k = String.from("k-");
             k.push(cast!(char)(cast!(u8)(65i64 + (i % 26i64))));
@@ -994,7 +994,7 @@ func testIndexedStringsDropTrackingAndSend() {
         let _ = m.insert(String.from("final"), String.from("ok"));
         assert.eqStr(assert.isSome!(String)(m.get(String.from("final")), "final val"), "ok", "final ok");
 
-        var s = indexedSetNewIn!(String)(tr.allocator());
+        var s = IndexedSet.newIn!(String)(tr.allocator());
         let _ = s.insert(String.from("one"));
         let _ = s.insert(String.from("two"));
         let _ = s.insert(String.from("three"));
@@ -1004,10 +1004,10 @@ func testIndexedStringsDropTrackingAndSend() {
     assert.eqI64(cast!(i64)(alloc.stats(tr).live_bytes), 0i64, "zero live bytes after IndexedMap/IndexedSet drop");
 
     // Verify IndexedMap and IndexedSet are Send across scope/spawn
-    var sm = indexedMapNew!(String, i64)();
+    var sm = IndexedMap.new!(String, i64)();
     let _ = sm.insert(String.from("first"), 11i64);
     let _ = sm.insert(String.from("second"), 22i64);
-    var ss = indexedSetNew!(String)();
+    var ss = IndexedSet.new!(String)();
     let _ = ss.insert(String.from("hello"));
     var out_v: i64 = 0i64;
     var out_idx: usize = 99usize;

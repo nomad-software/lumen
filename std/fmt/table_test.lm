@@ -4,14 +4,14 @@ import std.testing.assert;
 
 @test
 func testEmptyAndSingleRows() {
-    let empty = tableWriterNew();
+    let empty = TableWriter.new();
     assert.eqStr(empty.render(), "", "empty table renders empty string");
 
-    var single_empty_row = tableWriterNew();
+    var single_empty_row = TableWriter.new();
     single_empty_row.addRow(List.new!(String)());
     assert.eqStr(single_empty_row.render(), "\n", "single 0-col row renders newline");
 
-    var one_col = tableWriterNew();
+    var one_col = TableWriter.new();
     var r1 = List.new!(String)();
     r1.push(String.from("alpha"));
     one_col.addRow(r1);
@@ -26,7 +26,7 @@ func testEmptyAndSingleRows() {
 
 @test
 func testAddRow2AndAddRow3Alignment() {
-    var tw2 = tableWriterNew();
+    var tw2 = TableWriter.new();
     tw2.addRow2("Name", "Value");
     tw2.addRow2("a", "1");
     tw2.addRow2("longer", "22");
@@ -36,7 +36,7 @@ func testAddRow2AndAddRow3Alignment() {
         "addRow2 alignment"
     );
 
-    var tw3 = tableWriterNew();
+    var tw3 = TableWriter.new();
     tw3.addRow3("ID", "Name", "Status");
     tw3.addRow3("1", "alice", "ok");
     tw3.addRow3("100", "bo", "pending");
@@ -49,7 +49,7 @@ func testAddRow2AndAddRow3Alignment() {
 
 @test
 func testRaggedRowsEmptyCellsAndUtf8() {
-    var tw = tableWriterNew();
+    var tw = TableWriter.new();
     var r1 = List.new!(String)();
     r1.push(String.from("café")); // 4 chars (5 bytes)
     r1.push(String.from("ok"));

@@ -23,7 +23,7 @@ func testShouldPanicAttribute() {
 
 @test
 func testTestSuiteCountersAndSummary() {
-    var suite = testSuiteNew("unit_suite");
+    var suite = TestSuite.new("unit_suite");
     assert.eqStr(suite.name, "unit_suite", "suite name");
     assert.eqUsize(suite.passed, 0usize, "initial passed == 0");
     assert.eqUsize(suite.failed, 0usize, "initial failed == 0");

@@ -39,7 +39,7 @@ pub struct TestSuite {
 }
 
 // Creates a new `TestSuite` named `name` with all counters initialized to zero.
-pub func testSuiteNew(name: in str) -> TestSuite {
+pub func TestSuite.new(name: in str) -> TestSuite {
     return TestSuite {
         name: String.from(name),
         passed: 0usize,

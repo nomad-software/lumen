@@ -77,7 +77,7 @@ func assertAllHelpers() {
     assert.eqSlice!(Item)(s1, s2, "eqSlice");
 
     var ticks = 0;
-    assert.eventually(time.ms(200u64), time.ms(1u64), func() -> bool {
+    assert.eventually(time.Duration.ms(200u64), time.Duration.ms(1u64), func() -> bool {
         ticks += 1;
         return ticks >= 3;
     }, "eventually ticks");
@@ -111,7 +111,7 @@ func skippedTestCase() {
 
 @test
 func benchRunnerAndSuite() {
-    var r = bench.runnerNew();
+    var r = bench.Runner.new();
     r.withBytesPerOp(16u64);
     r.withSampling(2usize, 5usize, 10usize);
     var acc = 0;
@@ -131,7 +131,7 @@ func benchRunnerAndSuite() {
     assert.isTrue(tres.allocs_per_op > 0.0, "tracked allocs > 0");
     assert.contains(tres.format(), "allocs=", "tracked bench format");
 
-    var suite = testing.testSuiteNew("manual");
+    var suite = testing.TestSuite.new("manual");
     suite.pass("a");
     suite.skip("b", "not needed");
     assert.eqI64(cast!(i64)(suite.summary()), 0i64, "manual suite passes");

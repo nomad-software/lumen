@@ -52,7 +52,7 @@ pub struct Net {
 }
 
 // Constructs an IPv4 address from four octets `a.b.c.d`.
-pub func v4(a: u8, b: u8, c: u8, d: u8) -> V4 {
+pub func V4.new(a: u8, b: u8, c: u8, d: u8) -> V4 {
     return V4 { octets: [a, b, c, d] };
 }
 
@@ -201,7 +201,7 @@ func parseAddrBytes(bs: in [u8]) -> Result!(Addr, Error) {
 
 // Parses an IPv4 dotted-quad or IPv6 colon-hex string (including `::` zero compression).
 // Returns `Err(Error.InvalidAddr)` if `s` is malformed.
-pub func parse(s: in str) -> Result!(Addr, Error) {
+pub func Addr.parse(s: in str) -> Result!(Addr, Error) {
     return parseAddrBytes(s.bytes());
 }
 
@@ -240,7 +240,7 @@ func parseNetBytes(bs: in [u8]) -> Result!(Net, Error) {
 // Parses a CIDR subnet string such as `"192.168.1.0/24"` or `"2001:db8::/32"`.
 // Returns `Err(Error.InvalidAddr)` if the address is invalid, or `Err(Error.InvalidPrefix)` if
 // the `/prefix` suffix is missing, non-numeric, or exceeds the address bit width.
-pub func parseNet(s: in str) -> Result!(Net, Error) {
+pub func Net.parse(s: in str) -> Result!(Net, Error) {
     return parseNetBytes(s.bytes());
 }
 

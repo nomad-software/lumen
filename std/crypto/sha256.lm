@@ -37,7 +37,7 @@ pub struct Sha256 {
 }
 
 // Creates a new SHA-256 hasher initialized with the FIPS 180-4 initial hash values.
-pub func sha256New() -> Sha256 {
+pub func Sha256.new() -> Sha256 {
     return Sha256 {
         h: [
             0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
@@ -155,7 +155,7 @@ pub func finish(self: inout Sha256) -> [32]u8 {
 
 // Computes the 32-byte SHA-256 digest of `data` in one shot.
 pub func hash(data: in [u8]) -> [32]u8 {
-    var st = sha256New();
+    var st = Sha256.new();
     st.write(data);
     return st.finish();
 }

@@ -1,0 +1,8 @@
+// EXPECT_ERROR: type-qualified function is not allowed here
+struct Foo { x: i32 }
+
+extern "C" {
+    func Foo.make() -> i32;
+}
+
+func main() {}

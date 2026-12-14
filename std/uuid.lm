@@ -25,7 +25,7 @@ pub struct Uuid {
 }
 
 // Constructs a `Uuid` directly from its 16 raw bytes without modifying version or variant bits.
-pub func fromBytes(b: [16]u8) -> Uuid {
+pub func Uuid.fromBytes(b: [16]u8) -> Uuid {
     return Uuid { bytes: b };
 }
 
@@ -36,7 +36,7 @@ pub func version(self: Uuid) -> u8 {
 
 // Generates a random UUIDv4 using the OS cryptographic RNG with RFC 9562 version and variant bits set.
 // Returns `Err` if the system random number generator fails.
-pub func v4() -> Result!(Uuid, String) {
+pub func Uuid.v4() -> Result!(Uuid, String) {
     var b: [16]u8 = [0u8; 16];
     rand.fillBytes(b)?;
     b[6usize] = (b[6usize] & 0x0Fu8) | 0x40u8; // version 4
@@ -45,7 +45,7 @@ pub func v4() -> Result!(Uuid, String) {
 }
 
 // Generates a deterministic name-based UUIDv5 by hashing `ns` and `name` with SHA-1.
-pub func v5(ns: Uuid, name: in [u8]) -> Uuid {
+pub func Uuid.v5(ns: Uuid, name: in [u8]) -> Uuid {
     var buf = List.withCap!(u8)(16usize + name.len());
     for i in 0usize..16usize { buf.push(ns.bytes[i]); }
     for i in 0usize..name.len() { buf.push(name[i]); }
@@ -59,7 +59,7 @@ pub func v5(ns: Uuid, name: in [u8]) -> Uuid {
 
 // Generates a time-ordered UUIDv7 embedding a 48-bit Unix epoch millisecond timestamp and random bits.
 // Returns `Err` if the system random number generator fails.
-pub func v7() -> Result!(Uuid, String) {
+pub func Uuid.v7() -> Result!(Uuid, String) {
     let ms = unsafe(lm_rt_realtime_ms());
     var b: [16]u8 = [0u8; 16];
     rand.fillBytes(b)?;
@@ -75,8 +75,8 @@ pub func v7() -> Result!(Uuid, String) {
 }
 
 // Generates a deterministic custom UUIDv8 by hashing `ns` and `name` with SHA-256 and truncating to 128 bits.
-pub func v8Sha256(ns: Uuid, name: in [u8]) -> Uuid {
-    var st = sha256.sha256New();
+pub func Uuid.v8Sha256(ns: Uuid, name: in [u8]) -> Uuid {
+    var st = sha256.Sha256.new();
     sha256.write(st, ns.bytes);
     sha256.write(st, name);
     let h = sha256.finish(st);
@@ -146,6 +146,6 @@ func parseBytes(bs: in [u8]) -> Result!(Uuid, Error) {
 
 // Parses a canonical 36-character hyphenated UUID string (case-insensitive hex).
 // Returns `Err(Error.InvalidLength)` if `s.len() != 36` or `Err(Error.InvalidFormat)` if hyphens or hex digits are invalid.
-pub func parse(s: in str) -> Result!(Uuid, Error) {
+pub func Uuid.parse(s: in str) -> Result!(Uuid, Error) {
     return parseBytes(s.bytes());
 }

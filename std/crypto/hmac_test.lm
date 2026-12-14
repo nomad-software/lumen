@@ -113,7 +113,7 @@ func test_hmac_streaming_and_verify() {
     let msg_s = String.from("The quick brown fox jumps over the lazy dog and keeps running across multiple blocks!");
 
     // Streaming HMAC-SHA256
-    var h256 = hmacSha256New(key_s.bytes());
+    var h256 = HmacSha256.new(key_s.bytes());
     var pos: usize = 0usize;
     while pos < msg_s.len() {
         var end = pos + 7usize;
@@ -125,7 +125,7 @@ func test_hmac_streaming_and_verify() {
     assert.eqBytes(tag256, sha256Tag(key_s.bytes(), msg_s.bytes()), "streaming HMAC-SHA256 equals one-shot");
 
     // Streaming HMAC-SHA512
-    var h512 = hmacSha512New(key_s.bytes());
+    var h512 = HmacSha512.new(key_s.bytes());
     pos = 0usize;
     while pos < msg_s.len() {
         var end = pos + 11usize;

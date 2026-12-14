@@ -1,5 +1,5 @@
 // EXPECT_STDOUT: safety_ok
-import std.alloc.{withFixedBuffer, FixedBufferAllocator, fallbackNew, alignedNew, allocator};
+import std.alloc.{withFixedBuffer, FixedBufferAllocator, FallbackAllocator, AlignedAllocator, allocator};
 import std.fmt;
 import std.fs;
 import std.io;
@@ -82,12 +82,12 @@ func main() -> i32 {
     var alloc_err: i32 = 0;
     withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
         var pad = Alloc.newIn!(u8)(fba.allocator(), 7u8);
-        let fb = fallbackNew(fba.allocator(), Allocator.global());
+        let fb = FallbackAllocator.new(fba.allocator(), Allocator.global());
         var s_fb = String.fromIn(fb.allocator(), "fallback_ok");
         if s_fb.len() != 11usize { alloc_err = 5; }
         dispose(s_fb);
 
-        let al9 = alignedNew(fba.allocator(), 9usize);
+        let al9 = AlignedAllocator.new(fba.allocator(), 9usize);
         var l_al = List.newIn!(u8)(al9.allocator());
         l_al.push(123u8);
         let al_addr = unsafe(cast!(usize)(__slicePtr!(u8)(l_al)));
@@ -99,7 +99,7 @@ func main() -> i32 {
 
     // 4. Arena alignment > 8 bytes
     var arena = Arena.new();
-    let al32 = alignedNew(arena.allocator(), 32usize);
+    let al32 = AlignedAllocator.new(arena.allocator(), 32usize);
     var l_ar = List.newIn!(u64)(al32.allocator());
     l_ar.push(99u64);
     let ar_addr = unsafe(cast!(usize)(__slicePtr!(u64)(l_ar)));

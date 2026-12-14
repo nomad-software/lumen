@@ -17,7 +17,7 @@ func pushStrs2(a: in str, b: in str) -> List!(String) {
 
 @test
 func testHelpTextWithAndWithoutDesc() {
-    var p = cliParserNew("mytool", "A fast Lumen CLI tool.");
+    var p = CliParser.new("mytool", "A fast Lumen CLI tool.");
     p.addFlag("verbose", "v", "Enable verbose logs");
     p.addFlag("quiet", "", "Suppress output");
     p.addOption("output", "o", "Output file path");
@@ -32,14 +32,14 @@ func testHelpTextWithAndWithoutDesc() {
     assert.contains(h, "  --config <val>    Config path", "opt without short");
 
     // Empty description omits blank desc section
-    let p_nodesc = cliParserNew("bare", "");
+    let p_nodesc = CliParser.new("bare", "");
     let h2 = p_nodesc.helpText();
     assert.startsWith(h2, "Usage: bare [options]\n\nOptions:\n", "no desc layout");
 }
 
 @test
 func testParseFlagsOptionsPositionalsAndTerminator() {
-    var p = cliParserNew("tool", "desc");
+    var p = CliParser.new("tool", "desc");
     p.addFlag("verbose", "v", "verbose");
     p.addFlag("dry-run", "n", "dry run");
     p.addOption("output", "o", "output");
@@ -95,7 +95,7 @@ func testParseFlagsOptionsPositionalsAndTerminator() {
 
 @test
 func testParseErrorsAndTypoSuggestions() {
-    var p = cliParserNew("tool", "");
+    var p = CliParser.new("tool", "");
     p.addFlag("verbose", "v", "verbose");
     p.addOption("output", "o", "output");
 

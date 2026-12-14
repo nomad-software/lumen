@@ -70,34 +70,34 @@ func testForgetReplaceAndSwap() {
 @test
 func testMaybeUninitInitializedPaths() {
     // maybeUninitNew -> assumeInit
-    let m1 = maybeUninitNew!(i64)(42i64);
+    let m1 = MaybeUninit.new!(i64)(42i64);
     assert.eqI64(m1.assumeInit(), 42i64, "maybeUninitNew i64");
 
-    let m2 = maybeUninitNew!(String)(String.from("ready"));
+    let m2 = MaybeUninit.new!(String)(String.from("ready"));
     let s2 = m2.assumeInit();
     assert.eqStr(s2, "ready", "maybeUninitNew String");
 
     // uninit -> write -> overwrite -> assumeInit
-    var m3 = uninit!(i64)();
+    var m3 = MaybeUninit.uninit!(i64)();
     m3.write(7i64);
     m3.write(77i64);
     assert.eqI64(m3.assumeInit(), 77i64, "uninit write overwrite");
 
     // uninit -> asMutPtr -> raw ptr.write -> assumeInit (primitive)
-    var m4 = uninit!(u64)();
+    var m4 = MaybeUninit.uninit!(u64)();
     let p4 = m4.asMutPtr();
     ptr.write!(u64)(p4, 0xCAFEBABEu64);
     assert.isTrue(m4.assumeInit() == 0xCAFEBABEu64, "asMutPtr init u64");
 
     // uninit -> asMutPtr -> raw ptr.write -> assumeInit (padded struct)
-    var m5 = uninit!(Padded)();
+    var m5 = MaybeUninit.uninit!(Padded)();
     let p5 = m5.asMutPtr();
     ptr.write!(Padded)(p5, Padded { a: 3u8, b: 9001u64, c: 9u8 });
     let v5 = m5.assumeInit();
     assert.isTrue(v5.a == 3u8 && v5.b == 9001u64 && v5.c == 9u8, "asMutPtr init Padded");
 
     // asMutPtr on already-initialized MaybeUninit modifies in place
-    var m6 = maybeUninitNew!(i64)(100i64);
+    var m6 = MaybeUninit.new!(i64)(100i64);
     let p6 = m6.asMutPtr();
     ptr.write!(i64)(p6, 200i64);
     assert.eqI64(m6.assumeInit(), 200i64, "asMutPtr mutate existing");
@@ -105,20 +105,20 @@ func testMaybeUninitInitializedPaths() {
 
 @test(shouldPanic)
 func testMaybeUninitAssumeInitPanicsWhenUninit() {
-    let m = uninit!(i64)();
+    let m = MaybeUninit.uninit!(i64)();
     let _ = m.assumeInit();
 }
 
 @test
 func testUnsafeCell() {
-    let cell = unsafeCellNew!(i64)(10i64);
+    let cell = UnsafeCell.new!(i64)(10i64);
     let p = cell.get();
     assert.eqI64(ptr.read!(i64)(unsafe(cast!(*const i64)(p))), 10i64, "UnsafeCell initial read");
     ptr.write!(i64)(p, 55i64);
     assert.eqI64(ptr.read!(i64)(unsafe(cast!(*const i64)(cell.get()))), 55i64, "UnsafeCell mutated read");
     assert.eqI64(cell.intoInner(), 55i64, "UnsafeCell intoInner");
 
-    let scell = unsafeCellNew!(String)(String.from("alpha"));
+    let scell = UnsafeCell.new!(String)(String.from("alpha"));
     let sp = scell.get();
     let old = ptr.read!(String)(unsafe(cast!(*const String)(sp)));
     ptr.write!(String)(sp, String.from("omega"));

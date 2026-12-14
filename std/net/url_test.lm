@@ -4,7 +4,7 @@ import std.testing.assert;
 
 @test
 func test_parse_full_url_and_format_roundtrip() {
-    let u = assert.isOk(parse("HTTPS://example.com:8443/api/v1/items?page=2&sort=asc#top"), "parse full URL");
+    let u = assert.isOk(Url.parse("HTTPS://example.com:8443/api/v1/items?page=2&sort=asc#top"), "parse full URL");
     assert.eqStr(u.scheme, "https", "scheme lowercased");
     assert.eqStr(u.host, "example.com", "host");
     assert.eqStr(u.port, "8443", "port");
@@ -17,7 +17,7 @@ func test_parse_full_url_and_format_roundtrip() {
 
 @test
 func test_parse_host_without_port_or_path() {
-    let u = assert.isOk(parse("http://example.org"), "host only");
+    let u = assert.isOk(Url.parse("http://example.org"), "host only");
     assert.eqStr(u.scheme, "http", "scheme");
     assert.eqStr(u.host, "example.org", "host");
     assert.eqStr(u.port, "", "empty port");
@@ -26,7 +26,7 @@ func test_parse_host_without_port_or_path() {
     assert.eqStr(u.fragment, "", "empty fragment");
     assert.eqStr(u.format(), "http://example.org", "format host only");
 
-    let u2 = assert.isOk(parse("ws://localhost:9000?token=abc#s"), "query without slash");
+    let u2 = assert.isOk(Url.parse("ws://localhost:9000?token=abc#s"), "query without slash");
     assert.eqStr(u2.scheme, "ws", "ws scheme");
     assert.eqStr(u2.host, "localhost", "localhost");
     assert.eqStr(u2.port, "9000", "port 9000");
@@ -38,32 +38,32 @@ func test_parse_host_without_port_or_path() {
 
 @test
 func test_parse_ipv6_host_literals() {
-    let u1 = assert.isOk(parse("http://[::1]:8080/health"), "IPv6 with port");
+    let u1 = assert.isOk(Url.parse("http://[::1]:8080/health"), "IPv6 with port");
     assert.eqStr(u1.scheme, "http", "scheme");
     assert.eqStr(u1.host, "[::1]", "IPv6 host");
     assert.eqStr(u1.port, "8080", "IPv6 port");
     assert.eqStr(u1.path, "/health", "IPv6 path");
     assert.eqStr(u1.format(), "http://[::1]:8080/health", "IPv6 format round-trip");
 
-    let u2 = assert.isOk(parse("http://[2001:db8::1]/index.html"), "IPv6 without port");
+    let u2 = assert.isOk(Url.parse("http://[2001:db8::1]/index.html"), "IPv6 without port");
     assert.eqStr(u2.host, "[2001:db8::1]", "IPv6 host no port");
     assert.eqStr(u2.port, "", "no port");
     assert.eqStr(u2.path, "/index.html", "path");
     assert.eqStr(u2.format(), "http://[2001:db8::1]/index.html", "IPv6 no-port round-trip");
 
-    let u3 = assert.isOk(parse("http://[::1]"), "IPv6 bare");
+    let u3 = assert.isOk(Url.parse("http://[::1]"), "IPv6 bare");
     assert.eqStr(u3.host, "[::1]", "bare IPv6");
     assert.eqStr(u3.port, "", "bare port");
     assert.eqStr(u3.path, "", "bare path");
 
     // Unclosed IPv6 literal returns Err
-    let err = assert.isErr(parse("http://[::1:8080/foo"), "unclosed IPv6");
+    let err = assert.isErr(Url.parse("http://[::1:8080/foo"), "unclosed IPv6");
     assert.contains(err, "unclosed IPv6", "unclosed IPv6 message");
 }
 
 @test
 func test_parse_relative_urls_and_fragment_question_mark() {
-    let r1 = assert.isOk(parse("/a/b/c?x=1#frag?y=2"), "relative with query & ? in fragment");
+    let r1 = assert.isOk(Url.parse("/a/b/c?x=1#frag?y=2"), "relative with query & ? in fragment");
     assert.eqStr(r1.scheme, "", "empty scheme");
     assert.eqStr(r1.host, "", "empty host");
     assert.eqStr(r1.path, "/a/b/c", "path");
@@ -71,12 +71,12 @@ func test_parse_relative_urls_and_fragment_question_mark() {
     assert.eqStr(r1.fragment, "frag?y=2", "fragment keeps ?");
     assert.eqStr(r1.format(), "/a/b/c?x=1#frag?y=2", "relative round-trip");
 
-    let r2 = assert.isOk(parse(""), "empty URL");
+    let r2 = assert.isOk(Url.parse(""), "empty URL");
     assert.eqStr(r2.scheme, "", "empty scheme");
     assert.eqStr(r2.path, "", "empty path");
     assert.eqStr(r2.format(), "", "empty format");
 
-    let r3 = assert.isOk(parse("#only-frag"), "fragment-only");
+    let r3 = assert.isOk(Url.parse("#only-frag"), "fragment-only");
     assert.eqStr(r3.path, "", "no path");
     assert.eqStr(r3.fragment, "only-frag", "fragment");
     assert.eqStr(r3.format(), "#only-frag", "format fragment-only");
@@ -163,7 +163,7 @@ func test_parse_query_pairs_and_errors() {
 
 @test
 func test_resolve_relative_and_absolute() {
-    let base = assert.isOk(parse("https://example.com:8443/docs/guide/intro.html?lang=en#s1"), "parse base");
+    let base = assert.isOk(Url.parse("https://example.com:8443/docs/guide/intro.html?lang=en#s1"), "parse base");
 
     // Absolute reference replaces everything
     let r_abs = assert.isOk(resolve(base, "http://other.org/x"), "resolve absolute");
@@ -186,7 +186,7 @@ func test_resolve_relative_and_absolute() {
     assert.eqStr(r_f.format(), "https://example.com:8443/docs/guide/intro.html?lang=en#section2", "fragment-only");
 
     // Base with no slash in path
-    let base_noslash = assert.isOk(parse("http://example.com"), "base without slash");
+    let base_noslash = assert.isOk(Url.parse("http://example.com"), "base without slash");
     let r_ns = assert.isOk(resolve(base_noslash, "page.html"), "resolve against empty path");
     assert.eqStr(r_ns.format(), "http://example.com/page.html", "prepends slash");
 

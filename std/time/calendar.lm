@@ -41,7 +41,7 @@ func daysInMonth(year: i32, month: u8) -> u8 {
 }
 
 // Converts signed Unix epoch seconds (including negative pre-1970 timestamps) into a UTC `DateTime`.
-pub func fromUnixSecs(secs: i64) -> DateTime {
+pub func DateTime.fromUnixSecs(secs: i64) -> DateTime {
     var days = secs / 86400i64;
     var rem = secs % 86400i64;
     if rem < 0i64 {
@@ -78,8 +78,8 @@ pub func fromUnixSecs(secs: i64) -> DateTime {
 }
 
 // Returns the current UTC wall-clock date and time from the system realtime clock.
-pub func nowUtc() -> DateTime {
-    return fromUnixSecs(unsafe(lm_rt_realtime_secs()));
+pub func DateTime.nowUtc() -> DateTime {
+    return DateTime.fromUnixSecs(unsafe(lm_rt_realtime_secs()));
 }
 
 // Converts a UTC `DateTime` into signed Unix epoch seconds (negative for dates before 1970-01-01).
@@ -252,13 +252,13 @@ func parseRfc3339Bytes(s: in str, bs: in [u8]) -> Result!(DateTime, parse.Error)
         var off_secs = oh * 3600i64 + om * 60i64;
         if bs[pos] == 45u8 { off_secs = -off_secs; }
         let utc_secs = toUnixSecs(dt) - off_secs;
-        return Ok(fromUnixSecs(utc_secs));
+        return Ok(DateTime.fromUnixSecs(utc_secs));
     }
     return Err(parse.Error.InvalidSyntax);
 }
 
 // Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) and normalizes it to UTC.
 // Returns `Err(parse.Error.InvalidSyntax)` for malformed strings, out-of-range fields, or invalid calendar days.
-pub func parseRfc3339(s: in str) -> Result!(DateTime, parse.Error) {
+pub func DateTime.parseRfc3339(s: in str) -> Result!(DateTime, parse.Error) {
     return parseRfc3339Bytes(s, s.bytes());
 }

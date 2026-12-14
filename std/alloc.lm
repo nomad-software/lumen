@@ -24,7 +24,7 @@ pub struct FixedBufferAllocator {
 }
 
 // Creates a fixed-buffer bump allocator that owns its own `cap`-byte backing buffer.
-pub func fixedBufferOwned(cap: usize) -> FixedBufferAllocator {
+pub func FixedBufferAllocator.owned(cap: usize) -> FixedBufferAllocator {
     let h = unsafe(lm_alloc_fixed_owned_new(cap));
     return FixedBufferAllocator { handle: h };
 }
@@ -62,7 +62,7 @@ pub struct AlignedAllocator {
 
 // Creates an aligned allocator wrapping `parent` that guarantees every allocation
 // is aligned to at least `min_align` bytes (rounded up to a power of two if needed).
-pub func alignedNew(parent: in Allocator, min_align: usize) -> AlignedAllocator {
+pub func AlignedAllocator.new(parent: in Allocator, min_align: usize) -> AlignedAllocator {
     let h = unsafe(lm_alloc_aligned_new(parent, min_align));
     return AlignedAllocator { handle: h };
 }
@@ -78,7 +78,7 @@ pub struct FreeListAllocator {
 }
 
 // Creates a free-list allocator pre-seeded with `initial_cap` bytes of backing capacity.
-pub func freeListNew(initial_cap: usize) -> FreeListAllocator {
+pub func FreeListAllocator.new(initial_cap: usize) -> FreeListAllocator {
     let h = unsafe(lm_alloc_freelist_new(initial_cap));
     return FreeListAllocator { handle: h };
 }
@@ -96,7 +96,7 @@ pub struct FallbackAllocator {
 
 // Creates a fallback allocator that tries `primary` first and delegates to `secondary`
 // whenever `primary` cannot satisfy an allocation.
-pub func fallbackNew(primary: in Allocator, secondary: in Allocator) -> FallbackAllocator {
+pub func FallbackAllocator.new(primary: in Allocator, secondary: in Allocator) -> FallbackAllocator {
     let h = unsafe(lm_alloc_fallback_new(primary, secondary));
     return FallbackAllocator { handle: h };
 }
@@ -128,15 +128,15 @@ pub struct TrackingAllocator {
 }
 
 // Creates a tracking allocator wrapping `parent`.
-pub func trackingNew(parent: in Allocator) -> TrackingAllocator {
+pub func TrackingAllocator.new(parent: in Allocator) -> TrackingAllocator {
     let h = unsafe(lm_alloc_tracking_new(parent));
     return TrackingAllocator { handle: h };
 }
 
 // Creates a tracking allocator wrapping the process-wide global allocator.
-pub func trackingGlobal() -> TrackingAllocator {
+pub func TrackingAllocator.global() -> TrackingAllocator {
     let g = Allocator.global();
-    return trackingNew(g);
+    return TrackingAllocator.new(g);
 }
 
 // Returns a cloned `Allocator` handle referencing this tracking allocator.

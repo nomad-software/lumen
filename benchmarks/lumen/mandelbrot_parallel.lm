@@ -41,7 +41,7 @@ func main() {
     var c2: u64 = 0u64;
     var c3: u64 = 0u64;
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     scope {
         spawn { c0 = mandelRows(0, 600, w, h, max_iter); }
         spawn { c1 = mandelRows(600, 1200, w, h, max_iter); }

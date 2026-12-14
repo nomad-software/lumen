@@ -139,8 +139,8 @@ func runProtectorSuiteTest(suite: CipherSuite) {
     var secret: [32]u8 = [0u8; 32];
     for i in 0usize..32usize { secret[i] = cast!(u8)(0xA0usize + i); }
 
-    var sender = fromTrafficSecret(suite, secret);
-    var receiver = fromTrafficSecret(suite, secret);
+    var sender = RecordProtector.fromTrafficSecret(suite, secret);
+    var receiver = RecordProtector.fromTrafficSecret(suite, secret);
 
     // Record 0: handshake message
     let r0 = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_HANDSHAKE, "ClientFinished".bytes()), "seal r0");
@@ -218,7 +218,7 @@ func test_tls_open_record_zero_padding_and_invalid_all_zero_inner() {
     // Manually construct an AES-128-GCM record with trailing 0x00 padding after inner_type,
     // and one with all-zero decrypted inner plaintext (no non-zero content type -> InvalidRecord).
     let secret: [32]u8 = [0x5Au8; 32];
-    var receiver = fromTrafficSecret(CipherSuite.TlsAes128GcmSha256, secret);
+    var receiver = RecordProtector.fromTrafficSecret(CipherSuite.TlsAes128GcmSha256, secret);
 
     var key: [16]u8 = [0u8; 16];
     var iv: [12]u8 = [0u8; 12];

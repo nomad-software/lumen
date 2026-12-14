@@ -1,0 +1,7 @@
+pub struct Widget {
+    pub x: i32,
+}
+
+pub func Widget.new() -> Widget {
+    return Widget { x: 0 };
+}

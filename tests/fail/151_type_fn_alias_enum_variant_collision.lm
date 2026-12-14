@@ -1,0 +1,13 @@
+// EXPECT_ERROR: collides with enum variant
+enum Choice {
+    First,
+    Second,
+}
+
+type Pick = Choice;
+
+func Pick.First() -> Pick {
+    return Choice.Second;
+}
+
+func main() {}

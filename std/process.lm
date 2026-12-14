@@ -109,7 +109,7 @@ pub struct Command {
 }
 
 // Creates a new `Command` configured to execute `program`.
-pub func commandNew(program: in str) -> Command {
+pub func Command.new(program: in str) -> Command {
     var a = String.from(program);
     a.push('\0');
     return Command {

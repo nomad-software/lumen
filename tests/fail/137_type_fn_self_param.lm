@@ -1,0 +1,8 @@
+// EXPECT_ERROR: cannot declare a 'self' parameter
+struct Foo { x: i32 }
+
+func Foo.get(self: in Foo) -> i32 {
+    return self.x;
+}
+
+func main() {}

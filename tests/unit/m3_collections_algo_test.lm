@@ -37,7 +37,7 @@ func scanSum(acc: inout i64, x: own i64) -> Option!(i64) {
 
 @test
 func testMapAndSet() {
-    var m = collections.mapNew!(String, i64)();
+    var m = collections.Map.new!(String, i64)();
     assert.isTrue(m.isEmpty(), "map starts empty");
     let _ = m.insert(String.from("alpha"), 10i64);
     let _ = m.insert(String.from("beta"), 20i64);
@@ -55,8 +55,8 @@ func testMapAndSet() {
     assert.eqI64(rem.orPanic("rem"), 99i64, "map remove");
     assert.eqUsize(m.len(), 1usize, "map len after remove");
 
-    var s1 = collections.setNew!(i64)();
-    var s2 = collections.setNew!(i64)();
+    var s1 = collections.Set.new!(i64)();
+    var s2 = collections.Set.new!(i64)();
     assert.isTrue(s1.insert(1i64), "set insert 1");
     assert.isFalse(s1.insert(1i64), "set dup 1");
     let _ = s1.insert(2i64);
@@ -73,7 +73,7 @@ func testMapAndSet() {
 
 @test
 func testDequeHeapBitSet() {
-    var dq = collections.dequeNew!(i64)();
+    var dq = collections.Deque.new!(i64)();
     dq.pushBack(2i64);
     dq.pushFront(1i64);
     dq.pushBack(3i64);
@@ -86,7 +86,7 @@ func testDequeHeapBitSet() {
     assert.eqI64(dq.popBack().orPanic("pb"), 3i64, "dq popBack");
     assert.isTrue(dq.isEmpty(), "dq empty");
 
-    var h = collections.binaryHeapNew!(i64)();
+    var h = collections.BinaryHeap.new!(i64)();
     h.push(5i64);
     h.push(20i64);
     h.push(3i64);
@@ -98,7 +98,7 @@ func testDequeHeapBitSet() {
     assert.eqI64(h.pop().orPanic("pop4"), 3i64, "heap pop 4");
     assert.isTrue(h.pop().isNone(), "heap empty");
 
-    var bs = collections.bitSetNew();
+    var bs = collections.BitSet.new();
     bs.set(3usize);
     bs.set(70usize);
     bs.toggle(3usize);
@@ -110,7 +110,7 @@ func testDequeHeapBitSet() {
 
 @test
 func testBTreeLruPool() {
-    var bt = collections.btreeMapNew!(i64, String)();
+    var bt = collections.BTreeMap.new!(i64, String)();
     let _ = bt.insert(30i64, String.from("thirty"));
     let _ = bt.insert(10i64, String.from("ten"));
     let _ = bt.insert(20i64, String.from("twenty"));
@@ -121,14 +121,14 @@ func testBTreeLruPool() {
     let _ = bt.remove(20i64);
     assert.isFalse(bt.contains(20i64), "btree removed");
 
-    var bts = collections.btreeSetNew!(i64)();
+    var bts = collections.BTreeSet.new!(i64)();
     let _ = bts.insert(5i64);
     let _ = bts.insert(1i64);
     let _ = bts.insert(9i64);
     assert.eqI64(bts.minKey().orPanic("smin"), 1i64, "bset min");
     assert.eqI64(bts.maxKey().orPanic("smax"), 9i64, "bset max");
 
-    var lru = collections.lruCacheNew!(String, i64)(2usize);
+    var lru = collections.LruCache.new!(String, i64)(2usize);
     let _ = lru.insert(String.from("a"), 1i64);
     let _ = lru.insert(String.from("b"), 2i64);
     let _ = lru.get(String.from("a")); // refreshes "a"
@@ -137,7 +137,7 @@ func testBTreeLruPool() {
     assert.isFalse(lru.contains(String.from("b")), "lru evicted b");
     assert.isTrue(lru.contains(String.from("c")), "lru has c");
 
-    var pool = collections.poolNew!(String)();
+    var pool = collections.Pool.new!(String)();
     let h1 = pool.insert(String.from("one"));
     let h2 = pool.insert(String.from("two"));
     assert.eqStr(pool.get(h1).orPanic("p1"), "one", "pool get");
@@ -240,8 +240,8 @@ func testSearchSortMutateCmp() {
 
 @test
 func testBigIntAndRand() {
-    let a = big.fromStr("123456789012345678901234567890").orPanic("a");
-    let b = big.fromStr("987654321098765432109876543210").orPanic("b");
+    let a = big.BigInt.fromStr("123456789012345678901234567890").orPanic("a");
+    let b = big.BigInt.fromStr("987654321098765432109876543210").orPanic("b");
     let sum = a.add(b);
     assert.eqStr(sum.toStr(), "1111111110111111111011111111100", "bigint add");
 
@@ -249,7 +249,7 @@ func testBigIntAndRand() {
     assert.isTrue(diff.isNeg(), "bigint neg");
     assert.eqStr(diff.toStr(), "-864197532086419753208641975320", "bigint sub");
 
-    let p = big.fromU64(1000000007u64);
+    let p = big.BigInt.fromU64(1000000007u64);
     let prod = p.mul(p);
     assert.eqStr(prod.toStr(), "1000000014000000049", "bigint mul");
 
@@ -257,17 +257,17 @@ func testBigIntAndRand() {
     assert.eqStr(q.toStr(), "1000000007", "bigint div");
     assert.isTrue(r.isZero(), "bigint rem");
 
-    let mp = big.modPow(big.fromU64(2u64), big.fromU64(100u64), big.fromU64(1000000007u64)).orPanic("modPow");
+    let mp = big.modPow(big.BigInt.fromU64(2u64), big.BigInt.fromU64(100u64), big.BigInt.fromU64(1000000007u64)).orPanic("modPow");
     assert.eqStr(mp.toStr(), "976371285", "2^100 mod 1e9+7");
 
-    let g = big.gcd(big.fromI64(48i64), big.fromI64(18i64));
+    let g = big.gcd(big.BigInt.fromI64(48i64), big.BigInt.fromI64(18i64));
     assert.eqStr(g.toStr(), "6", "bigint gcd");
 
-    var rng = rand.fromSeed(42u64);
+    var rng = rand.Rng.fromSeed(42u64);
     let r1 = rng.nextU64();
     let r2 = rng.nextU64();
     assert.isTrue(r1 != r2, "rng advances");
-    var rng2 = rand.fromSeed(42u64);
+    var rng2 = rand.Rng.fromSeed(42u64);
     assert.isTrue(rng2.nextU64() == r1, "rng deterministic");
     let f = rng.nextF64();
     assert.isTrue(f >= 0.0 && f < 1.0, "rng f64 in [0,1)");

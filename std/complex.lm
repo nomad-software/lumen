@@ -21,12 +21,12 @@ pub struct Complex32 {
 }
 
 // Constructs a `Complex64` from Cartesian components `re` and `im`.
-pub func new64(re: f64, im: f64) -> Complex64 {
+pub func Complex64.new(re: f64, im: f64) -> Complex64 {
     return Complex64 { re: re, im: im };
 }
 
 // Constructs a `Complex64` from polar coordinates `(r, theta)` as `r * (cos(theta) + i * sin(theta))`.
-pub func fromPolar(r: f64, theta: f64) -> Complex64 {
+pub func Complex64.fromPolar(r: f64, theta: f64) -> Complex64 {
     return Complex64 { re: r * math.cosF64(theta), im: r * math.sinF64(theta) };
 }
 
@@ -79,7 +79,7 @@ pub func exp(self: Complex64) -> Complex64 {
 }
 
 // Constructs a `Complex32` from Cartesian components `re` and `im`.
-pub func new32(re: f32, im: f32) -> Complex32 {
+pub func Complex32.new(re: f32, im: f32) -> Complex32 {
     return Complex32 { re: re, im: im };
 }
 

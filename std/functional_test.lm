@@ -83,7 +83,7 @@ func testComparatorCombinators() {
 
 @test
 func testMemoizerPrimitivesAndStrings() {
-    var memo = memoizerNew!(i64, i64)();
+    var memo = Memoizer.new!(i64, i64)();
     assert.eqUsize(memo.len(), 0usize, "memo initial len");
 
     var compute_count: i64 = 0i64;
@@ -109,7 +109,7 @@ func testMemoizerPrimitivesAndStrings() {
     assert.eqI64(compute_count, 3i64, "recomputed after clear");
 
     // Move-type keys & values (String -> String)
-    var smemo = memoizerNew!(String, String)();
+    var smemo = Memoizer.new!(String, String)();
     var scount: i64 = 0i64;
 
     let g1 = smemo.getOrCompute(String.from("alice"), func(name: in String) -> String {

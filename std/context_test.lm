@@ -20,7 +20,7 @@ func isDeadlineReason(r: Option!(CancelReason)) -> bool {
 
 @test
 func test_background_context_and_clone() {
-    let bg = background();
+    let bg = Context.background();
     assert.isFalse(bg.isCancelled(), "background is never cancelled");
     assert.isNone!(CancelReason)(bg.reason(), "background has no cancel reason");
     assert.isNone!(Duration)(bg.remaining(), "background has no deadline");
@@ -33,7 +33,7 @@ func test_background_context_and_clone() {
 
 @test
 func test_with_cancel_lifecycle_and_idempotency() {
-    let (ctx, guard_init) = withCancel();
+    let (ctx, guard_init) = Context.withCancel();
     var guard = guard_init;
 
     assert.isFalse(ctx.isCancelled(), "fresh context is active");
@@ -53,9 +53,9 @@ func test_with_cancel_lifecycle_and_idempotency() {
 
 @test
 func test_cancel_guard_drop_cancels_context() {
-    var saved_ctx = background();
+    var saved_ctx = Context.background();
     {
-        let (ctx, guard) = withCancel();
+        let (ctx, guard) = Context.withCancel();
         assert.isFalse(ctx.isCancelled(), "active while guard is alive");
         saved_ctx = ctx.clone();
         assert.isFalse(saved_ctx.isCancelled(), "clone active while guard is alive");
@@ -68,7 +68,7 @@ func test_cancel_guard_drop_cancels_context() {
 
 @test
 func test_context_clone_propagation_and_refcount() {
-    let (ctx, guard_init) = withCancel();
+    let (ctx, guard_init) = Context.withCancel();
     var guard = guard_init;
 
     let c1 = ctx.clone();
@@ -92,15 +92,15 @@ func test_context_clone_propagation_and_refcount() {
 @test
 func test_with_deadline_active_early_cancel_and_expired() {
     // Future deadline: active with positive remaining duration
-    let future = Instant { ticks_ns: time.now().ticks_ns + time.secs(10u64).asNs() };
-    let (ctx, guard_init) = withDeadline(future);
+    let future = Instant { ticks_ns: time.Instant.now().ticks_ns + time.Duration.secs(10u64).asNs() };
+    let (ctx, guard_init) = Context.withDeadline(future);
     var guard = guard_init;
 
     assert.isFalse(ctx.isCancelled(), "future deadline is active");
     assert.isNone!(CancelReason)(ctx.reason(), "active deadline has no reason");
     let rem = assert.isSome!(Duration)(ctx.remaining(), "deadline has remaining duration");
     assert.isTrue(rem.asNs() > 0u64, "remaining duration is positive");
-    assert.isTrue(rem.asNs() <= time.secs(10u64).asNs(), "remaining <= 10s");
+    assert.isTrue(rem.asNs() <= time.Duration.secs(10u64).asNs(), "remaining <= 10s");
 
     // Early explicit cancellation overrides before deadline elapses
     guard.cancel();
@@ -108,11 +108,11 @@ func test_with_deadline_active_early_cancel_and_expired() {
     assert.isTrue(isCancelledReason(ctx.reason()), "early cancel reason is Cancelled");
 
     // Past deadline: immediately expired with DeadlineExceeded
-    let now_ns = time.now().ticks_ns;
+    let now_ns = time.Instant.now().ticks_ns;
     var past_ns: u64 = 0u64;
     if now_ns > 1000000u64 { past_ns = now_ns - 1000000u64; }
     let past = Instant { ticks_ns: past_ns };
-    let (ectx, eguard_init) = withDeadline(past);
+    let (ectx, eguard_init) = Context.withDeadline(past);
     var eguard = eguard_init;
 
     assert.isTrue(ectx.isCancelled(), "past deadline is immediately cancelled");
@@ -129,7 +129,7 @@ func test_with_deadline_active_early_cancel_and_expired() {
 @test
 func test_with_timeout_zero_active_and_expiration() {
     // Zero timeout expires immediately
-    let (zctx, zguard) = withTimeout(time.ms(0u64));
+    let (zctx, zguard) = Context.withTimeout(time.Duration.ms(0u64));
     assert.isTrue(zctx.isCancelled(), "zero timeout immediately expired");
     assert.isTrue(isDeadlineReason(zctx.reason()), "zero timeout reason is DeadlineExceeded");
     let zrem = assert.isSome!(Duration)(zctx.remaining(), "zero timeout remaining present");
@@ -137,14 +137,14 @@ func test_with_timeout_zero_active_and_expiration() {
     let _ = zguard;
 
     // Short timeout transitions from active to DeadlineExceeded after sleeping
-    let (tctx, tguard_init) = withTimeout(time.ms(25u64));
+    let (tctx, tguard_init) = Context.withTimeout(time.Duration.ms(25u64));
     var tguard = tguard_init;
     let tclone = tctx.clone();
     assert.isFalse(tctx.isCancelled(), "25ms timeout initially active");
     let r1 = assert.isSome!(Duration)(tclone.remaining(), "clone preserves deadline");
     assert.isTrue(r1.asNs() > 0u64, "remaining > 0 before expiry");
 
-    time.sleep(time.ms(35u64));
+    time.sleep(time.Duration.ms(35u64));
     assert.isTrue(tctx.isCancelled(), "expired after sleeping 35ms");
     assert.isTrue(isDeadlineReason(tctx.reason()), "expired reason is DeadlineExceeded");
     assert.isTrue(tclone.isCancelled(), "clone also sees expiration");
@@ -159,7 +159,7 @@ func test_with_timeout_zero_active_and_expiration() {
 
 @test
 func test_cancellation_across_spawned_tasks() {
-    let (ctx, guard_init) = withCancel();
+    let (ctx, guard_init) = Context.withCancel();
     var guard = guard_init;
 
     let c1 = ctx.clone();
@@ -206,7 +206,7 @@ func test_cancellation_across_spawned_tasks() {
 
 @test
 func test_guard_sent_to_spawned_task() {
-    let (ctx, guard_init) = withCancel();
+    let (ctx, guard_init) = Context.withCancel();
     var guard = guard_init;
     let c_main = ctx.clone();
 

@@ -26,6 +26,13 @@ pub struct Circle
 }
 
 
+// Constructs a circle.
+pub func Circle.new(r:f64)->Circle
+{
+    return Circle{r:r};
+}
+
+
 // Computes area.
 pub func area(self:in Circle)->f64
 {
@@ -48,6 +55,11 @@ import proj.zeta.{a, b};
 pub struct Circle {
     // Radius field
     pub r: f64,
+}
+
+// Constructs a circle.
+pub func Circle.new(r: f64) -> Circle {
+    return Circle { r: r };
 }
 
 // Computes area.
@@ -100,6 +112,11 @@ pub interface Measurable {
     func area(self: in Self) -> f64;
 }
 
+// Creates a circle with the given radius.
+pub func Circle.new(r: f64) -> Circle {
+    return Circle { r: r };
+}
+
 // Returns the area of the circle.
 pub func area(self: in Circle) -> f64 {
     return 3.14159 * self.r * self.r;
@@ -126,6 +143,7 @@ EOF
 grep -q "Geometry primitives and area calculations." "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing module doc"; exit 1; }
 grep -q "Radius in units; must be non-negative." "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing field doc"; exit 1; }
 grep -q "Implements:.*Measurable" "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing impl conformance"; exit 1; }
+grep -q "pub func Circle.new(r: f64) -> Circle" "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing type-qualified static constructor"; exit 1; }
 grep -q "pub func area(self: in Circle) -> f64" "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing UFCS method"; exit 1; }
 grep -q "Round.*circular" "$TMPDIR_TOOL/docs_pub/geom.md" || { echo "FAIL: missing trailing variant doc"; exit 1; }
 if grep -q "secretHelper" "$TMPDIR_TOOL/docs_pub/geom.md"; then
@@ -180,14 +198,28 @@ pub struct Circle {
     pub r: f64,
 }
 
+// Creates a circle.
+pub func Circle.new(r: f64) -> Circle {
+    return Circle { r: r };
+}
+
 // Computes area.
 pub func area(self: in Circle) -> f64 {
     return 3.14 * self.r * self.r;
 }
 
+// Alias with its own static constructor.
+pub type Round = Circle;
+
+// Creates a unit circle.
+pub func Round.unit() -> Round {
+    return Circle.new(1.0);
+}
+
 func main() {
-    let c = Circle { r: 2.0 };
-    let a = c.area();
+    let c = Circle.new(2.0);
+    let u = Round.unit();
+    let a = c.area() + u.area();
     let _ = a;
 }
 """
@@ -217,28 +249,67 @@ send(proc, {"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol",
             "params": {"textDocument": {"uri": uri}}})
 r2 = recv(proc)
 sym_names = [s["name"] for s in r2["result"]]
-assert sym_names == ["Circle", "area", "main"], f"unexpected symbols: {sym_names}"
+assert sym_names == ["Circle", "Circle.new", "area", "Round", "Round.unit", "main"], f"unexpected symbols: {sym_names}"
 assert r2["result"][0]["children"][0]["name"] == "r"
 
-# 4. hover on UFCS call `c.area()` (line 15, character 15)
+# 4. hover on UFCS call `c.area()` (line 29, character 15)
 send(proc, {"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
-            "params": {"textDocument": {"uri": uri}, "position": {"line": 15, "character": 15}}})
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 29, "character": 15}}})
 r3 = recv(proc)
 assert r3["result"] is not None, "expected hover on UFCS method"
 hval = r3["result"]["contents"]["value"]
 assert "func area(self: in Circle) -> f64" in hval, f"bad hover: {hval}"
 assert "Computes area." in hval, f"missing doc comment in hover: {hval}"
 
-# 5. definition on UFCS call `c.area()` -> jumps to line 9 (`pub func area`)
+# 4b. hover on type-qualified call `Circle.new(2.0)` (line 27, character 20)
+send(proc, {"jsonrpc": "2.0", "id": 30, "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 27, "character": 20}}})
+r30 = recv(proc)
+assert r30["result"] is not None, "expected hover on Circle.new"
+hval30 = r30["result"]["contents"]["value"]
+assert "func Circle.new(r: f64) -> Circle" in hval30, f"bad static hover: {hval30}"
+assert "Creates a circle." in hval30, f"missing doc comment in static hover: {hval30}"
+
+# 4c. completion after `Circle.` (line 27, character 19)
+send(proc, {"jsonrpc": "2.0", "id": 31, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 27, "character": 19}}})
+r31 = recv(proc)
+assert r31["result"] is not None, "expected completion after Circle."
+comp_labels = [it["label"] for it in r31["result"]["items"]]
+assert "new" in comp_labels, f"expected 'new' in Circle. completions, got {comp_labels}"
+
+# 4d. completion after `Round.` (line 28, character 18) returns both alias `unit` and underlying `new`
+send(proc, {"jsonrpc": "2.0", "id": 32, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 28, "character": 18}}})
+r32 = recv(proc)
+assert r32["result"] is not None, "expected completion after Round."
+round_labels = [it["label"] for it in r32["result"]["items"]]
+assert "unit" in round_labels and "new" in round_labels, f"expected 'unit' and 'new' in Round. completions, got {round_labels}"
+
+# 5. definition on UFCS call `c.area()` -> jumps to line 14 (`pub func area`)
 send(proc, {"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
-            "params": {"textDocument": {"uri": uri}, "position": {"line": 15, "character": 15}}})
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 29, "character": 15}}})
 r4 = recv(proc)
 assert r4["result"] is not None, "expected definition on UFCS method"
-assert r4["result"]["range"]["start"]["line"] == 9, f"wrong def line: {r4}"
+assert r4["result"]["range"]["start"]["line"] == 14, f"wrong def line: {r4}"
+
+# 5b. definition on type-qualified call `Circle.new(2.0)` -> jumps to line 9 (`pub func Circle.new`)
+send(proc, {"jsonrpc": "2.0", "id": 40, "method": "textDocument/definition",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 27, "character": 20}}})
+r40 = recv(proc)
+assert r40["result"] is not None, "expected definition on Circle.new"
+assert r40["result"]["range"]["start"]["line"] == 9, f"wrong static def line: {r40}"
+
+# 5c. definition on alias static call `Round.unit()` -> jumps to line 22 (`pub func Round.unit`)
+send(proc, {"jsonrpc": "2.0", "id": 41, "method": "textDocument/definition",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 28, "character": 19}}})
+r41 = recv(proc)
+assert r41["result"] is not None, "expected definition on Round.unit"
+assert r41["result"]["range"]["start"]["line"] == 22, f"wrong alias static def line: {r41}"
 
 # 6. definition on struct field `self.r` -> jumps to line 5 (`pub r: f64`)
 send(proc, {"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
-            "params": {"textDocument": {"uri": uri}, "position": {"line": 10, "character": 23}}})
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 15, "character": 23}}})
 r5 = recv(proc)
 assert r5["result"] is not None, "expected definition on field r"
 assert r5["result"]["range"]["start"]["line"] == 5, f"wrong field def line: {r5}"

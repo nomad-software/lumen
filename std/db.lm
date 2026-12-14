@@ -92,7 +92,7 @@ pub struct ConnPool!(C: Conn + Send) {
 
 // Creates a new `ConnPool` for `dsn` with a maximum of `max_open` simultaneous open connections.
 // Values of `max_open == 0` are clamped to `1`. New connections are created via `opener` on demand.
-pub func connPoolNew!(C: Conn + Send)(dsn: in str, max_open: usize, opener: func(in str) -> Result!(C, Error)) -> ConnPool!(C) {
+pub func ConnPool.new!(C: Conn + Send)(dsn: in str, max_open: usize, opener: func(in str) -> Result!(C, Error)) -> ConnPool!(C) {
     var m = max_open;
     if m == 0usize { m = 1usize; }
     return ConnPool!(C) {

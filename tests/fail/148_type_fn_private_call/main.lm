@@ -1,0 +1,6 @@
+// EXPECT_ERROR: private
+import lib.{Secret};
+
+func main() {
+    let _ = Secret.hidden();
+}

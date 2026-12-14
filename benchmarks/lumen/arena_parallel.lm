@@ -73,7 +73,7 @@ func main() {
     var r0: u64 = 0u64; var r1: u64 = 0u64; var r2: u64 = 0u64; var r3: u64 = 0u64;
     var r4: u64 = 0u64; var r5: u64 = 0u64; var r6: u64 = 0u64; var r7: u64 = 0u64;
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     scope {
         spawn { r0 = worker(0usize, rounds_per_thread); }
         spawn { r1 = worker(1usize, rounds_per_thread); }

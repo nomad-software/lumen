@@ -1,0 +1,30 @@
+pub struct Widget {
+    pub id: i64,
+}
+
+func Widget.secret() -> i64 {
+    return 100i64;
+}
+
+pub func Widget.new(id: i64) -> Widget {
+    return Widget { id: id + Widget.secret() };
+}
+
+pub type WidgetAlias = Widget;
+
+pub struct Holder!(T) {
+    pub val: T,
+}
+
+pub func Holder.new!(T)(v: own T) -> Holder!(T) {
+    return Holder!(T) { val: v };
+}
+
+pub enum Mode {
+    Fast,
+    Safe,
+}
+
+pub func Mode.defaultMode() -> Mode {
+    return Mode.Safe;
+}

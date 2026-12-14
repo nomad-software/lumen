@@ -448,7 +448,7 @@ pub struct StringBuilder {
 }
 
 // Creates a new empty `StringBuilder`.
-pub func stringBuilderNew() -> StringBuilder {
+pub func StringBuilder.new() -> StringBuilder {
     return StringBuilder { buf: String.new() };
 }
 

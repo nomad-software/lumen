@@ -5,37 +5,37 @@ import std.testing.assert;
 
 @test
 func testDurationConstructorsAndConversions() {
-    let d_ns = ns(1500u64);
+    let d_ns = Duration.ns(1500u64);
     assert.eqI64(cast!(i64)(d_ns.nanos), 1500i64, "ns field");
     assert.eqI64(cast!(i64)(d_ns.asNs()), 1500i64, "asNs");
     assert.eqI64(cast!(i64)(d_ns.asUs()), 1i64, "asUs truncates");
     assert.eqI64(cast!(i64)(d_ns.asMs()), 0i64, "asMs truncates");
 
-    let d_us = us(2500u64);
+    let d_us = Duration.us(2500u64);
     assert.eqI64(cast!(i64)(d_us.asNs()), 2500000i64, "us -> ns");
     assert.eqI64(cast!(i64)(d_us.asUs()), 2500i64, "us -> us");
     assert.eqI64(cast!(i64)(d_us.asMs()), 2i64, "us -> ms");
 
-    let d_ms = ms(1500u64);
+    let d_ms = Duration.ms(1500u64);
     assert.eqI64(cast!(i64)(d_ms.asMs()), 1500i64, "ms -> ms");
     assert.approxEq(d_ms.asSecsF64(), 1.5, 0.000001, "1500ms == 1.5s");
 
-    let d_s = secs(3u64);
+    let d_s = Duration.secs(3u64);
     assert.eqI64(cast!(i64)(d_s.asMs()), 3000i64, "3s -> 3000ms");
     assert.approxEq(d_s.asSecsF64(), 3.0, 0.000001, "3s == 3.0s");
 
-    let d_m = mins(2u64);
+    let d_m = Duration.mins(2u64);
     assert.eqI64(cast!(i64)(d_m.asMs()), 120000i64, "2m -> 120000ms");
 
-    let d_h = hours(1u64);
+    let d_h = Duration.hours(1u64);
     assert.eqI64(cast!(i64)(d_h.asMs()), 3600000i64, "1h -> 3600000ms");
     assert.approxEq(d_h.asSecsF64(), 3600.0, 0.000001, "1h == 3600.0s");
 }
 
 @test
 func testDurationArithmeticAndComparison() {
-    let a = ms(100u64);
-    let b = ms(250u64);
+    let a = Duration.ms(100u64);
+    let b = Duration.ms(250u64);
 
     assert.eqI64(cast!(i64)(a.add(b).asMs()), 350i64, "add 100 + 250");
     assert.eqI64(cast!(i64)(b.sub(a).asMs()), 150i64, "sub 250 - 100");
@@ -47,18 +47,18 @@ func testDurationArithmeticAndComparison() {
 
     assert.isTrue(a.cmp(b).isLess(), "100ms < 250ms");
     assert.isTrue(b.cmp(a).isGreater(), "250ms > 100ms");
-    assert.isTrue(a.cmp(ms(100u64)).isEqual(), "100ms == 100ms");
+    assert.isTrue(a.cmp(Duration.ms(100u64)).isEqual(), "100ms == 100ms");
 }
 
 @test
 func testInstantSleepAndElapsed() {
     // Zero sleep is a no-op
-    sleep(ns(0u64));
+    sleep(Duration.ns(0u64));
 
-    let t0 = now();
+    let t0 = Instant.now();
     assert.isTrue(t0.ticks_ns > 0u64, "monotonic clock > 0");
-    sleep(ms(5u64));
-    let t1 = now();
+    sleep(Duration.ms(5u64));
+    let t1 = Instant.now();
 
     let diff = t1.durationSince(t0);
     assert.isTrue(diff.asNs() >= 4000000u64, "slept at least ~4ms");
@@ -71,7 +71,7 @@ func testInstantSleepAndElapsed() {
 
 @test
 func testTickerRecvAndStop() {
-    var tk = tickerNew(ms(3u64));
+    var tk = Ticker.new(Duration.ms(3u64));
     let i1 = assert.isSome(tk.recv(), "tick 1");
     let i2 = assert.isSome(tk.recv(), "tick 2");
     assert.isTrue(i2.ticks_ns >= i1.ticks_ns, "tick 2 >= tick 1");

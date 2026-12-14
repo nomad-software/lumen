@@ -288,6 +288,7 @@ pub struct VariantDecl {
 }
 
 pub struct FnSig {
+    pub owner_type_name: StrId, // -1 for regular functions
     pub name_id: StrId,
     pub generics: SliceRange, // GenericParam indices
     pub params: SliceRange,   // Param indices

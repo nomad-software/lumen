@@ -1,0 +1,53 @@
+// EXPECT_STDOUT: ok
+import qpushbutton;
+import qpushbutton.{QPushButton, BtnAlign, MyLabels, textLen};
+import std.io;
+
+type MyBtn = QPushButton;
+
+func main() {
+    // Module-qualified alias constructor + underlying struct constructor
+    let b1 = qpushbutton.QPushButton.new("Click");
+    let b2 = qpushbutton.QPushButton.null();
+    if b1.is_null || b1.textLen() != 5usize { panic("qpushbutton.QPushButton.new"); }
+    if !b2.is_null || b2.textLen() != 0usize { panic("qpushbutton.QPushButton.null"); }
+
+    // Item-imported alias constructor + underlying struct constructor
+    let b3 = QPushButton.new("Save");
+    let b4 = QPushButton.null();
+    if b3.is_null || b3.textLen() != 4usize { panic("QPushButton.new"); }
+    if !b4.is_null { panic("QPushButton.null"); }
+
+    // Chained local alias walks: MyBtn -> qpushbutton.QPushButton -> widgets_types.QPushButton
+    let b5 = MyBtn.new("Go");
+    let b6 = MyBtn.null();
+    if b5.textLen() != 2usize || !b6.is_null { panic("MyBtn chain"); }
+
+    // Function-pointer values through direct, module-qualified, and chained aliases
+    let f_new: func(in str) -> QPushButton = QPushButton.new;
+    let f_null: func() -> QPushButton = qpushbutton.QPushButton.null;
+    let f_chain: func(in str) -> QPushButton = MyBtn.new;
+    if f_new("abc").textLen() != 3usize { panic("f_new"); }
+    if !f_null().is_null { panic("f_null"); }
+    if f_chain("xy").textLen() != 2usize { panic("f_chain"); }
+
+    // Enum alias: alias static + underlying enum static + enum variant
+    match BtnAlign.primary() {
+        BtnAlign.Right => {}
+        BtnAlign.Left => { panic("BtnAlign.primary"); }
+    }
+    match qpushbutton.BtnAlign.defaultAlign() {
+        BtnAlign.Left => {}
+        BtnAlign.Right => { panic("BtnAlign.defaultAlign"); }
+    }
+
+    // Chained built-in alias: MyLabels -> widgets_types.StrList -> List!(String)
+    let lb1 = MyLabels.single("hello");
+    var lb2 = MyLabels.new();
+    lb2.push(String.from("world"));
+    var lb3 = qpushbutton.MyLabels.new();
+    lb3.push(String.from("!"));
+    if lb1.len() != 1usize || lb2.len() != 1usize || lb3.len() != 1usize { panic("MyLabels"); }
+
+    io.printf("ok\n");
+}

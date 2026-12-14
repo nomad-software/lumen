@@ -189,7 +189,7 @@ func extractSanDnsNames(ext_seq: in [u8], out: inout List!(String)) {
 
 // Parses a DER-encoded X.509 certificate into a `Certificate`.
 // Returns `Err(Error.InvalidDer)` if required ASN.1 DER fields are malformed or truncated.
-pub func parseDer(der: in [u8]) -> Result!(Certificate, Error) {
+pub func Certificate.parseDer(der: in [u8]) -> Result!(Certificate, Error) {
     var top = asn1.Tlv { tag: 0u8, value_start: 0usize, value_len: 0usize, total_len: 0usize };
     match asn1.expectTlv(der, 0x30u8) {
         Ok(t) => { top = t; }
@@ -296,9 +296,9 @@ pub func parseDer(der: in [u8]) -> Result!(Certificate, Error) {
 
 // Decodes a PEM-encoded X.509 certificate and parses its DER body.
 // Returns `Err(Error.InvalidPem)` on PEM decoding failure or `Err(Error.InvalidDer)` on malformed DER.
-pub func parsePem(pem_text: in str) -> Result!(Certificate, Error) {
+pub func Certificate.parsePem(pem_text: in str) -> Result!(Certificate, Error) {
     match pem.decode(pem_text) {
-        Ok(blk) => { return parseDer(blk.bytes); }
+        Ok(blk) => { return Certificate.parseDer(blk.bytes); }
         Err(_) => { return Err(Error.InvalidPem); }
     }
 }
@@ -325,7 +325,7 @@ func buildNameDer(cn: in str) -> List!(u8) {
 // Creates a self-signed X.509 v3 certificate signed with the 32-byte Ed25519 `seed`.
 // Populates `common_name` as both subject and issuer CN and includes optional `san_dns` entries in a SAN extension.
 // Returns `Err(Error.InvalidDer)` if `seed.len() != 32`.
-pub func createSelfSignedEd25519(seed: in [u8], common_name: in str, san_dns: in [String]) -> Result!(Certificate, Error) {
+pub func Certificate.createSelfSignedEd25519(seed: in [u8], common_name: in str, san_dns: in [String]) -> Result!(Certificate, Error) {
     if seed.len() != 32usize { return Err(Error.InvalidDer); }
     let pk = ed25519.publicKeyFromSeed(seed);
 
@@ -399,5 +399,5 @@ pub func createSelfSignedEd25519(seed: in [u8], common_name: in str, san_dns: in
 
     var cert_der = List.new!(u8)();
     asn1.appendTlv(cert_der, 0x30u8, cert_body);
-    return parseDer(cert_der);
+    return Certificate.parseDer(cert_der);
 }

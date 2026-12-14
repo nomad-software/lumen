@@ -67,7 +67,7 @@ struct FailingReader {
 
 func read(self: inout FailingReader, buf: inout [u8]) -> Result!(usize, Error) {
     let _ = buf.len();
-    return Err(errorFromErrno(self.kind));
+    return Err(Error.fromErrno(self.kind));
 }
 
 impl Reader for FailingReader;
@@ -78,7 +78,7 @@ struct FailingWriter {
 
 func write(self: inout FailingWriter, data: in [u8]) -> Result!(usize, Error) {
     let _ = data.len();
-    return Err(errorFromErrno(self.kind));
+    return Err(Error.fromErrno(self.kind));
 }
 
 impl Writer for FailingWriter;
@@ -108,19 +108,19 @@ func seekAny!(S: Seeker)(s: inout S, w: SeekFrom) -> Result!(u64, Error) {
 
 @test
 func testErrorFromErrnoAndLastError() {
-    match errorFromErrno(32) {
+    match Error.fromErrno(32) {
         Error.BrokenPipe => {}
         _ => { assert.fail("expected BrokenPipe for errno 32"); }
     }
-    match errorFromErrno(4) {
+    match Error.fromErrno(4) {
         Error.Interrupted => {}
         _ => { assert.fail("expected Interrupted for errno 4"); }
     }
-    match errorFromErrno(22) {
+    match Error.fromErrno(22) {
         Error.InvalidInput => {}
         _ => { assert.fail("expected InvalidInput for errno 22"); }
     }
-    match errorFromErrno(2) {
+    match Error.fromErrno(2) {
         Error.Other(msg) => {
             assert.notEmpty(msg, "strerror for errno 2 should be non-empty");
         }
@@ -131,7 +131,7 @@ func testErrorFromErrnoAndLastError() {
 
 @test
 func testMemStreamReadWriteSeekFlush() {
-    var ms = memStreamNew();
+    var ms = MemStream.new();
     assert.eqUsize(ms.data.len(), 0usize, "initial data len");
     assert.eqUsize(ms.pos, 0usize, "initial pos");
 
@@ -186,15 +186,15 @@ func testMemStreamReadWriteSeekFlush() {
     // Flush succeeds
     let _ = assert.isOk(flushAny!(MemStream)(ms), "flush MemStream");
 
-    // memStreamFromBytes initializes with copy
-    var ms2 = memStreamFromBytes("abc".bytes());
+    // MemStream.fromBytes initializes with copy
+    var ms2 = MemStream.fromBytes("abc".bytes());
     let all = assert.isOk(readAll!(MemStream)(ms2), "readAll ms2");
     assert.eqBytes(all[0usize..all.len()], "abc".bytes(), "ms2 contents");
 }
 
 @test
 func testNullWriterAndCloser() {
-    var nw = nullWriter();
+    var nw = NullWriter.new();
     let n = assert.isOk(nw.write("discard me".bytes()), "null write");
     assert.eqUsize(n, 10usize, "null write len");
     let _ = assert.isOk(writeStr!(NullWriter)(nw, "more data"), "writeStr to NullWriter");
@@ -242,7 +242,7 @@ func testWriteAllWriteStrReadExactReadAll() {
     for i in 0usize..9000usize {
         big.push(cast!(u8)(i % 251usize));
     }
-    var big_src = memStreamFromBytes(big[0usize..big.len()]);
+    var big_src = MemStream.fromBytes(big[0usize..big.len()]);
     let got = assert.isOk(readAll!(MemStream)(big_src), "readAll 9000 bytes");
     assert.eqUsize(got.len(), 9000usize, "readAll len 9000");
     assert.eqBytes(got[0usize..got.len()], big[0usize..big.len()], "readAll 9000 content");
@@ -251,8 +251,8 @@ func testWriteAllWriteStrReadExactReadAll() {
 @test
 func testCopyCopyWithBufAndCopyN() {
     // copyWithBuf with tiny 3-byte scratch buffer
-    var src1 = memStreamFromBytes("Hello, Lumen I/O!".bytes());
-    var dst1 = memStreamNew();
+    var src1 = MemStream.fromBytes("Hello, Lumen I/O!".bytes());
+    var dst1 = MemStream.new();
     var scratch: [3]u8 = [0u8; 3];
     let n1 = assert.isOk(copyWithBuf!(MemStream, MemStream)(dst1, src1, scratch), "copyWithBuf");
     assert.eqI64(cast!(i64)(n1), 17i64, "copyWithBuf count");
@@ -261,21 +261,21 @@ func testCopyCopyWithBufAndCopyN() {
     // copy with >4096 bytes
     var big = List.withCap!(u8)(5000usize);
     for i in 0usize..5000usize { big.push(cast!(u8)((i * 7usize) % 256usize)); }
-    var src2 = memStreamFromBytes(big[0usize..big.len()]);
-    var dst2 = memStreamNew();
+    var src2 = MemStream.fromBytes(big[0usize..big.len()]);
+    var dst2 = MemStream.new();
     let n2 = assert.isOk(copy!(MemStream, MemStream)(dst2, src2), "copy 5000");
     assert.eqI64(cast!(i64)(n2), 5000i64, "copy count");
     assert.eqBytes(dst2.data[0usize..dst2.data.len()], big[0usize..big.len()], "copy data");
 
     // copyN: limit == 0, limit < len, limit > remaining
-    var src3 = memStreamFromBytes("0123456789".bytes());
-    var dst3 = memStreamNew();
+    var src3 = MemStream.fromBytes("0123456789".bytes());
+    var dst3 = MemStream.new();
     let c0 = assert.isOk(copyN!(MemStream, MemStream)(dst3, src3, 0u64), "copyN 0");
     assert.eqI64(cast!(i64)(c0), 0i64, "copyN 0 count");
     let c4 = assert.isOk(copyN!(MemStream, MemStream)(dst3, src3, 4u64), "copyN 4");
     assert.eqI64(cast!(i64)(c4), 4i64, "copyN 4 count");
     assert.eqBytes(dst3.data[0usize..dst3.data.len()], "0123".bytes(), "copyN 4 data");
-    var dst4 = memStreamNew();
+    var dst4 = MemStream.new();
     let c99 = assert.isOk(copyN!(MemStream, MemStream)(dst4, src3, 99u64), "copyN beyond EOF");
     assert.eqI64(cast!(i64)(c99), 6i64, "copyN remaining 6");
     assert.eqBytes(dst4.data[0usize..dst4.data.len()], "456789".bytes(), "copyN remaining data");
@@ -284,45 +284,45 @@ func testCopyCopyWithBufAndCopyN() {
 @test
 func testTakeReaderTeeReaderAndChainReader() {
     // TakeReader with limit < data, limit == 0, and limit > data
-    let src_t1 = memStreamFromBytes("abcdefghij".bytes());
-    var tr1 = takeReader!(MemStream)(src_t1, 4u64);
+    let src_t1 = MemStream.fromBytes("abcdefghij".bytes());
+    var tr1 = TakeReader.new!(MemStream)(src_t1, 4u64);
     let out1 = assert.isOk(readAll!(TakeReader!(MemStream))(tr1), "take 4");
     assert.eqBytes(out1[0usize..out1.len()], "abcd".bytes(), "take 4 bytes");
 
-    let src_t0 = memStreamFromBytes("abcd".bytes());
-    var tr0 = takeReader!(MemStream)(src_t0, 0u64);
+    let src_t0 = MemStream.fromBytes("abcd".bytes());
+    var tr0 = TakeReader.new!(MemStream)(src_t0, 0u64);
     let out0 = assert.isOk(readAll!(TakeReader!(MemStream))(tr0), "take 0");
     assert.eqUsize(out0.len(), 0usize, "take 0 len");
 
-    let src_t9 = memStreamFromBytes("hi".bytes());
-    var tr9 = takeReader!(MemStream)(src_t9, 100u64);
+    let src_t9 = MemStream.fromBytes("hi".bytes());
+    var tr9 = TakeReader.new!(MemStream)(src_t9, 100u64);
     let out9 = assert.isOk(readAll!(TakeReader!(MemStream))(tr9), "take > len");
     assert.eqBytes(out9[0usize..out9.len()], "hi".bytes(), "take > len bytes");
 
     // TeeReader mirrors all read bytes into sink
     let src_tee = chunkedReaderNew("mirror-data-123".bytes(), 4usize);
-    let sink = memStreamNew();
-    var tee = teeReader!(ChunkedReader, MemStream)(src_tee, sink);
+    let sink = MemStream.new();
+    var tee = TeeReader.new!(ChunkedReader, MemStream)(src_tee, sink);
     let tee_read = assert.isOk(readAll!(TeeReader!(ChunkedReader, MemStream))(tee), "readAll tee");
     assert.eqBytes(tee_read[0usize..tee_read.len()], "mirror-data-123".bytes(), "tee read output");
     assert.eqBytes(tee.writer.data[0usize..tee.writer.data.len()], "mirror-data-123".bytes(), "tee mirrored output");
 
     // ChainReader: both non-empty
-    let c1 = memStreamFromBytes("hello ".bytes());
-    let c2 = memStreamFromBytes("world".bytes());
-    var ch = chainReader!(MemStream, MemStream)(c1, c2);
+    let c1 = MemStream.fromBytes("hello ".bytes());
+    let c2 = MemStream.fromBytes("world".bytes());
+    var ch = ChainReader.new!(MemStream, MemStream)(c1, c2);
     let ch_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch), "chain both");
     assert.eqBytes(ch_out[0usize..ch_out.len()], "hello world".bytes(), "chain both data");
 
     // ChainReader: first empty, second non-empty
-    let e1 = memStreamNew();
-    let e2 = memStreamFromBytes("second".bytes());
-    var ch2 = chainReader!(MemStream, MemStream)(e1, e2);
+    let e1 = MemStream.new();
+    let e2 = MemStream.fromBytes("second".bytes());
+    var ch2 = ChainReader.new!(MemStream, MemStream)(e1, e2);
     let ch2_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch2), "chain first empty");
     assert.eqBytes(ch2_out[0usize..ch2_out.len()], "second".bytes(), "chain first empty data");
 
     // ChainReader: both empty
-    var ch3 = chainReader!(MemStream, MemStream)(memStreamNew(), memStreamNew());
+    var ch3 = ChainReader.new!(MemStream, MemStream)(MemStream.new(), MemStream.new());
     let ch3_out = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch3), "chain both empty");
     assert.eqUsize(ch3_out.len(), 0usize, "chain both empty len");
 }
@@ -336,13 +336,13 @@ func testErrorPropagationAndStandardStreams() {
     }
 
     var fw = FailingWriter { kind: 32 };
-    var src = memStreamFromBytes("payload".bytes());
+    var src = MemStream.fromBytes("payload".bytes());
     match copy!(FailingWriter, MemStream)(fw, src) {
         Err(Error.BrokenPipe) => {}
         _ => { assert.fail("expected BrokenPipe from FailingWriter in copy"); }
     }
 
-    var tee_err = teeReader!(MemStream, FailingWriter)(memStreamFromBytes("x".bytes()), FailingWriter { kind: 32 });
+    var tee_err = TeeReader.new!(MemStream, FailingWriter)(MemStream.fromBytes("x".bytes()), FailingWriter { kind: 32 });
     var b: [4]u8 = [0u8; 4];
     match tee_err.read(b) {
         Err(Error.BrokenPipe) => {}

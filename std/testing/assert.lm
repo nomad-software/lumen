@@ -282,7 +282,7 @@ pub func panics(f: inout func(), msg: in str) {
 
 // Polls `cond()` every `interval` until it returns `true`, or panics with `msg` once `timeout` elapses.
 pub func eventually(timeout: Duration, interval: Duration, cond: inout func() -> bool, msg: in str) {
-    let start = time.now();
+    let start = time.Instant.now();
     while true {
         if cond() { return; }
         if start.elapsed().nanos >= timeout.nanos {

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: not found
+import lib.{new};
+
+func main() {}

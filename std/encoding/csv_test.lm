@@ -12,7 +12,7 @@ func isUnexpectedQuote(e: Error) -> bool {
 
 @test
 func testBasicAndCrlfParsing() {
-    var r = readerNew("a,b,c\r\n1,2,3\n4,5,6");
+    var r = Reader.new("a,b,c\r\n1,2,3\n4,5,6");
     let rows = assert.isOk(r.parseAll(), "parseAll basic");
     assert.eqUsize(rows.len(), 3usize, "3 rows");
     rows.withRef(0usize, func(row: in List!(String)) {
@@ -35,7 +35,7 @@ func testBasicAndCrlfParsing() {
 @test
 func testRfc4180QuotingAndEmbeddedNewlines() {
     let input = "\"hello, world\",\"say \"\"hi\"\"\",\"line1\nline2\",\"cr\r\nlf\"\r\n";
-    var r = readerNew(input);
+    var r = Reader.new(input);
     let rec = assert.isSome(assert.isOk(r.tryNextRecord(), "quoted rec"), "some rec");
     assert.eqUsize(rec.len(), 4usize, "4 fields");
     assert.eqStr(rec[0usize], "hello, world", "comma in quotes");
@@ -47,10 +47,10 @@ func testRfc4180QuotingAndEmbeddedNewlines() {
 
 @test
 func testEmptyInputAndEmptyFields() {
-    var r0 = readerNew("");
+    var r0 = Reader.new("");
     assert.isNone(assert.isOk(r0.tryNextRecord(), "empty input"), "empty none");
 
-    var r1 = readerNew(",,\n\"\",a,\n");
+    var r1 = Reader.new(",,\n\"\",a,\n");
     let rows = assert.isOk(r1.parseAll(), "empty fields");
     assert.eqUsize(rows.len(), 2usize, "2 rows");
     rows.withRef(0usize, func(row: in List!(String)) {
@@ -69,7 +69,7 @@ func testEmptyInputAndEmptyFields() {
 
 @test
 func testCustomDelimiterAndNextRecord() {
-    var r = readerNew("name;note\nAlice;\"a;b\"\n");
+    var r = Reader.new("name;note\nAlice;\"a;b\"\n");
     r.setDelimiter(59u8); // ';'
     let r0 = assert.isSome(r.nextRecord(), "nextRecord 0");
     assert.eqStr(r0[0usize], "name", "h0");
@@ -82,7 +82,7 @@ func testCustomDelimiterAndNextRecord() {
 
 @test
 func testWriterRoundTripIncludingUtf8() {
-    var w = writerNew();
+    var w = Writer.new();
     var row0 = List.new!(String)();
     row0.push(String.from("plain"));
     row0.push(String.from("with, comma"));
@@ -101,7 +101,7 @@ func testWriterRoundTripIncludingUtf8() {
     assert.contains(text, "\"with, comma\"", "quoted comma");
     assert.contains(text, "\"with \"\"quote\"\"\"", "escaped quotes");
 
-    var r = readerNew(text);
+    var r = Reader.new(text);
     let parsed = assert.isOk(r.parseAll(), "roundtrip parse");
     assert.eqUsize(parsed.len(), 2usize, "2 roundtrip rows");
     parsed.withRef(0usize, func(row: in List!(String)) {
@@ -121,22 +121,22 @@ func testWriterRoundTripIncludingUtf8() {
 @test
 func testMalformedErrors() {
     // Unterminated quote
-    var r1 = readerNew("a,\"unclosed");
+    var r1 = Reader.new("a,\"unclosed");
     assert.isTrue(isUnterminatedQuote(assert.isErr(r1.tryNextRecord(), "unterminated")), "unterminated");
 
     // Quote in unquoted field
-    var r2 = readerNew("a,b\"c,d");
+    var r2 = Reader.new("a,b\"c,d");
     assert.isTrue(isUnexpectedQuote(assert.isErr(r2.tryNextRecord(), "mid quote")), "mid quote");
 
     // Trailing chars after closing quote
-    var r3 = readerNew("\"abc\"def,g");
+    var r3 = Reader.new("\"abc\"def,g");
     assert.isTrue(isUnexpectedQuote(assert.isErr(r3.tryNextRecord(), "trailing after quote")), "trailing quote");
 
     // parseAll propagates error
-    var r4 = readerNew("ok,row\n\"broken");
+    var r4 = Reader.new("ok,row\n\"broken");
     assert.isTrue(isUnterminatedQuote(assert.isErr(r4.parseAll(), "parseAll err")), "parseAll err");
 
     // nextRecord returns None on error
-    var r5 = readerNew("\"broken");
+    var r5 = Reader.new("\"broken");
     assert.isNone(r5.nextRecord(), "nextRecord err -> None");
 }

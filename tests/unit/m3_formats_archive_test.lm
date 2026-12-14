@@ -58,12 +58,12 @@ func testBinaryHexBase64Base32Asn1() {
 
 @test
 func testCsvTomlPemJson() {
-    var cr = csv.readerNew("name,quote\n\"Alice\",\"hi, \"\"world\"\"\"\nBob,42\n");
+    var cr = csv.Reader.new("name,quote\n\"Alice\",\"hi, \"\"world\"\"\"\nBob,42\n");
     let rows = cr.parseAll().orPanic("csv");
     assert.eqUsize(rows.len(), 3usize, "csv rows");
     assert.eqStr(rows[1usize][1usize], "hi, \"world\"", "csv escaped quote");
 
-    var cw = csv.writerNew();
+    var cw = csv.Writer.new();
     cw.writeRecord(rows[1usize]);
     assert.eqStr(cw.toString(), "Alice,\"hi, \"\"world\"\"\"\n", "csv writer");
 
@@ -127,24 +127,24 @@ func testCompressionAndArchives() {
     assert.isTrue(tar.isSafeLinkTarget("a/b/link", "../c.txt"), "safe relative symlink");
     assert.isFalse(tar.isSafeLinkTarget("a/link", "../../escape"), "reject symlink escape");
 
-    var tw = tar.writerNew();
+    var tw = tar.Writer.new();
     let _ = tw.addDir("sub", 493u32).orPanic("addDir");
     let _ = tar.addFile(tw, "sub/hello.txt", payload.bytes(), 420u32).orPanic("addFile");
     assert.isTrue(tar.addFile(tw, "../evil.txt", "bad".bytes(), 420u32).isErr(), "tar rejects zip-slip write");
     let tar_bytes = tar.finish(tw);
-    var tr = tar.fromBytes(tar_bytes);
+    var tr = tar.Reader.fromBytes(tar_bytes);
     let entries = tr.readAll().orPanic("tar read");
     assert.eqUsize(entries.len(), 2usize, "tar 2 entries");
     assert.eqStr(entries[1usize].name, "sub/hello.txt", "tar name");
     assert.eqStr(String.fromUtf8(entries[1usize].data).orPanic("u8"), payload, "tar data");
 
     // ZIP (STORE + DEFLATE)
-    var zw = zip.writerNew();
+    var zw = zip.Writer.new();
     let _ = zip.addFile(zw, "stored.txt", "abc".bytes(), false).orPanic("zip store");
     let _ = zip.addFile(zw, "comp.txt", payload.bytes(), true).orPanic("zip deflate");
     assert.isTrue(zip.addFile(zw, "../evil", "x".bytes(), false).isErr(), "zip rejects zip-slip");
     let zip_bytes = zip.finish(zw);
-    let zr = zip.parse(zip_bytes).orPanic("zip parse");
+    let zr = zip.Reader.parse(zip_bytes).orPanic("zip parse");
     let idx = zr.find("comp.txt").orPanic("zip find");
     assert.eqStr(String.fromUtf8(zr.entries[idx].data).orPanic("u8"), payload, "zip deflate roundtrip");
 }

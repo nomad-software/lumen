@@ -60,7 +60,7 @@ pub struct Logger {
 }
 
 // Creates a new `Logger` with minimum level `Level.Info`, timestamps disabled, and output directed to stderr.
-pub func loggerNew() -> Logger {
+pub func Logger.new() -> Logger {
     return Logger {
         min_level: Level.Info,
         timestamps: false,
@@ -90,7 +90,7 @@ pub func log(self: in Logger, lvl: Level, msg: in str) {
     if levelRank(lvl) < levelRank(self.min_level) { return; }
     var out = String.new();
     if self.timestamps {
-        let ts = calendar.nowUtc().formatRfc3339();
+        let ts = calendar.DateTime.nowUtc().formatRfc3339();
         out.pushStr(ts);
         out.push(' ');
     }
@@ -106,7 +106,7 @@ pub func logField(self: in Logger, lvl: Level, msg: in str, key: in str, val: in
     if levelRank(lvl) < levelRank(self.min_level) { return; }
     var out = String.new();
     if self.timestamps {
-        let ts = calendar.nowUtc().formatRfc3339();
+        let ts = calendar.DateTime.nowUtc().formatRfc3339();
         out.pushStr(ts);
         out.push(' ');
     }

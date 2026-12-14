@@ -20,7 +20,7 @@ pub struct Doc {
 }
 
 // Creates an empty TOML `Doc`.
-pub func docNew() -> Doc {
+pub func Doc.new() -> Doc {
     return Doc { entries: List.new!(TomlEntry)() };
 }
 
@@ -198,7 +198,7 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
 // Section headers `[name]` prefix subsequent keys with `"name."`.
 // Returns an error message string on malformed key/value lines, invalid literals, or unclosed arrays.
 pub func parseDoc(src: in str) -> Result!(Doc, String) {
-    var doc = docNew();
+    var doc = Doc.new();
     var section = String.new();
     let lines = strings.splitLines(src);
     for i in 0usize..lines.len() {

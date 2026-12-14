@@ -1,0 +1,9 @@
+// EXPECT_ERROR: type has no such static function
+import btn_mod;
+import types_mod.{Btn};
+
+func main() {
+    let _ = btn_mod.Btn.new(1);
+    // `Btn` here is `types_mod.Btn`, so `btn_mod`'s alias constructor must NOT leak onto it.
+    let _ = Btn.new(2);
+}

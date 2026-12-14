@@ -20,7 +20,7 @@ func copyBytes(bs: in [u8]) -> List!(u8) {
 }
 
 // Creates a new CSV `Reader` over `s` using `,` as the default delimiter.
-pub func readerNew(s: in str) -> Reader {
+pub func Reader.new(s: in str) -> Reader {
     return Reader { data: copyBytes(s.bytes()), pos: 0usize, delim: 44u8 }; // ','
 }
 
@@ -114,7 +114,7 @@ pub struct Writer {
 }
 
 // Creates a new CSV `Writer` using `,` as the field delimiter.
-pub func writerNew() -> Writer {
+pub func Writer.new() -> Writer {
     return Writer { buf: String.new(), delim: ',' };
 }
 

@@ -41,7 +41,7 @@ pub struct Headers {
 }
 
 // Creates an empty `Headers` collection.
-pub func headersNew() -> Headers {
+pub func Headers.new() -> Headers {
     return Headers { items: List.new!(Header)() };
 }
 
@@ -144,8 +144,8 @@ pub struct ResponseWriter {
 }
 
 // Creates a new `ResponseWriter` defaulting to status `200` and an empty body.
-pub func responseWriterNew() -> ResponseWriter {
-    return ResponseWriter { status: 200u16, headers: headersNew(), body: List.new!(u8)() };
+pub func ResponseWriter.new() -> ResponseWriter {
+    return ResponseWriter { status: 200u16, headers: Headers.new(), body: List.new!(u8)() };
 }
 
 // Sets the HTTP status code on the response.
@@ -242,7 +242,7 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
 }
 
 // Parses raw HTTP/1.1 wire bytes into a `Request` (decoding chunked bodies when signaled).
-pub func parseRequest(raw: in [u8]) -> Result!(Request, Error) {
+pub func Request.parse(raw: in [u8]) -> Result!(Request, Error) {
     var hdr_end: usize = 0usize;
     var body_start: usize = 0usize;
     match bytes.find(raw, "\r\n\r\n".bytes()) {
@@ -266,7 +266,7 @@ pub func parseRequest(raw: in [u8]) -> Result!(Request, Error) {
         query = String.from(b);
     });
 
-    var hdrs = headersNew();
+    var hdrs = Headers.new();
     for i in 1usize..lines.len() {
         var hk = String.new();
         var hv = String.new();
@@ -303,7 +303,7 @@ pub func parseRequest(raw: in [u8]) -> Result!(Request, Error) {
 }
 
 // Parses raw HTTP/1.1 wire bytes into a `Response` (decoding chunked bodies when signaled).
-pub func parseResponse(raw: in [u8]) -> Result!(Response, Error) {
+pub func Response.parse(raw: in [u8]) -> Result!(Response, Error) {
     var hdr_end: usize = 0usize;
     var body_start: usize = 0usize;
     match bytes.find(raw, "\r\n\r\n".bytes()) {
@@ -321,7 +321,7 @@ pub func parseResponse(raw: in [u8]) -> Result!(Response, Error) {
         Err(_) => { return Err(Error.MalformedResponse); }
     }
 
-    var hdrs = headersNew();
+    var hdrs = Headers.new();
     for i in 1usize..lines.len() {
         var hk = String.new();
         var hv = String.new();
@@ -364,7 +364,7 @@ pub struct Router {
 }
 
 // Creates an empty HTTP `Router`.
-pub func routerNew() -> Router {
+pub func Router.new() -> Router {
     return Router { routes: List.new!(Route)() };
 }
 
@@ -447,7 +447,7 @@ pub struct Client {
 }
 
 // Creates an HTTP `Client` with a 10s timeout and 16 MiB response cap.
-pub func clientNew() -> Client {
+pub func Client.new() -> Client {
     return Client { timeout_ms: 10000u64, max_response_bytes: 16777216usize };
 }
 
@@ -484,7 +484,7 @@ func doRequestOn(self: in Client, conn: inout TcpStream, u: in url.Url, method: 
             Err(e) => { return Err(Error.IoError(e)); }
         }
     }
-    return parseResponse(raw);
+    return Response.parse(raw);
 }
 
 // Sends an HTTP/1.1 request with `method`, `url_str`, and `body`, returning the parsed `Response`.
@@ -493,7 +493,7 @@ pub func doRequest(self: in Client, method: in str, url_str: in str, body: in [u
         scheme: String.new(), host: String.new(), port: String.new(),
         path: String.new(), query: String.new(), fragment: String.new(),
     };
-    match url.parse(url_str) {
+    match url.Url.parse(url_str) {
         Ok(parsed) => { u = parsed; }
         Err(e) => { return Err(Error.InvalidUrl(e)); }
     }
@@ -504,7 +504,7 @@ pub func doRequest(self: in Client, method: in str, url_str: in str, body: in [u
             Err(_) => { return Err(Error.InvalidUrl(String.from("invalid port"))); }
         }
     }
-    match net.tcpConnect(u.host, port) {
+    match net.TcpStream.connect(u.host, port) {
         Ok(s) => {
             var conn = s;
             return doRequestOn(self, conn, u, method, body);
@@ -524,7 +524,7 @@ pub struct Server {
 }
 
 // Creates an HTTP `Server` with a 5s read timeout, 64 KiB header cap, and 4 MiB body cap.
-pub func serverNew() -> Server {
+pub func Server.new() -> Server {
     return Server {
         read_timeout_ms: 5000u64,
         max_header_bytes: 65536usize,
@@ -579,7 +579,7 @@ pub func serveOne(self: in Server, stream: inout TcpStream, router: in Router) -
                         Some(idx) => {
                             hdr_end_opt = Some(idx);
                             // Check Content-Length
-                            match parseRequest(raw[0usize..(idx + 4usize)]) {
+                            match Request.parse(raw[0usize..(idx + 4usize)]) {
                                 Ok(r) => {
                                     match r.headers.get("Content-Length") {
                                         Some(cl) => {
@@ -608,8 +608,8 @@ pub func serveOne(self: in Server, stream: inout TcpStream, router: in Router) -
             Err(e) => { return Err(Error.IoError(e)); }
         }
     }
-    var req = parseRequest(raw)?;
-    var rw = responseWriterNew();
+    var req = Request.parse(raw)?;
+    var rw = ResponseWriter.new();
     router.serve(req, rw);
     let resp = rw.intoResponse();
     let wire = formatResponseWire(resp);

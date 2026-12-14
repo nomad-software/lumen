@@ -50,7 +50,7 @@ func testTryParseAndParseLevel() {
 
 @test
 func testLoggerConfigAndFiltering() {
-    var logger = loggerNew();
+    var logger = Logger.new();
     assert.isTrue(levelEq(logger.min_level, Level.Info), "default min_level Info");
     assert.isFalse(logger.timestamps, "default timestamps false");
     assert.isFalse(logger.use_stdout, "default use_stdout false");

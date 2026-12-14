@@ -66,7 +66,7 @@ func test_fixed_buffer_allocator_happy_oom_and_reset() {
 
 @test
 func test_fixed_buffer_allocator_tiny_buffer_fails() {
-    var fba = fixedBufferOwned(16usize);
+    var fba = FixedBufferAllocator.owned(16usize);
     var flist = List.newIn!(i64)(fba.allocator());
     // Default List initial growth requests > 16 bytes for i64
     let res = flist.tryPush(1i64);
@@ -78,8 +78,8 @@ func test_fixed_buffer_allocator_tiny_buffer_fails() {
 
 @test
 func test_aligned_allocator_enforces_alignment() {
-    let tr = trackingGlobal();
-    let aligned64 = alignedNew(tr.allocator(), 64usize);
+    let tr = TrackingAllocator.global();
+    let aligned64 = AlignedAllocator.new(tr.allocator(), 64usize);
     var list = List.newIn!(u64)(aligned64.allocator());
     for i in 0u64..20u64 {
         list.push(i + 100u64);
@@ -92,7 +92,7 @@ func test_aligned_allocator_enforces_alignment() {
     dispose(list);
     assert.eqI64(cast!(i64)(tr.stats().live_bytes), 0i64, "aligned allocator frees parent memory");
 
-    let aligned128 = alignedNew(Allocator.global(), 128usize);
+    let aligned128 = AlignedAllocator.new(Allocator.global(), 128usize);
     var b = List.newIn!(u8)(aligned128.allocator());
     b.push(7u8);
     let addr128 = unsafe(cast!(usize)(__slicePtr!(u8)(b)));
@@ -102,7 +102,7 @@ func test_aligned_allocator_enforces_alignment() {
 
 @test
 func test_freelist_allocator_reuse_and_growth() {
-    let fl = freeListNew(256usize);
+    let fl = FreeListAllocator.new(256usize);
     var a = List.newIn!(u64)(fl.allocator());
     var b = List.newIn!(u64)(fl.allocator());
     for i in 0u64..16u64 {
@@ -126,7 +126,7 @@ func test_freelist_allocator_reuse_and_growth() {
     dispose(c);
 
     // Zero initial capacity still works
-    let fl0 = freeListNew(0usize);
+    let fl0 = FreeListAllocator.new(0usize);
     var d = List.newIn!(i32)(fl0.allocator());
     d.push(77);
     assert.eqI64(cast!(i64)(d[0usize]), 77i64, "freelist(0) value");
@@ -137,8 +137,8 @@ func test_freelist_allocator_reuse_and_growth() {
 func test_fallback_allocator_primary_and_secondary() {
     var primary_buf: [64]u8 = [0u8; 64];
     withFixedBuffer(primary_buf, func(primary: inout FixedBufferAllocator) {
-        let secondary = trackingGlobal();
-        let fb = fallbackNew(primary.allocator(), secondary.allocator());
+        let secondary = TrackingAllocator.global();
+        let fb = FallbackAllocator.new(primary.allocator(), secondary.allocator());
 
         // Small allocation fits in primary
         var small = List.newIn!(u8)(fb.allocator());
@@ -164,7 +164,7 @@ func test_fallback_allocator_primary_and_secondary() {
 
 @test
 func test_tracking_allocator_stats_and_wrapping() {
-    let tr = trackingGlobal();
+    let tr = TrackingAllocator.global();
     let s0 = tr.stats();
     assert.eqI64(cast!(i64)(s0.alloc_count), 0i64, "initial alloc_count");
     assert.eqI64(cast!(i64)(s0.free_count), 0i64, "initial free_count");
@@ -195,13 +195,13 @@ func test_tracking_allocator_stats_and_wrapping() {
     assert.eqI64(cast!(i64)(s3.bytes_freed), cast!(i64)(s3.bytes_allocated), "bytes_freed == bytes_allocated");
     assert.eqI64(cast!(i64)(s3.peak_bytes), cast!(i64)(peak), "peak_bytes preserved after frees");
 
-    // trackingNew wrapping a custom FreeListAllocator
-    let fl = freeListNew(512usize);
-    let tr_fl = trackingNew(fl.allocator());
+    // TrackingAllocator.new wrapping a custom FreeListAllocator
+    let fl = FreeListAllocator.new(512usize);
+    let tr_fl = TrackingAllocator.new(fl.allocator());
     var l3 = List.newIn!(i32)(tr_fl.allocator());
     l3.push(1);
     l3.push(2);
-    assert.isTrue(tr_fl.stats().live_bytes > 0u64, "trackingNew tracks custom parent");
+    assert.isTrue(tr_fl.stats().live_bytes > 0u64, "TrackingAllocator.new tracks custom parent");
     dispose(l3);
-    assert.eqI64(cast!(i64)(tr_fl.stats().live_bytes), 0i64, "trackingNew returns to 0 after dispose");
+    assert.eqI64(cast!(i64)(tr_fl.stats().live_bytes), 0i64, "TrackingAllocator.new returns to 0 after dispose");
 }

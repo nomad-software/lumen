@@ -12,12 +12,12 @@ pub struct BufReader!(R: Reader) {
 }
 
 // Wraps `r` in a `BufReader` with the default 4096-byte buffer capacity.
-pub func bufReaderNew!(R: Reader)(r: own R) -> BufReader!(R) {
-    return bufReaderWithCap!(R)(r, 4096usize);
+pub func BufReader.new!(R: Reader)(r: own R) -> BufReader!(R) {
+    return BufReader.withCap!(R)(r, 4096usize);
 }
 
 // Wraps `r` in a `BufReader` with buffer capacity `cap` (defaults to 64 bytes if `cap == 0`).
-pub func bufReaderWithCap!(R: Reader)(r: own R, cap: usize) -> BufReader!(R) {
+pub func BufReader.withCap!(R: Reader)(r: own R, cap: usize) -> BufReader!(R) {
     var c = cap;
     if c == 0usize { c = 64usize; }
     var b = List.withCap!(u8)(c);
@@ -134,12 +134,12 @@ pub struct BufWriter!(W: Writer) {
 }
 
 // Wraps `w` in a `BufWriter` with the default 4096-byte buffer capacity.
-pub func bufWriterNew!(W: Writer)(w: own W) -> BufWriter!(W) {
-    return bufWriterWithCap!(W)(w, 4096usize);
+pub func BufWriter.new!(W: Writer)(w: own W) -> BufWriter!(W) {
+    return BufWriter.withCap!(W)(w, 4096usize);
 }
 
 // Wraps `w` in a `BufWriter` with buffer capacity `cap` (defaults to 64 bytes if `cap == 0`).
-pub func bufWriterWithCap!(W: Writer)(w: own W, cap: usize) -> BufWriter!(W) {
+pub func BufWriter.withCap!(W: Writer)(w: own W, cap: usize) -> BufWriter!(W) {
     var c = cap;
     if c == 0usize { c = 64usize; }
     return BufWriter!(W) { inner: w, buf: List.withCap!(u8)(c), cap: c };
@@ -205,9 +205,9 @@ pub struct LineScanner!(R: Reader) {
 }
 
 // Constructs a `LineScanner` wrapping `r` with a default 65536-byte maximum token size.
-pub func lineScannerNew!(R: Reader)(r: own R) -> LineScanner!(R) {
+pub func LineScanner.new!(R: Reader)(r: own R) -> LineScanner!(R) {
     return LineScanner!(R) {
-        reader: bufReaderNew!(R)(r),
+        reader: BufReader.new!(R)(r),
         max_line_bytes: 65536usize,
     };
 }

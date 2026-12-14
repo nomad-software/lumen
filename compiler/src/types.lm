@@ -143,6 +143,7 @@ pub struct SymInfo {
     pub param_mode: i32,
     pub ty: TypeId,
     pub alias_state: i32, // 0=unresolved, 1=resolving, 2=resolved
+    pub alias_target_sym: SymId, // direct target symbol for SYM_TYPE_ALIAS, or -1
     pub const_val: ConstVal,
 
     // For functions & generic nominal types
@@ -154,6 +155,7 @@ pub struct SymInfo {
     pub is_drop_fn: bool,
     pub is_export_c: bool,
     pub extern_abi: StrId,
+    pub owner_type_sym: SymId, // -1 for regular functions
 
     // For structs
     pub fields: SliceRange,       // indices into tc.fields
@@ -185,6 +187,7 @@ pub func symInfoNew(kind: i32, id: SymId, name_id: StrId, mod_id: i32, decl_id: 
         param_mode: MODE_COPY,
         ty: 0,
         alias_state: 0,
+        alias_target_sym: -1,
         const_val: constValZero(),
         type_params: emptyRange(),
         param_modes: emptyRange(),
@@ -194,6 +197,7 @@ pub func symInfoNew(kind: i32, id: SymId, name_id: StrId, mod_id: i32, decl_id: 
         is_drop_fn: false,
         is_export_c: false,
         extern_abi: -1,
+        owner_type_sym: -1,
         fields: emptyRange(),
         fields_resolved: false,
         layout_c: false,

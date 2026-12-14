@@ -29,30 +29,30 @@ func strEq(a: in str, b: in str) -> bool { return a == b; }
 
 func main() -> i32 {
     // std.ffi
-    let cs = ffi.cstringNew("lumen-ffi").orPanic("cstring");
+    let cs = ffi.CString.new("lumen-ffi").orPanic("cstring");
     if cs.len() != 9usize { return 1; }
-    let cstr_ref = ffi.cstrFromPtr(cs.asPtr());
+    let cstr_ref = ffi.CStr.fromPtr(cs.asPtr());
     if !strEq(cstr_ref.toString().orPanic("cstr"), "lumen-ffi") { return 2; }
-    if ffi.cstringNew("bad\0nul").isOk() { return 3; }
+    if ffi.CString.new("bad\0nul").isOk() { return 3; }
 
     // std.io + std.io.buf
-    var ms = io.memStreamNew();
+    var ms = io.MemStream.new();
     let _ = io.writeStr!(io.MemStream)(ms, "alpha beta\ngamma\n").orPanic("write");
     let _ = ms.seek(io.SeekFrom.Start(0u64)).orPanic("seek");
-    var sc = buf.lineScannerNew!(io.MemStream)(ms);
+    var sc = buf.LineScanner.new!(io.MemStream)(ms);
     if !strEq(sc.nextWord().orPanic("w1").orPanic("s1"), "alpha") { return 4; }
     if !strEq(sc.nextWord().orPanic("w2").orPanic("s2"), "beta") { return 5; }
     if !strEq(sc.nextWord().orPanic("w3").orPanic("s3"), "gamma") { return 6; }
 
-    var ms2 = io.memStreamNew();
-    var bw = buf.bufWriterNew!(io.MemStream)(ms2);
+    var ms2 = io.MemStream.new();
+    var bw = buf.BufWriter.new!(io.MemStream)(ms2);
     bw.writeStr("buffered-io").orPanic("bw");
     bw.flush().orPanic("flush");
 
-    let r_a = io.memStreamFromBytes("hello ".bytes());
-    let r_b = io.memStreamFromBytes("world".bytes());
-    var ch = io.chainReader!(io.MemStream, io.MemStream)(r_a, r_b);
-    var tk = io.takeReader!(io.ChainReader!(io.MemStream, io.MemStream))(ch, 8u64);
+    let r_a = io.MemStream.fromBytes("hello ".bytes());
+    let r_b = io.MemStream.fromBytes("world".bytes());
+    var ch = io.ChainReader.new!(io.MemStream, io.MemStream)(r_a, r_b);
+    var tk = io.TakeReader.new!(io.ChainReader!(io.MemStream, io.MemStream))(ch, 8u64);
     let all = io.readAll!(io.TakeReader!(io.ChainReader!(io.MemStream, io.MemStream)))(tk).orPanic("chain");
     if !strEq(String.fromUtf8(all[0usize..all.len()]).orPanic("utf8"), "hello wo") { return 7; }
 
@@ -68,11 +68,11 @@ func main() -> i32 {
     if !strEq(path.relativeTo("/a/c/d", "/a/b"), "../c/d") { return 16; }
 
     // std.fs (TempFile, File, MappedFile, stat, glob, MemFs, OsFs confinement)
-    var tf = fs.tempFileCreate("/tmp/lumen_test_tf_").orPanic("tmp");
+    var tf = fs.TempFile.create("/tmp/lumen_test_tf_").orPanic("tmp");
     let _ = io.writeStr!(fs.File)(tf.file, "mapped-data").orPanic("tf write");
     let st = tf.file.fileStat().orPanic("fstat");
     if st.size != 11u64 { return 17; }
-    let mf = fs.mapReadOnly(tf.path_str).orPanic("mmap");
+    let mf = fs.MappedFile.openReadOnly(tf.path_str).orPanic("mmap");
     var mlen: usize = 0usize;
     mf.withBytes(func(bs: in [u8]) { mlen = bs.len(); });
     if mlen != 11usize { return 18; }
@@ -81,12 +81,12 @@ func main() -> i32 {
 
     if !fs.matchGlob("*.lm", "main.lm") || fs.matchGlob("*.c", "main.lm") { return 19; }
 
-    var mfs = fs.memFsNew();
+    var mfs = fs.MemFs.new();
     mfs.writeText("dir/note.txt", "virtual").orPanic("memfs w");
     if !mfs.pathExists("dir/note.txt") { return 20; }
     if !strEq(mfs.readFile("dir/note.txt").orPanic("memfs r"), "virtual") { return 21; }
 
-    let osfs = fs.osFsNew("/tmp");
+    let osfs = fs.OsFs.new("/tmp");
     if osfs.readFile("../etc/passwd").isOk() { return 22; }
 
     // std.os & std.runtime
@@ -101,35 +101,35 @@ func main() -> i32 {
     }
 
     // std.time & std.time.calendar
-    let t0 = time.now();
-    time.sleep(time.ms(2u64));
+    let t0 = time.Instant.now();
+    time.sleep(time.Duration.ms(2u64));
     if t0.elapsed().asMs() < 1u64 { return 27; }
-    let dt = calendar.parseRfc3339("2026-12-11T10:30:45Z").orPanic("rfc3339");
+    let dt = calendar.DateTime.parseRfc3339("2026-12-11T10:30:45Z").orPanic("rfc3339");
     if !strEq(dt.formatIsoDate(), "2026-12-11") { return 28; }
     if !strEq(dt.formatRfc3339(), "2026-12-11T10:30:45Z") { return 29; }
     if !strEq(dt.formatPattern("%Y/%m/%d"), "2026/12/11") { return 30; }
-    let dt2 = calendar.fromUnixSecs(dt.toUnixSecs());
+    let dt2 = calendar.DateTime.fromUnixSecs(dt.toUnixSecs());
     if !strEq(dt2.formatRfc3339(), "2026-12-11T10:30:45Z") { return 31; }
     if dt.dayOfYear() != 345u16 || dt.weekday() != 5u8 { return 32; }
 
     // std.process
-    var cmd = process.commandNew("echo");
+    var cmd = process.Command.new("echo");
     cmd.arg("child-ok");
     let out = cmd.output().orPanic("proc");
     if !out.status.success() { return 33; }
     if !strEq(String.fromUtf8(out.stdout[0usize..out.stdout.len()]).orPanic("utf8"), "child-ok\n") { return 34; }
 
     // std.signal
-    var sigl = signal.listen(signal.SIGUSR1).orPanic("sig listen");
+    var sigl = signal.Listener.listen(signal.SIGUSR1).orPanic("sig listen");
     signal.raiseSelf(signal.SIGUSR1).orPanic("raise");
     if sigl.recv().orPanic("recv") != signal.SIGUSR1 { return 35; }
 
     // std.errors
-    let ec = errors.wrap("parse", "bad token");
+    let ec = errors.ErrorContext.wrap("parse", "bad token");
     if !strEq(ec.message(), "parse: bad token") { return 36; }
 
     // std.cli
-    var cp = cli.cliParserNew("lumen", "compiler");
+    var cp = cli.CliParser.new("lumen", "compiler");
     cp.addFlag("release", "r", "release mode");
     cp.addOption("output", "o", "output path");
     if cp.helpText().len() == 0usize { return 37; }
@@ -145,7 +145,7 @@ func main() -> i32 {
     if cp.parse(bad).isOk() { return 40; }
 
     // std.log
-    var lg = log.loggerNew();
+    var lg = log.Logger.new();
     lg.setLevel(log.Level.Error);
     lg.setUseStdout(true);
     lg.info("suppressed");

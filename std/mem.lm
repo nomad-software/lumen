@@ -52,13 +52,13 @@ pub struct MaybeUninit!(T) {
 }
 
 // Creates a new `MaybeUninit!(T)` in the uninitialized state.
-pub func uninit!(T)() -> MaybeUninit!(T) {
+pub func MaybeUninit.uninit!(T)() -> MaybeUninit!(T) {
     let empty: Option!(T) = None;
     return MaybeUninit!(T) { slot: empty };
 }
 
 // Creates a new `MaybeUninit!(T)` already initialized with `val`.
-pub func maybeUninitNew!(T)(val: own T) -> MaybeUninit!(T) {
+pub func MaybeUninit.new!(T)(val: own T) -> MaybeUninit!(T) {
     return MaybeUninit!(T) { slot: Some(val) };
 }
 
@@ -89,7 +89,7 @@ pub func asMutPtr!(T)(self: inout MaybeUninit!(T)) -> *inout T {
 }
 
 // Consumes `self` and extracts the initialized value of type `T`.
-// Panics if `self` has never been initialized via `maybeUninitNew`, `write`, or `asMutPtr`.
+// Panics if `self` has never been initialized via `MaybeUninit.new`, `write`, or `asMutPtr`.
 pub func assumeInit!(T)(self: own MaybeUninit!(T)) -> T {
     let MaybeUninit { slot } = self;
     return slot.orPanic("MaybeUninit.assumeInit called on uninitialized value");
@@ -101,7 +101,7 @@ pub struct UnsafeCell!(T) {
 }
 
 // Constructs a new `UnsafeCell!(T)` wrapping `val`.
-pub func unsafeCellNew!(T)(val: own T) -> UnsafeCell!(T) {
+pub func UnsafeCell.new!(T)(val: own T) -> UnsafeCell!(T) {
     return UnsafeCell!(T) { value: val };
 }
 

@@ -72,12 +72,12 @@ func main() -> i32 {
     let prev = mem.replace!(String)(s1, String.from("gamma"));
     if !strEq(prev, "beta") || !strEq(s1, "gamma") { return 13; }
 
-    var mu = mem.uninit!(i32)();
+    var mu = mem.MaybeUninit.uninit!(i32)();
     let mp = mu.asMutPtr();
     unsafe { *mp = 123; }
     if mu.assumeInit() != 123 { return 14; }
 
-    let uc = mem.unsafeCellNew!(i32)(10);
+    let uc = mem.UnsafeCell.new!(i32)(10);
     unsafe { *uc.get() = 42; }
     if uc.intoInner() != 42 { return 15; }
 
@@ -96,17 +96,17 @@ func main() -> i32 {
     let (mw_lo, mw_hi) = bits.mulWide(0x100000000u64, 0x100000000u64);
     if mw_lo != 0u64 || mw_hi != 1u64 { return 23; }
 
-    var fl = bits.flagsEmpty();
+    var fl = bits.Flags.empty();
     fl.set(0x05u64);
     fl.clear(0x01u64);
     fl.toggle(0x02u64);
     if !fl.has(0x06u64) { return 24; }
 
     var bbuf: [8]u8 = [0u8; 8];
-    var bw = bits.writerNew();
+    var bw = bits.Writer.new();
     if !bw.writeBits(bbuf, 0x5u64, 3u32) || !bw.writeBits(bbuf, 0xAu64, 5u32) { return 25; }
     let _ = bw.alignWriterToByte(bbuf);
-    var br = bits.readerNew();
+    var br = bits.Reader.new();
     if br.readBits(bbuf, 3u32).orPanic("b1") != 0x5u64 { return 26; }
     if br.readBits(bbuf, 5u32).orPanic("b2") != 0xAu64 { return 27; }
 
@@ -114,8 +114,8 @@ func main() -> i32 {
     if !math.isNaN(math.nan()) || !math.isInf(math.inf()) || math.isFinite(math.negInf()) { return 28; }
     if !math.isClose(math.sinF64(math.PI * 0.5), 1.0, 1e-9, 1e-9) { return 29; }
     if !math.isClose(math.lerp(10.0, 20.0, 0.25), 12.5, 1e-9, 1e-9) { return 30; }
-    let z1 = complex.new64(3.0, 4.0);
-    let z2 = complex.new64(1.0, -2.0);
+    let z1 = complex.Complex64.new(3.0, 4.0);
+    let z2 = complex.Complex64.new(1.0, -2.0);
     if !math.isClose(z1.abs(), 5.0, 1e-9, 1e-9) { return 31; }
     let zsum = z1.add(z2);
     if !math.isClose(zsum.re, 4.0, 1e-9, 1e-9) || !math.isClose(zsum.im, 2.0, 1e-9, 1e-9) { return 32; }
@@ -124,9 +124,9 @@ func main() -> i32 {
     if !math.isClose(root, math.sqrtF64(2.0), 1e-6, 1e-6) { return 34; }
 
     // std.num
-    let wmax = num.wrapping!(u32)(4294967295u32).add(num.wrapping!(u32)(1u32));
+    let wmax = num.Wrapping.new!(u32)(4294967295u32).add(num.Wrapping.new!(u32)(1u32));
     if wmax.val != 0u32 { return 35; }
-    let smin = num.saturating!(u32)(5u32).sub(num.saturating!(u32)(100u32));
+    let smin = num.Saturating.new!(u32)(5u32).sub(num.Saturating.new!(u32)(100u32));
     if smin.val != 0u32 { return 36; }
 
     // std.ascii, std.utf8, std.utf16, std.parse
@@ -148,30 +148,30 @@ func main() -> i32 {
     dispose(al);
     arena.reset();
 
-    var fba = alloc.fixedBufferOwned(16usize);
+    var fba = alloc.FixedBufferAllocator.owned(16usize);
     var flist = List.newIn!(i64)(fba.allocator());
     if flist.tryPush(1i64).isOk() { return 45; }
     dispose(flist);
     fba.reset();
     if fba.used() != 0usize { return 46; }
 
-    let aligned = alloc.alignedNew(Allocator.global(), 64usize);
+    let aligned = alloc.AlignedAllocator.new(Allocator.global(), 64usize);
     var alist = List.newIn!(u64)(aligned.allocator());
     alist.push(42u64);
     dispose(alist);
 
-    let freelist = alloc.freeListNew(256usize);
+    let freelist = alloc.FreeListAllocator.new(256usize);
     var fll = List.newIn!(u64)(freelist.allocator());
     fll.push(7u64);
     dispose(fll);
 
-    let fb = alloc.fallbackNew(fba.allocator(), Allocator.global());
+    let fb = alloc.FallbackAllocator.new(fba.allocator(), Allocator.global());
     var fbl = List.newIn!(i64)(fb.allocator());
     fbl.push(100i64);
     if fbl[0usize] != 100i64 { return 47; }
     dispose(fbl);
 
-    let tr = alloc.trackingGlobal();
+    let tr = alloc.TrackingAllocator.global();
     var tl = List.newIn!(i32)(tr.allocator());
     tl.push(1); tl.push(2); tl.push(3);
     if tr.stats().live_bytes == 0u64 { return 48; }
@@ -179,12 +179,12 @@ func main() -> i32 {
     if tr.stats().live_bytes != 0u64 { return 49; }
 
     // std.hash
-    var fnv = hash.fnv1a64New(); fnv.write("lumen".bytes());
-    var xx = hash.xxHash64New(0u64); xx.write("lumen".bytes());
-    var sip = hash.sipHash13New(1u64, 2u64); sip.write("lumen".bytes());
-    var crc = hash.crc32Ieee(); crc.write("123456789".bytes());
-    var crc64 = hash.crc64New(); crc64.write("123456789".bytes());
-    var adl = hash.adler32New(); adl.write("Wikipedia".bytes());
+    var fnv = hash.Fnv1a64.new(); fnv.write("lumen".bytes());
+    var xx = hash.XxHash64.new(0u64); xx.write("lumen".bytes());
+    var sip = hash.SipHash13.new(1u64, 2u64); sip.write("lumen".bytes());
+    var crc = hash.Crc32.ieee(); crc.write("123456789".bytes());
+    var crc64 = hash.Crc64.new(); crc64.write("123456789".bytes());
+    var adl = hash.Adler32.new(); adl.write("Wikipedia".bytes());
     if fnv.finish() == 0u64 || xx.finish() == 0u64 || sip.finish() == 0u64 { return 50; }
     if crc.finish() != 0xCBF43926u32 || adl.finish() != 0x11E60398u32 || crc64.finish() == 0u64 { return 51; }
     let (mh1, mh2) = hash.murmurHash3_128("lumen".bytes(), 0u32);
@@ -194,7 +194,7 @@ func main() -> i32 {
     if functional.identity!(i32)(9) != 9 { return 53; }
     let p_res = functional.pipe!(i32, i32)(5, func(x: own i32) -> i32 { return x * 4; });
     if p_res != 20 { return 54; }
-    var memo = functional.memoizerNew!(Key, Val)();
+    var memo = functional.Memoizer.new!(Key, Val)();
     var calls = 0;
     let mv1 = memo.getOrCompute(Key { v: 3 }, func(k: in Key) -> Val { calls += 1; return Val { v: k.v * 10 }; });
     let mv2 = memo.getOrCompute(Key { v: 3 }, func(k: in Key) -> Val { calls += 1; return Val { v: k.v * 10 }; });

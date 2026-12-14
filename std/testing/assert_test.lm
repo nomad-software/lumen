@@ -156,13 +156,13 @@ func testPanicsMetaAndEventually() {
     isTrue(meta, "panics() traps when closure succeeds without panicking");
 
     // eventually succeeds immediately
-    eventually(time.ms(20u64), time.ms(1u64), func() -> bool {
+    eventually(time.Duration.ms(20u64), time.Duration.ms(1u64), func() -> bool {
         return true;
     }, "immediate true");
 
     // eventually succeeds after several polls
     var polls: i32 = 0;
-    eventually(time.ms(100u64), time.ms(1u64), func() -> bool {
+    eventually(time.Duration.ms(100u64), time.Duration.ms(1u64), func() -> bool {
         polls += 1;
         return polls >= 3;
     }, "true on third poll");
@@ -170,7 +170,7 @@ func testPanicsMetaAndEventually() {
 
     // eventually panics when condition stays false past timeout
     panics(func() {
-        eventually(time.ms(5u64), time.ms(1u64), func() -> bool {
+        eventually(time.Duration.ms(5u64), time.Duration.ms(1u64), func() -> bool {
             return false;
         }, "never true");
     }, "eventually times out and panics");

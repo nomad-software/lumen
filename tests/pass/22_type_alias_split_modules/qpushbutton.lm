@@ -1,0 +1,26 @@
+// Per-class module re-exporting a type alias and attaching constructors/methods (e.g., qpushbutton.lm).
+import widgets_types;
+
+pub type QPushButton = widgets_types.QPushButton;
+
+pub func QPushButton.new(text: in str) -> QPushButton {
+    return widgets_types.QPushButton { text: String.from(text), is_null: false };
+}
+
+pub func textLen(self: in QPushButton) -> usize {
+    return self.text.len();
+}
+
+pub type BtnAlign = widgets_types.Align;
+
+pub func BtnAlign.primary() -> BtnAlign {
+    return widgets_types.Align.Right;
+}
+
+pub type MyLabels = widgets_types.StrList;
+
+pub func MyLabels.single(s: in str) -> MyLabels {
+    var xs = List.new!(String)();
+    xs.push(String.from(s));
+    return xs;
+}

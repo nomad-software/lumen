@@ -104,7 +104,7 @@ pub func manifestLoad(start_path: in str) -> Result!(Manifest, String) {
         Ok(s) => { src = s; }
         Err(_) => { return Err(fmt.sprintf("failed to read '%s'", mpath)); }
     }
-    var doc = toml.docNew();
+    var doc = toml.Doc.new();
     match toml.parseDoc(src) {
         Ok(d) => { doc = d; }
         Err(e) => { return Err(fmt.sprintf("invalid '%s': %s", mpath, e)); }

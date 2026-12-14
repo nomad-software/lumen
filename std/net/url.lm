@@ -27,7 +27,7 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
 
 // Parses a full URL (`scheme://host[:port][/path][?query][#fragment]`) or relative reference.
 // The scheme is normalized to ASCII lowercase. Returns `Err` if an IPv6 host literal is unclosed.
-pub func parse(raw: in str) -> Result!(Url, String) {
+pub func Url.parse(raw: in str) -> Result!(Url, String) {
     var rest = String.from(raw);
     var scheme = String.new();
     var host = String.new();
@@ -232,7 +232,7 @@ pub func parseQuery(q: in str) -> Result!(List!(QueryPair), String) {
 // scheme, host, and port, resolving rooted, relative, query-only, and fragment-only references.
 // Returns `Err` if `rel_str` fails to parse.
 pub func resolve(base: in Url, rel_str: in str) -> Result!(Url, String) {
-    let rel = parse(rel_str)?;
+    let rel = Url.parse(rel_str)?;
     if rel.scheme.len() > 0usize { return Ok(rel); }
     var out_path = String.new();
     if strings.startsWith(rel.path, "/") {

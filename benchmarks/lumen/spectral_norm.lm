@@ -42,7 +42,7 @@ func main() {
         tmp.push(0.0);
     }
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     for _ in 0..10 {
         multAv(n, u, tmp);
         multAtv(n, tmp, v);

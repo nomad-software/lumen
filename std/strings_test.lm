@@ -322,7 +322,7 @@ func testReplaceRepeatPadAndCase() {
 
 @test
 func testStringBuilder() {
-    var sb = stringBuilderNew();
+    var sb = StringBuilder.new();
     assert.eqUsize(sb.len(), 0usize, "initial len 0");
     assert.eqStr(sb.toString(), "", "initial empty");
 

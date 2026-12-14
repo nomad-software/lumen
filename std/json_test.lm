@@ -97,7 +97,7 @@ func testNestedArraysObjectsAndAccessors() {
 
 @test
 func testManualDomBuildAndStringifyRoundTrip() {
-    var doc = jsonDocNew();
+    var doc = JsonDoc.new();
     let obj = doc.addObject();
     doc.setRoot(obj);
     let n_null = doc.addNull();

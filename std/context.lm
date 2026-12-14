@@ -103,28 +103,28 @@ func drop(self: inout CancelGuard) {
 }
 
 // Returns a non-cancellable root `Context` with no deadline.
-pub func background() -> Context {
+pub func Context.background() -> Context {
     return Context {
         shared: nullShared(),
         has_deadline: false,
-        deadline: time.now(),
+        deadline: time.Instant.now(),
     };
 }
 
 // Creates a cancellable `Context` paired with its controlling `CancelGuard`.
-pub func withCancel() -> (Context, CancelGuard) {
+pub func Context.withCancel() -> (Context, CancelGuard) {
     let sh = allocShared(2usize);
     let ctx = Context {
         shared: sh,
         has_deadline: false,
-        deadline: time.now(),
+        deadline: time.Instant.now(),
     };
     let guard = CancelGuard { shared: sh };
     return (ctx, guard);
 }
 
 // Creates a `Context` that automatically expires at the monotonic `deadline`, paired with a `CancelGuard` for early cancellation.
-pub func withDeadline(deadline: Instant) -> (Context, CancelGuard) {
+pub func Context.withDeadline(deadline: Instant) -> (Context, CancelGuard) {
     let sh = allocShared(2usize);
     let ctx = Context {
         shared: sh,
@@ -136,10 +136,10 @@ pub func withDeadline(deadline: Instant) -> (Context, CancelGuard) {
 }
 
 // Creates a `Context` that automatically expires after `timeout` elapses, paired with a `CancelGuard` for early cancellation.
-pub func withTimeout(timeout: Duration) -> (Context, CancelGuard) {
-    let cur = time.now();
+pub func Context.withTimeout(timeout: Duration) -> (Context, CancelGuard) {
+    let cur = time.Instant.now();
     let dl = Instant { ticks_ns: cur.ticks_ns +% timeout.asNs() };
-    return withDeadline(dl);
+    return Context.withDeadline(dl);
 }
 
 // Returns `true` if this `Context` has been cancelled or its deadline has passed.
@@ -149,7 +149,7 @@ pub func isCancelled(self: in Context) -> bool {
         if cur != 0u8 { return true; }
     }
     if self.has_deadline {
-        let cur = time.now();
+        let cur = time.Instant.now();
         if cur.ticks_ns >= self.deadline.ticks_ns {
             if !isNullShared(self.shared) {
                 unsafe { let _ = (*self.shared).state.compareExchange(0u8, 2u8); }
@@ -173,9 +173,9 @@ pub func reason(self: in Context) -> Option!(CancelReason) {
 // Returns the remaining `Duration` until this context's deadline (`0` if already elapsed), or `None` if it has no deadline.
 pub func remaining(self: in Context) -> Option!(Duration) {
     if !self.has_deadline { return None; }
-    let cur = time.now();
+    let cur = time.Instant.now();
     if cur.ticks_ns >= self.deadline.ticks_ns {
-        return Some(time.ns(0u64));
+        return Some(time.Duration.ns(0u64));
     }
     return Some(self.deadline.durationSince(cur));
 }

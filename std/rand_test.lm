@@ -5,9 +5,9 @@ import std.testing.assert;
 
 @test
 func testDeterminismAndSeeding() {
-    var r1 = fromSeed(12345u64);
-    var r2 = fromSeed(12345u64);
-    var r3 = fromSeed(54321u64);
+    var r1 = Rng.fromSeed(12345u64);
+    var r2 = Rng.fromSeed(12345u64);
+    var r3 = Rng.fromSeed(54321u64);
 
     for _ in 0..32 {
         let a = r1.nextU64();
@@ -15,7 +15,7 @@ func testDeterminismAndSeeding() {
         assert.isTrue(a == b, "same seed produces identical u64 sequence");
     }
 
-    var r1b = fromSeed(12345u64);
+    var r1b = Rng.fromSeed(12345u64);
     var diff_found = false;
     for _ in 0..16 {
         if r1b.nextU64() != r3.nextU64() { diff_found = true; }
@@ -23,7 +23,7 @@ func testDeterminismAndSeeding() {
     assert.isTrue(diff_found, "different seeds diverge");
 
     // Seed 0 must not degenerate to all zeros
-    var rz = fromSeed(0u64);
+    var rz = Rng.fromSeed(0u64);
     var non_zero = false;
     for _ in 0..16 {
         if rz.nextU64() != 0u64 { non_zero = true; }
@@ -33,8 +33,8 @@ func testDeterminismAndSeeding() {
 
 @test
 func testFromEntropy() {
-    var e1 = assert.isOk!(Rng, String)(fromEntropy(), "fromEntropy 1");
-    var e2 = assert.isOk!(Rng, String)(fromEntropy(), "fromEntropy 2");
+    var e1 = assert.isOk!(Rng, String)(Rng.fromEntropy(), "fromEntropy 1");
+    var e2 = assert.isOk!(Rng, String)(Rng.fromEntropy(), "fromEntropy 2");
     let a1 = e1.nextU64();
     let a2 = e1.nextU64();
     let b1 = e2.nextU64();
@@ -44,7 +44,7 @@ func testFromEntropy() {
 
 @test
 func testNextU32F64AndBool() {
-    var rng = fromSeed(987654321u64);
+    var rng = Rng.fromSeed(987654321u64);
 
     var u32_or: u32 = 0u32;
     for _ in 0..64 {
@@ -71,7 +71,7 @@ func testNextU32F64AndBool() {
 
 @test
 func testRangeUsizeAndRangeI64() {
-    var rng = fromSeed(42u64);
+    var rng = Rng.fromSeed(42u64);
 
     // Degenerate bounds return lo
     assert.eqUsize(rng.rangeUsize(7usize, 7usize), 7usize, "rangeUsize lo == hi");
@@ -117,8 +117,8 @@ func testRangeUsizeAndRangeI64() {
 
 @test
 func testFillBytesAndNormalF64() {
-    var r1 = fromSeed(777u64);
-    var r2 = fromSeed(777u64);
+    var r1 = Rng.fromSeed(777u64);
+    var r2 = Rng.fromSeed(777u64);
 
     var empty: [0]u8 = [];
     r1.fillBytes(empty);
@@ -137,7 +137,7 @@ func testFillBytesAndNormalF64() {
     assert.isTrue(any_nz, "fillBytes writes non-zero data");
 
     // Standard normal distribution sanity check
-    var rn = fromSeed(2026u64);
+    var rn = Rng.fromSeed(2026u64);
     let n: usize = 2000usize;
     var sum: f64 = 0.0;
     var sum_sq: f64 = 0.0;
@@ -160,7 +160,7 @@ func testFillBytesAndNormalF64() {
 
 @test
 func testShuffle() {
-    var rng = fromSeed(314159u64);
+    var rng = Rng.fromSeed(314159u64);
 
     var empty: [0]i64 = [];
     rng.shuffle!(i64)(empty);
@@ -187,8 +187,8 @@ func testShuffle() {
     assert.isTrue(changed, "shuffle actually permutes elements");
 
     // Determinism check
-    var r_a = fromSeed(555u64);
-    var r_b = fromSeed(555u64);
+    var r_a = Rng.fromSeed(555u64);
+    var r_b = Rng.fromSeed(555u64);
     var a: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
     var b: [6]i64 = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64];
     r_a.shuffle!(i64)(a);

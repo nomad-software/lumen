@@ -374,14 +374,14 @@ pub func sign(seed: in [u8], msg: in [u8]) -> [64]u8 {
     d[31usize] = (d[31usize] & 127u8) | 64u8;
     let pk = pointPack(scalarMult(pointBase(), d[0usize..32usize]));
 
-    var h1 = sha512.sha512New();
+    var h1 = sha512.Sha512.new();
     sha512.write(h1, d[32usize..64usize]);
     sha512.write(h1, msg);
     let r = reduce64(sha512.finish(h1));
 
     let r_pt = pointPack(scalarMult(pointBase(), r));
 
-    var h2 = sha512.sha512New();
+    var h2 = sha512.Sha512.new();
     sha512.write(h2, r_pt);
     sha512.write(h2, pk);
     sha512.write(h2, msg);
@@ -420,7 +420,7 @@ pub func verify(pk: in [u8], msg: in [u8], sig: in [u8]) -> bool {
         None => { return false; }
     }
 
-    var h = sha512.sha512New();
+    var h = sha512.Sha512.new();
     sha512.write(h, sig[0usize..32usize]);
     sha512.write(h, pk);
     sha512.write(h, msg);

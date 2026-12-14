@@ -1,7 +1,7 @@
-import std.alloc.{fixedBufferOwned, allocator, reset};
+import std.alloc.{FixedBufferAllocator, allocator, reset};
 
 func main() {
-    var fba = fixedBufferOwned(256usize);
+    var fba = FixedBufferAllocator.owned(256usize);
     var l = List.newIn!(u64)(fba.allocator());
     l.push(1u64);
     fba.reset();

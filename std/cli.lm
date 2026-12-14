@@ -85,7 +85,7 @@ pub struct CliParser {
 }
 
 // Creates a new `CliParser` for program name `prog` and optional description `desc`.
-pub func cliParserNew(prog: in str, desc: in str) -> CliParser {
+pub func CliParser.new(prog: in str, desc: in str) -> CliParser {
     return CliParser {
         prog: String.from(prog),
         desc: String.from(desc),

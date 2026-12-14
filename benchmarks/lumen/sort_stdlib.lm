@@ -15,7 +15,7 @@ func main() {
         xs.push(cast!(i64)(seed));
     }
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     sort.ascending!(i64)(xs);
     let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
     io.printf("BENCH sort_stdlib %f %d:%d\n", elapsed_ms, xs[0usize], xs[n - 1usize]);

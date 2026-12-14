@@ -61,21 +61,21 @@ func drop(self: inout File) {
 }
 
 // Opens an existing file at `p` in read-only mode.
-pub func open(p: in str) -> Result!(File, Error) {
+pub func File.open(p: in str) -> Result!(File, Error) {
     let fd = unsafe(lm_rt_fs_open(p.bytes(), 0));
     if fd < 0 { return Err(lastError()); }
     return Ok(File { fd: fd });
 }
 
 // Creates a new file at `p` (or truncates an existing one) opened for writing.
-pub func create(p: in str) -> Result!(File, Error) {
+pub func File.create(p: in str) -> Result!(File, Error) {
     let fd = unsafe(lm_rt_fs_open(p.bytes(), 1));
     if fd < 0 { return Err(lastError()); }
     return Ok(File { fd: fd });
 }
 
 // Opens or creates a file at `p` in append mode.
-pub func openAppend(p: in str) -> Result!(File, Error) {
+pub func File.openAppend(p: in str) -> Result!(File, Error) {
     let fd = unsafe(lm_rt_fs_open(p.bytes(), 2));
     if fd < 0 { return Err(lastError()); }
     return Ok(File { fd: fd });
@@ -207,7 +207,7 @@ pub func isDir(p: in str) -> bool {
 
 // Reads the entire contents of the file at `p` into a byte list.
 pub func readBytes(p: in str) -> Result!(List!(u8), Error) {
-    var f = open(p)?;
+    var f = File.open(p)?;
     return io.readAll!(File)(f);
 }
 
@@ -222,7 +222,7 @@ pub func readToString(p: in str) -> Result!(String, Error) {
 
 // Creates or truncates the file at `p` and writes all bytes of `data` to it.
 pub func writeBytes(p: in str, data: in [u8]) -> Result!(void, Error) {
-    var f = create(p)?;
+    var f = File.create(p)?;
     writeAll!(File)(f, data)?;
     return f.close();
 }
@@ -394,7 +394,7 @@ func drop(self: inout MappedFile) {
 }
 
 // Memory-maps the file at `p` in read-only mode.
-pub func mapReadOnly(p: in str) -> Result!(MappedFile, Error) {
+pub func MappedFile.openReadOnly(p: in str) -> Result!(MappedFile, Error) {
     let fd = unsafe(lm_rt_fs_open(p.bytes(), 0));
     if fd < 0 { return Err(lastError()); }
     var sz: u64 = 0u64;
@@ -420,7 +420,7 @@ pub func mapReadOnly(p: in str) -> Result!(MappedFile, Error) {
 }
 
 // Memory-maps the file at `p` in read-write mode.
-pub func mapReadWrite(p: in str) -> Result!(MappedFile, Error) {
+pub func MappedFile.openReadWrite(p: in str) -> Result!(MappedFile, Error) {
     let fd = unsafe(lm_rt_fs_open(p.bytes(), 4));
     if fd < 0 { return Err(lastError()); }
     var sz: u64 = 0u64;
@@ -480,7 +480,7 @@ func drop(self: inout TempFile) {
 }
 
 // Creates a uniquely named temporary file using `prefix`.
-pub func tempFileCreate(prefix: in str) -> Result!(TempFile, Error) {
+pub func TempFile.create(prefix: in str) -> Result!(TempFile, Error) {
     var out_p = String.new();
     let fd = unsafe(lm_rt_fs_mktemp(prefix.bytes(), out_p));
     if fd < 0 { return Err(lastError()); }
@@ -518,7 +518,7 @@ pub struct OsFs {
 }
 
 // Creates a new `OsFs` rooted at the normalized path `root`.
-pub func osFsNew(root: in str) -> OsFs {
+pub func OsFs.new(root: in str) -> OsFs {
     return OsFs { root: path.normalize(root) };
 }
 
@@ -585,7 +585,7 @@ pub struct MemFs {
 }
 
 // Creates an empty in-memory `MemFs`.
-pub func memFsNew() -> MemFs {
+pub func MemFs.new() -> MemFs {
     return MemFs { files: List.new!(MemFile)() };
 }
 

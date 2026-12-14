@@ -13,7 +13,7 @@ func testResolveHostLoopback() {
 
 @test
 func testTcpLoopbackEchoAndReadAll() {
-    let listener = assert.isOk!(TcpListener, String)(tcpBind("127.0.0.1", 0u16), "tcpBind");
+    let listener = assert.isOk!(TcpListener, String)(TcpListener.bind("127.0.0.1", 0u16), "TcpListener.bind");
     let port = listener.localPort();
     assert.isTrue(port > 0u16, "ephemeral port assigned");
 
@@ -31,7 +31,7 @@ func testTcpLoopbackEchoAndReadAll() {
             conn.close();
         }
         spawn {
-            var cli = tcpConnect("127.0.0.1", port).orPanic("tcpConnect");
+            var cli = TcpStream.connect("127.0.0.1", port).orPanic("TcpStream.connect");
             cli.setTimeoutMs(3000u64).orPanic("cli timeout");
             cli.writeAll("ping-from-client".bytes()).orPanic("cli writeAll");
             let resp = cli.readAll().orPanic("cli readAll");
@@ -46,8 +46,8 @@ func testTcpLoopbackEchoAndReadAll() {
 
 @test
 func testUdpLoopbackSendRecv() {
-    var srv = assert.isOk!(UdpSocket, String)(udpBind("127.0.0.1", 0u16), "udpBind srv");
-    var cli = assert.isOk!(UdpSocket, String)(udpBind("127.0.0.1", 0u16), "udpBind cli");
+    var srv = assert.isOk!(UdpSocket, String)(UdpSocket.bind("127.0.0.1", 0u16), "UdpSocket.bind srv");
+    var cli = assert.isOk!(UdpSocket, String)(UdpSocket.bind("127.0.0.1", 0u16), "UdpSocket.bind cli");
     let srv_port = srv.localPort();
     let cli_port = cli.localPort();
     assert.isTrue(srv_port > 0u16 && cli_port > 0u16, "udp ephemeral ports");
@@ -73,7 +73,7 @@ func testUdpLoopbackSendRecv() {
 
 @test
 func testClosedTcpAndListenerErrors() {
-    var listener = assert.isOk!(TcpListener, String)(tcpBind("127.0.0.1", 0u16), "bind");
+    var listener = assert.isOk!(TcpListener, String)(TcpListener.bind("127.0.0.1", 0u16), "bind");
     listener.setTimeoutMs(500u64).orPanic("listener timeout");
     listener.close();
     listener.close(); // idempotent
@@ -81,7 +81,7 @@ func testClosedTcpAndListenerErrors() {
     assert.isTrue(listener.accept().isErr(), "closed listener accept errs");
     assert.isTrue(listener.setTimeoutMs(100u64).isErr(), "closed listener timeout errs");
 
-    var l2 = tcpBind("127.0.0.1", 0u16).orPanic("bind2");
+    var l2 = TcpListener.bind("127.0.0.1", 0u16).orPanic("bind2");
     let p2 = l2.localPort();
     var stream_closed_ok = false;
     scope {
@@ -90,7 +90,7 @@ func testClosedTcpAndListenerErrors() {
             s.close();
         }
         spawn {
-            var c = tcpConnect("127.0.0.1", p2).orPanic("connect2");
+            var c = TcpStream.connect("127.0.0.1", p2).orPanic("connect2");
             c.close();
             var b: [4]u8 = [0u8; 4];
             if c.read(b).isErr() && c.write("x".bytes()).isErr() && c.setTimeoutMs(10u64).isErr() {
@@ -103,7 +103,7 @@ func testClosedTcpAndListenerErrors() {
 
 @test
 func testHttpGetAndHttpRequestLoopback() {
-    let listener = tcpBind("127.0.0.1", 0u16).orPanic("bind http");
+    let listener = TcpListener.bind("127.0.0.1", 0u16).orPanic("bind http");
     let port = listener.localPort();
     let url_str = fmt.sprintf("http://127.0.0.1:%u/ping?a=1", cast!(u64)(port));
     var resp_str = String.new();

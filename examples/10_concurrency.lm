@@ -29,7 +29,7 @@ func main() -> i32 {
     var right_result = 0;
     let counter = Atomic.new!(i64)(0i64);
     let mu = Mutex.new!(i32)(0);
-    let rw = sync.rwLockNew!(i32)(10);
+    let rw = sync.RwLock.new!(i32)(10);
 
     scope {
         spawn {

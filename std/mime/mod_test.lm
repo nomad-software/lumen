@@ -28,29 +28,29 @@ func test_from_extension_all_known_types() {
     ];
     for i in 0usize..20usize {
         let (ext, expected) = cases[i];
-        let mt = assert.isSome(fromExtension(ext), "known extension found");
+        let mt = assert.isSome(MediaType.fromExtension(ext), "known extension found");
         assert.eqStr(mt.toString(), expected, "extension media type");
         assert.eqStr(mt.charset, "", "empty charset");
         assert.eqStr(mt.boundary, "", "empty boundary");
     }
 
-    let bin_mt = assert.isSome(fromExtension(".bin"), ".bin found");
+    let bin_mt = assert.isSome(MediaType.fromExtension(".bin"), ".bin found");
     assert.eqStr(bin_mt.toString(), "application/octet-stream", ".bin media type");
 }
 
 @test
 func test_from_extension_unknown_and_edge_cases() {
-    assert.isNone(fromExtension(""), "empty ext");
-    assert.isNone(fromExtension("."), "dot only");
-    assert.isNone(fromExtension("..html"), "double dot not stripped twice");
-    assert.isNone(fromExtension("unknownext"), "unknown ext");
-    assert.isNone(fromExtension(".tar.gz"), "compound ext not matched");
+    assert.isNone(MediaType.fromExtension(""), "empty ext");
+    assert.isNone(MediaType.fromExtension("."), "dot only");
+    assert.isNone(MediaType.fromExtension("..html"), "double dot not stripped twice");
+    assert.isNone(MediaType.fromExtension("unknownext"), "unknown ext");
+    assert.isNone(MediaType.fromExtension(".tar.gz"), "compound ext not matched");
 }
 
 @test
 func test_parse_content_type_and_to_string_roundtrip() {
     // Simple type with mixed case and whitespace
-    let mt1 = assert.isSome(parseContentType("  TEXT / HTML  "), "simple type");
+    let mt1 = assert.isSome(MediaType.parse("  TEXT / HTML  "), "simple type");
     assert.eqStr(mt1.main_type, "text", "main_type");
     assert.eqStr(mt1.sub_type, "html", "sub_type");
     assert.eqStr(mt1.charset, "", "no charset");
@@ -58,7 +58,7 @@ func test_parse_content_type_and_to_string_roundtrip() {
     assert.eqStr(mt1.toString(), "text/html", "toString simple");
 
     // With charset parameter (unquoted)
-    let mt2 = assert.isSome(parseContentType("application/json; CHARSET=utf-8"), "charset param");
+    let mt2 = assert.isSome(MediaType.parse("application/json; CHARSET=utf-8"), "charset param");
     assert.eqStr(mt2.main_type, "application", "main");
     assert.eqStr(mt2.sub_type, "json", "sub");
     assert.eqStr(mt2.charset, "utf-8", "charset");
@@ -66,7 +66,7 @@ func test_parse_content_type_and_to_string_roundtrip() {
 
     // With quoted boundary and extra unknown parameter ignored
     let mt3 = assert.isSome(
-        parseContentType("multipart/form-data; foo=bar; Boundary=\"----WebKitFormBoundary7MA4\"; malformed"),
+        MediaType.parse("multipart/form-data; foo=bar; Boundary=\"----WebKitFormBoundary7MA4\"; malformed"),
         "multipart with quoted boundary"
     );
     assert.eqStr(mt3.main_type, "multipart", "multipart main");
@@ -76,7 +76,7 @@ func test_parse_content_type_and_to_string_roundtrip() {
 
     // Both charset and boundary together
     let mt4 = assert.isSome(
-        parseContentType("multipart/mixed; charset=\"UTF-8\"; boundary=abc123"),
+        MediaType.parse("multipart/mixed; charset=\"UTF-8\"; boundary=abc123"),
         "both charset and boundary"
     );
     assert.eqStr(mt4.charset, "UTF-8", "quoted charset");
@@ -85,17 +85,17 @@ func test_parse_content_type_and_to_string_roundtrip() {
     assert.eqStr(formatted, "multipart/mixed; charset=UTF-8; boundary=abc123", "toString both params");
 
     // Re-parse formatted output
-    let reparsed = assert.isSome(parseContentType(formatted), "reparse");
+    let reparsed = assert.isSome(MediaType.parse(formatted), "reparse");
     assert.eqStr(reparsed.toString(), formatted, "round-trip stable");
 }
 
 @test
 func test_parse_content_type_invalid() {
-    assert.isNone(parseContentType(""), "empty header");
-    assert.isNone(parseContentType("   "), "whitespace header");
-    assert.isNone(parseContentType("text"), "missing slash");
-    assert.isNone(parseContentType("/html"), "empty main type");
-    assert.isNone(parseContentType("text/"), "empty sub type");
-    assert.isNone(parseContentType("/"), "slash only");
-    assert.isNone(parseContentType("; charset=utf-8"), "missing media type");
+    assert.isNone(MediaType.parse(""), "empty header");
+    assert.isNone(MediaType.parse("   "), "whitespace header");
+    assert.isNone(MediaType.parse("text"), "missing slash");
+    assert.isNone(MediaType.parse("/html"), "empty main type");
+    assert.isNone(MediaType.parse("text/"), "empty sub type");
+    assert.isNone(MediaType.parse("/"), "slash only");
+    assert.isNone(MediaType.parse("; charset=utf-8"), "missing media type");
 }

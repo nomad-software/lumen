@@ -161,15 +161,15 @@ func testAeadEd25519X509TlsUuid() {
     // X.509 self-signed Ed25519 cert + DNS wildcard matching
     var sans = List.new!(String)();
     sans.push(String.from("*.lumen.dev"));
-    let cert = x509.createSelfSignedEd25519(ed_seed, "lumen.dev", sans).orPanic("x509 create");
+    let cert = x509.Certificate.createSelfSignedEd25519(ed_seed, "lumen.dev", sans).orPanic("x509 create");
     assert.isTrue(x509.verifyEd25519(cert, cert.public_key), "x509 self-verify");
     assert.isTrue(cert.matchesHost("api.lumen.dev"), "x509 wildcard match");
     assert.isFalse(cert.matchesHost("a.b.lumen.dev"), "x509 rejects multi-label wildcard");
 
     // TLS 1.3 RecordProtector roundtrip
     let secret = sha256.hash("tls-traffic-secret".bytes());
-    var tx = tls.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
-    var rx = tls.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+    var tx = tls.RecordProtector.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+    var rx = tls.RecordProtector.fromTrafficSecret(tls.CipherSuite.TlsChaCha20Poly1305Sha256, secret);
     let rec = tx.sealRecord(tls.CONTENT_APP_DATA, "secret tls payload".bytes()).orPanic("tls seal");
     let wire = tls.encodeRecord(rec).orPanic("tls enc");
     let (rec2, used) = tls.decodeRecord(wire).orPanic("tls dec");
@@ -179,15 +179,15 @@ func testAeadEd25519X509TlsUuid() {
     assert.eqStr(String.fromUtf8(plain).orPanic("u8"), "secret tls payload", "tls payload");
 
     // UUID v4, v5, v7, v8 + parse/format
-    let u4 = uuid.v4().orPanic("u4");
+    let u4 = uuid.Uuid.v4().orPanic("u4");
     assert.eqUsize(cast!(usize)(u4.version()), 4usize, "uuid v4");
-    let u4_rt = uuid.parse(u4.format()).orPanic("u4 parse");
+    let u4_rt = uuid.Uuid.parse(u4.format()).orPanic("u4 parse");
     assert.eqStr(u4_rt.format(), u4.format(), "uuid roundtrip");
-    let u7 = uuid.v7().orPanic("u7");
+    let u7 = uuid.Uuid.v7().orPanic("u7");
     assert.eqUsize(cast!(usize)(u7.version()), 7usize, "uuid v7");
-    let u5 = uuid.v5(u4, "lumen".bytes());
+    let u5 = uuid.Uuid.v5(u4, "lumen".bytes());
     assert.eqUsize(cast!(usize)(u5.version()), 5usize, "uuid v5");
-    let u8_id = uuid.v8Sha256(u4, "lumen".bytes());
+    let u8_id = uuid.Uuid.v8Sha256(u4, "lumen".bytes());
     assert.eqUsize(cast!(usize)(u8_id.version()), 8usize, "uuid v8");
 
     // OS crypto rand
@@ -198,13 +198,13 @@ func testAeadEd25519X509TlsUuid() {
 @test
 func testMimeIpUrlHttpWsNetDb() {
     // MIME + multipart
-    let mt = mime.fromExtension(".json").orPanic("mt");
+    let mt = mime.MediaType.fromExtension(".json").orPanic("mt");
     assert.eqStr(mt.main_type, "application", "mime main");
     assert.eqStr(mt.sub_type, "json", "mime sub");
-    let ct = mime.parseContentType("multipart/form-data; boundary=\"abc123\"").orPanic("ct");
+    let ct = mime.MediaType.parse("multipart/form-data; boundary=\"abc123\"").orPanic("ct");
     assert.eqStr(ct.boundary, "abc123", "mime boundary");
 
-    var mw = multipart.writerNew("BOUND");
+    var mw = multipart.Writer.new("BOUND");
     mw.writeField("user", "alice");
     mw.writeFile("doc", "a.txt", "text/plain", "hello".bytes());
     let mp_raw = mw.finish();
@@ -214,18 +214,18 @@ func testMimeIpUrlHttpWsNetDb() {
     assert.eqStr(parts[1usize].filename, "a.txt", "mp part1 file");
 
     // IP + CIDR
-    let lo = ip.parse("127.0.0.1").orPanic("v4");
+    let lo = ip.Addr.parse("127.0.0.1").orPanic("v4");
     assert.isTrue(lo.isLoopback(), "v4 loopback");
-    let v6lo = ip.parse("::1").orPanic("v6");
+    let v6lo = ip.Addr.parse("::1").orPanic("v6");
     assert.isTrue(v6lo.isLoopback(), "v6 loopback");
-    let priv_ip = ip.parse("192.168.1.42").orPanic("priv");
+    let priv_ip = ip.Addr.parse("192.168.1.42").orPanic("priv");
     assert.isTrue(priv_ip.isPrivate(), "v4 private");
-    let net24 = ip.parseNet("192.168.1.0/24").orPanic("cidr");
+    let net24 = ip.Net.parse("192.168.1.0/24").orPanic("cidr");
     assert.isTrue(net24.contains(priv_ip), "cidr contains");
     assert.isFalse(net24.contains(lo), "cidr excludes");
 
     // URL
-    let u = url.parse("https://example.com:8443/a/b?k=hello+world#top").orPanic("url");
+    let u = url.Url.parse("https://example.com:8443/a/b?k=hello+world#top").orPanic("url");
     assert.eqStr(u.scheme, "https", "url scheme");
     assert.eqStr(u.host, "example.com", "url host");
     assert.eqStr(u.port, "8443", "url port");
@@ -235,7 +235,7 @@ func testMimeIpUrlHttpWsNetDb() {
     assert.eqStr(res_u.path, "/a/../c", "url resolve");
 
     // HTTP router + ResponseRecorder + chunked decoding
-    var router = http.routerNew();
+    var router = http.Router.new();
     router.get("/hello/:name", helloHandler);
     var req = test.request("GET", "/hello/Lumen");
     let rec = test.dispatch(router, req);
@@ -248,7 +248,7 @@ func testMimeIpUrlHttpWsNetDb() {
 
     // WebSocket RFC 6455 §1.3 acceptKey vector + masked frame roundtrip
     assert.eqStr(ws.acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "ws rfc6455 acceptKey");
-    var tf = ws.textFrame("hello ws");
+    var tf = ws.Frame.text("hello ws");
     tf.masked = true;
     tf.mask_key = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8];
     let wbytes = ws.encodeFrame(tf);
@@ -257,17 +257,17 @@ func testMimeIpUrlHttpWsNetDb() {
     assert.eqStr(String.fromUtf8(df.payload).orPanic("u8"), "hello ws", "ws payload");
 
     // Loopback UDP & TCP single-threaded socket test (safe in both OS and --deterministic modes!)
-    var u_srv = net.udpBind("127.0.0.1", 0u16).orPanic("udp srv");
+    var u_srv = net.UdpSocket.bind("127.0.0.1", 0u16).orPanic("udp srv");
     let u_port = u_srv.localPort();
-    var u_cli = net.udpBind("127.0.0.1", 0u16).orPanic("udp cli");
+    var u_cli = net.UdpSocket.bind("127.0.0.1", 0u16).orPanic("udp cli");
     let _ = u_cli.sendTo("ping-udp".bytes(), "127.0.0.1", u_port).orPanic("udp send");
     var ubuf: [64]u8 = [0u8; 64];
     let (un, _, _) = u_srv.recvFrom(ubuf).orPanic("udp recv");
     assert.eqStr(String.fromUtf8(ubuf[0usize..un]).orPanic("u8"), "ping-udp", "udp loopback");
 
-    var t_srv = net.tcpBind("127.0.0.1", 0u16).orPanic("tcp srv");
+    var t_srv = net.TcpListener.bind("127.0.0.1", 0u16).orPanic("tcp srv");
     let t_port = t_srv.localPort();
-    var t_cli = net.tcpConnect("127.0.0.1", t_port).orPanic("tcp cli");
+    var t_cli = net.TcpStream.connect("127.0.0.1", t_port).orPanic("tcp cli");
     var t_acc = t_srv.accept().orPanic("tcp accept");
     t_cli.writeAll("hello-tcp".bytes()).orPanic("tcp write");
     var tbuf: [64]u8 = [0u8; 64];
@@ -278,7 +278,7 @@ func testMimeIpUrlHttpWsNetDb() {
     t_srv.close();
 
     // std.db ConnPool
-    let pool = db.connPoolNew!(MockConn)("mock://test", 2usize, openMock);
+    let pool = db.ConnPool.new!(MockConn)("mock://test", 2usize, openMock);
     let c1 = pool.acquire().orPanic("acq1");
     let c2 = pool.acquire().orPanic("acq2");
     assert.isTrue(pool.acquire().isErr(), "pool bounded at 2");

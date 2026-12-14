@@ -177,12 +177,12 @@ pub struct Flags {
 }
 
 // Returns an empty `Flags` value with no bits set.
-pub func flagsEmpty() -> Flags {
+pub func Flags.empty() -> Flags {
     return Flags { bits: 0u64 };
 }
 
 // Constructs a `Flags` value from the raw bitmask `bits`.
-pub func flagsFromBits(bits: u64) -> Flags {
+pub func Flags.fromBits(bits: u64) -> Flags {
     return Flags { bits: bits };
 }
 
@@ -227,7 +227,7 @@ pub struct Reader {
 }
 
 // Creates a new `Reader` positioned at the start of a bitstream.
-pub func readerNew() -> Reader {
+pub func Reader.new() -> Reader {
     return Reader { byte_pos: 0usize, bit_buf: 0u64, bit_count: 0u32 };
 }
 
@@ -270,7 +270,7 @@ pub struct Writer {
 }
 
 // Creates a new `Writer` positioned at offset `0`.
-pub func writerNew() -> Writer {
+pub func Writer.new() -> Writer {
     return Writer { byte_pos: 0usize, bit_buf: 0u64, bit_count: 0u32 };
 }
 

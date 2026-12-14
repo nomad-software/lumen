@@ -19,7 +19,7 @@ func main() {
         }
     }
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     var total: u64 = 0u64;
     for _ in 0..50 {
         total += cast!(u64)(strings.count(buf, "status=503"));

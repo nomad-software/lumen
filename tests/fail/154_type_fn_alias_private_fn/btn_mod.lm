@@ -1,0 +1,7 @@
+import types_mod;
+
+pub type Btn = types_mod.Btn;
+
+func Btn.secret() -> Btn {
+    return types_mod.Btn { id: 7 };
+}

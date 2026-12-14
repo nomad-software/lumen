@@ -1,0 +1,21 @@
+// Mirrors the split-types pattern (e.g., qtwidgets_types.lm) used to avoid circular imports.
+
+pub struct QPushButton {
+    pub text: String,
+    pub is_null: bool,
+}
+
+pub func QPushButton.null() -> QPushButton {
+    return QPushButton { text: String.new(), is_null: true };
+}
+
+pub enum Align {
+    Left,
+    Right,
+}
+
+pub func Align.defaultAlign() -> Align {
+    return Align.Left;
+}
+
+pub type StrList = List!(String);

@@ -25,7 +25,7 @@ pub struct Writer {
 }
 
 // Creates a new `Writer` that delimits parts with `boundary`.
-pub func writerNew(boundary: in str) -> Writer {
+pub func Writer.new(boundary: in str) -> Writer {
     return Writer { boundary: String.from(boundary), buf: List.new!(u8)() };
 }
 

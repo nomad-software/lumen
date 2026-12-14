@@ -42,7 +42,7 @@ func testStrings() {
     assert.eqStr(strings.toAsciiUpper("abc"), "ABC", "toAsciiUpper");
     assert.eqStr(strings.toAsciiLower("XYZ"), "xyz", "toAsciiLower");
 
-    var sb = strings.stringBuilderNew();
+    var sb = strings.StringBuilder.new();
     sb.writeStr("hello ");
     sb.writeChar('!');
     assert.eqStr(sb.toString(), "hello !", "StringBuilder");
@@ -57,7 +57,7 @@ func testBytesAndBuffer() {
     assert.isTrue(bytes.startsWith(a, a[0usize..2usize]), "bytes startsWith");
     assert.isTrue(bytes.endsWith(a, a[2usize..4usize]), "bytes endsWith");
 
-    var bb = bytes.byteBufferNew();
+    var bb = bytes.ByteBuffer.new();
     bb.writeBytes(a);
     bb.writeByte(5u8);
     assert.eqUsize(bb.remaining(), 5usize, "bb remaining");
@@ -80,7 +80,7 @@ func testUnicodeTableHtml() {
     // "a", "\r\n", "b" => boundaries [0, 1, 3, 4]
     assert.eqUsize(gb.len(), 4usize, "CRLF is one grapheme");
 
-    var tw = table.tableWriterNew();
+    var tw = table.TableWriter.new();
     tw.addRow2("Name", "Val");
     tw.addRow2("a", "1");
     tw.addRow2("longer", "22");
@@ -95,7 +95,7 @@ func testUnicodeTableHtml() {
 
 @test
 func testRegexPikeVm() {
-    let re = assert.isOk!(regex.Regex, regex.Error)(regex.compile("([a-z]+)=([0-9]+)"), "compile");
+    let re = assert.isOk!(regex.Regex, regex.Error)(regex.Regex.compile("([a-z]+)=([0-9]+)"), "compile");
     assert.isTrue(re.isMatch("foo=123"), "isMatch");
     assert.isFalse(re.isMatch("123=foo"), "not match");
     let caps = re.captures("prefix key=42 suffix").orPanic("caps");
@@ -109,25 +109,25 @@ func testRegexPikeVm() {
     assert.eqUsize(g2.start, 11usize, "g2 start");
     assert.eqUsize(g2.end, 13usize, "g2 end");
 
-    let re2 = assert.isOk!(regex.Regex, regex.Error)(regex.compile("\\d+"), "compile digits");
+    let re2 = assert.isOk!(regex.Regex, regex.Error)(regex.Regex.compile("\\d+"), "compile digits");
     let ms = re2.findAll("a1b22c333");
     assert.eqUsize(ms.len(), 3usize, "findAll 3");
     assert.eqStr(re2.replace("a1b22", "X"), "aXb22", "replace one");
     assert.eqStr(re2.replaceAll("a1b22c333", "X"), "aXbXcX", "replaceAll");
 
-    let sep = assert.isOk!(regex.Regex, regex.Error)(regex.compile(",\\s*"), "compile sep");
+    let sep = assert.isOk!(regex.Regex, regex.Error)(regex.Regex.compile(",\\s*"), "compile sep");
     let sp = sep.split("one, two,   three");
     assert.eqUsize(sp.len(), 3usize, "split len");
     assert.eqStr(sp[2usize], "three", "split[2]");
 
     // Anchors and alternation
-    let anc = assert.isOk!(regex.Regex, regex.Error)(regex.compile("^(cat|dog)$"), "compile alt");
+    let anc = assert.isOk!(regex.Regex, regex.Error)(regex.Regex.compile("^(cat|dog)$"), "compile alt");
     assert.isTrue(anc.isMatch("cat"), "alt cat");
     assert.isTrue(anc.isMatch("dog"), "alt dog");
     assert.isFalse(anc.isMatch("catalog"), "anchored rejects catalog");
 
     // ReDoS pathological pattern (a?){25}a{25} must finish instantaneously in linear time!
-    let redos = assert.isOk!(regex.Regex, regex.Error)(regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa"), "redos");
+    let redos = assert.isOk!(regex.Regex, regex.Error)(regex.Regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa"), "redos");
     assert.isTrue(redos.isMatch("aaaaaaaaaaaaaaaaaaaa"), "redos linear match");
     assert.isFalse(redos.isMatch("aaaaaaaaaaaaaaaaaaa"), "redos linear non-match");
 }

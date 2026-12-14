@@ -110,7 +110,7 @@ pub struct Blake3 {
 }
 
 // Creates a new BLAKE3 hasher in standard hashing mode.
-pub func blake3New() -> Blake3 {
+pub func Blake3.new() -> Blake3 {
     return Blake3 {
         cv: iv(),
         chunk_counter: 0u64,
@@ -220,7 +220,7 @@ pub func finish(self: in Blake3) -> [32]u8 {
 
 // Computes the 32-byte BLAKE3 digest of `data` in one shot.
 pub func hash(data: in [u8]) -> [32]u8 {
-    var st = blake3New();
+    var st = Blake3.new();
     st.write(data);
     return st.finish();
 }

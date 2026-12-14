@@ -30,17 +30,17 @@ Built-in containers and `std.collections` types accept an `Allocator` via `*NewI
 | `Alloc!(T)` | `Alloc.new!(T)(val)` | `Alloc.newIn!(T)(alloc, val)` |
 | `List!(T)` | `List.new!(T)()` | `List.newIn!(T)(alloc)` |
 | `String` | `String.new()` / `String.from(s)` | `String.newIn(alloc)` / `String.fromIn(alloc, s)` |
-| `Map!(K, V)` | `collections.mapNew!(K, V)()` | `collections.mapNewIn!(K, V)(alloc)` |
-| `Set!(T)` | `collections.setNew!(T)()` | `collections.setNewIn!(T)(alloc)` |
-| `IndexedMap!(K, V)` | `collections.indexedMapNew!(K, V)()` | `collections.indexedMapNewIn!(K, V)(alloc)` |
-| `IndexedSet!(T)` | `collections.indexedSetNew!(T)()` | `collections.indexedSetNewIn!(T)(alloc)` |
-| `Deque!(T)` | `collections.dequeNew!(T)()` | `collections.dequeNewIn!(T)(alloc)` |
-| `BinaryHeap!(T)` | `collections.binaryHeapNew!(T)()` | `collections.binaryHeapNewIn!(T)(alloc)` |
-| `BitSet` | `collections.bitSetNew()` | `collections.bitSetNewIn(alloc)` |
-| `BTreeMap!(K, V)` | `collections.btreeMapNew!(K, V)()` | `collections.btreeMapNewIn!(K, V)(alloc)` |
-| `BTreeSet!(T)` | `collections.btreeSetNew!(T)()` | `collections.btreeSetNewIn!(T)(alloc)` |
-| `LruCache!(K, V)` | `collections.lruCacheNew!(K, V)(cap)` | `collections.lruCacheNewIn!(K, V)(alloc, cap)` |
-| `Pool!(T)` | `collections.poolNew!(T)()` | `collections.poolNewIn!(T)(alloc)` |
+| `Map!(K, V)` | `collections.Map.new!(K, V)()` | `collections.Map.newIn!(K, V)(alloc)` |
+| `Set!(T)` | `collections.Set.new!(T)()` | `collections.Set.newIn!(T)(alloc)` |
+| `IndexedMap!(K, V)` | `collections.IndexedMap.new!(K, V)()` | `collections.IndexedMap.newIn!(K, V)(alloc)` |
+| `IndexedSet!(T)` | `collections.IndexedSet.new!(T)()` | `collections.IndexedSet.newIn!(T)(alloc)` |
+| `Deque!(T)` | `collections.Deque.new!(T)()` | `collections.Deque.newIn!(T)(alloc)` |
+| `BinaryHeap!(T)` | `collections.BinaryHeap.new!(T)()` | `collections.BinaryHeap.newIn!(T)(alloc)` |
+| `BitSet` | `collections.BitSet.new()` | `collections.BitSet.newIn(alloc)` |
+| `BTreeMap!(K, V)` | `collections.BTreeMap.new!(K, V)()` | `collections.BTreeMap.newIn!(K, V)(alloc)` |
+| `BTreeSet!(T)` | `collections.BTreeSet.new!(T)()` | `collections.BTreeSet.newIn!(T)(alloc)` |
+| `LruCache!(K, V)` | `collections.LruCache.new!(K, V)(cap)` | `collections.LruCache.newIn!(K, V)(alloc, cap)` |
+| `Pool!(T)` | `collections.Pool.new!(T)()` | `collections.Pool.newIn!(T)(alloc)` |
 
 All `std.collections` containers also expose `c.allocator() -> Allocator` to retrieve a clone of their backing allocator.
 
@@ -69,10 +69,10 @@ By default, allocation methods such as `List.push` and `String.pushStr` **trap**
 When working with bounded allocators like `FixedBufferAllocator`, use fallible `try*` methods (such as `List.tryPush` or `Map.tryInsert`). On failure they return `Err(AllocError!(V))`, returning ownership of the rejected value in `err.value`:
 
 ```lumen
-import std.alloc.{fixedBufferOwned, allocator};
+import std.alloc.{FixedBufferAllocator, allocator};
 
 func tryAdd() {
-    var fba = fixedBufferOwned(16usize);
+    var fba = FixedBufferAllocator.owned(16usize);
     var list = List.newIn!(i64)(fba.allocator());
 
     match list.tryPush(42i64) {
@@ -179,14 +179,14 @@ func processBatch() {
 ### 3.3 `FixedBufferAllocator`
 
 **What it is:**  
-A lock-free bump allocator over a fixed-size byte buffer—either a caller-owned slice (commonly a stack array via `withFixedBuffer`) or a single owned heap buffer (`fixedBufferOwned`). Once the buffer is full, allocations fail (trapping on `push`, or returning `Err(AllocError)` on `tryPush`) until `reset()` is called.
+A lock-free bump allocator over a fixed-size byte buffer—either a caller-owned slice (commonly a stack array via `withFixedBuffer`) or a single owned heap buffer (`FixedBufferAllocator.owned`). Once the buffer is full, allocations fail (trapping on `push`, or returning `Err(AllocError)` on `tryPush`) until `reset()` is called.
 
 **API (`std.alloc`):**
 ```lumen
 pub struct FixedBufferAllocator
 
 pub func withFixedBuffer(buf: inout [u8], f: inout func(inout FixedBufferAllocator))
-pub func fixedBufferOwned(cap: usize) -> FixedBufferAllocator
+pub func FixedBufferAllocator.owned(cap: usize) -> FixedBufferAllocator
 pub func allocator(self: in FixedBufferAllocator) -> Allocator
 pub func reset(self: inout FixedBufferAllocator)
 pub func used(self: in FixedBufferAllocator) -> usize
@@ -240,7 +240,7 @@ An allocator adapter wrapping any parent `Allocator` that guarantees every retur
 ```lumen
 pub struct AlignedAllocator
 
-pub func alignedNew(parent: in Allocator, min_align: usize) -> AlignedAllocator
+pub func AlignedAllocator.new(parent: in Allocator, min_align: usize) -> AlignedAllocator
 pub func allocator(self: in AlignedAllocator) -> Allocator
 ```
 
@@ -258,10 +258,10 @@ pub func allocator(self: in AlignedAllocator) -> Allocator
 
 **Example:**
 ```lumen
-import std.alloc.{alignedNew, allocator};
+import std.alloc.{AlignedAllocator, allocator};
 
 func makeCacheAligned() -> List!(u64) {
-    let aligned = alignedNew(Allocator.global(), 64usize);
+    let aligned = AlignedAllocator.new(Allocator.global(), 64usize);
     var data = List.newIn!(u64)(aligned.allocator());
     data.push(1u64);
     data.push(2u64);
@@ -280,7 +280,7 @@ A heap-backed allocator that caches freed blocks on an internal mutex-guarded in
 ```lumen
 pub struct FreeListAllocator
 
-pub func freeListNew(initial_cap: usize) -> FreeListAllocator
+pub func FreeListAllocator.new(initial_cap: usize) -> FreeListAllocator
 pub func allocator(self: in FreeListAllocator) -> Allocator
 ```
 
@@ -291,14 +291,14 @@ pub func allocator(self: in FreeListAllocator) -> Allocator
 - **Linear first-fit scan:** Allocation walks the free list linearly (`O(n)` in the number of cached free blocks) under a mutex and returns the first block with `block.size >= need`, falling back to `malloc(need)`.
 - **No splitting or coalescing:** If a large freed block (e.g., 4096 bytes) is reused for a small request (e.g., 32 bytes), the excess bytes are not split off, and when that block is later freed its tracked size becomes `32` bytes. Avoid mixing widely varying allocation sizes in the same `FreeListAllocator`.
 - **Alignment:** Does not enforce alignment stricter than `malloc` (wrap with `AlignedAllocator` if over-alignment is needed).
-- **`initial_cap` parameter:** Accepted by `freeListNew(initial_cap)` for API compatibility, though the current runtime allocates blocks on demand via `malloc`.
+- **`initial_cap` parameter:** Accepted by `FreeListAllocator.new(initial_cap)` for API compatibility, though the current runtime allocates blocks on demand via `malloc`.
 
 **Example:**
 ```lumen
-import std.alloc.{freeListNew, allocator};
+import std.alloc.{FreeListAllocator, allocator};
 
 func recycleBuffers() {
-    let fl = freeListNew(4096usize);
+    let fl = FreeListAllocator.new(4096usize);
 
     var a = List.newIn!(u64)(fl.allocator());
     for i in 0u64..32u64 { a.push(i); }
@@ -321,7 +321,7 @@ A composite allocator that tries `primary` first and automatically delegates to 
 ```lumen
 pub struct FallbackAllocator
 
-pub func fallbackNew(primary: in Allocator, secondary: in Allocator) -> FallbackAllocator
+pub func FallbackAllocator.new(primary: in Allocator, secondary: in Allocator) -> FallbackAllocator
 pub func allocator(self: in FallbackAllocator) -> Allocator
 ```
 
@@ -337,14 +337,14 @@ pub func allocator(self: in FallbackAllocator) -> Allocator
 
 **Example:**
 ```lumen
-import std.alloc.{FixedBufferAllocator, withFixedBuffer, fallbackNew, allocator};
+import std.alloc.{FixedBufferAllocator, FallbackAllocator, withFixedBuffer, allocator};
 
 func parseWithStackFastPath(n: usize) -> usize {
     var stack_buf: [4096]u8 = [0u8; 4096];
     var count: usize = 0usize;
 
     withFixedBuffer(stack_buf, func(primary: inout FixedBufferAllocator) {
-        let fb = fallbackNew(primary.allocator(), Allocator.global());
+        let fb = FallbackAllocator.new(primary.allocator(), Allocator.global());
         var items = List.newIn!(u64)(fb.allocator());
         for i in 0usize..n {
             items.push(cast!(u64)(i)); // uses stack_buf until full, then spills to heap
@@ -377,8 +377,8 @@ pub struct TrackingStats {
 
 pub struct TrackingAllocator
 
-pub func trackingNew(parent: in Allocator) -> TrackingAllocator
-pub func trackingGlobal() -> TrackingAllocator
+pub func TrackingAllocator.new(parent: in Allocator) -> TrackingAllocator
+pub func TrackingAllocator.global() -> TrackingAllocator
 pub func allocator(self: in TrackingAllocator) -> Allocator
 pub func stats(self: in TrackingAllocator) -> TrackingStats
 ```
@@ -398,12 +398,12 @@ pub func stats(self: in TrackingAllocator) -> TrackingStats
 
 **Example:**
 ```lumen
-import std.alloc.{trackingGlobal, allocator, stats};
+import std.alloc.{TrackingAllocator, allocator, stats};
 import std.testing.assert;
 
 @test
 func test_no_leaks_and_bounded_peak() {
-    let tr = trackingGlobal();
+    let tr = TrackingAllocator.global();
 
     var data = List.newIn!(u64)(tr.allocator());
     for i in 0u64..100u64 {
@@ -427,8 +427,8 @@ Because `AlignedAllocator`, `FallbackAllocator`, and `TrackingAllocator` all wra
 1. **Stack fast path + tracked heap spillover (verify how often spillover happens):**
    ```lumen
    withFixedBuffer(buf, func(primary: inout FixedBufferAllocator) {
-       let heap_tracker = trackingGlobal();
-       let fb = fallbackNew(primary.allocator(), heap_tracker.allocator());
+       let heap_tracker = TrackingAllocator.global();
+       let fb = FallbackAllocator.new(primary.allocator(), heap_tracker.allocator());
        // ... allocate from fb.allocator() ...
        // heap_tracker.stats().alloc_count tells you how many allocations spilled to heap
    });
@@ -436,8 +436,8 @@ Because `AlignedAllocator`, `FallbackAllocator`, and `TrackingAllocator` all wra
 
 2. **Tracked aligned allocations:**
    ```lumen
-   let tr = trackingGlobal();
-   let aligned = alignedNew(tr.allocator(), 64usize);
+   let tr = TrackingAllocator.global();
+   let aligned = AlignedAllocator.new(tr.allocator(), 64usize);
    // `tr.stats()` observes the true underlying bytes allocated (including alignment padding)
    ```
 
@@ -450,7 +450,7 @@ Because `AlignedAllocator`, `FallbackAllocator`, and `TrackingAllocator` all wra
 
 Two standard-library types are often confused with allocators because they manage object reuse, but they are typed containers rather than `Allocator` implementations:
 
-- **`std.collections.Pool!(T)` & `Handle!(T)`:** A generational arena storing values of a single type `T` and returning `Copy` generational handles (`Handle!(T)`) that safely reject stale/removed indices. Ideal for entity/component storage, graphs, and scene nodes where you want handle-based indexing. `Pool!(T)` itself accepts an `Allocator` via `poolNewIn!(T)(alloc)`.
+- **`std.collections.Pool!(T)` & `Handle!(T)`:** A generational arena storing values of a single type `T` and returning `Copy` generational handles (`Handle!(T)`) that safely reject stale/removed indices. Ideal for entity/component storage, graphs, and scene nodes where you want handle-based indexing. `Pool!(T)` itself accepts an `Allocator` via `Pool.newIn!(T)(alloc)`.
 - **`std.sync.ReusePool!(T: Send)`:** A thread-safe bounded/unbounded object cache (`get()` / `put()`) for reusing expensive-to-construct owned objects (such as pre-sized `String` or `List!(u8)` buffers) across threads, similar to Go's `sync.Pool`.
 
 ---

@@ -14,22 +14,22 @@ pub struct Duration {
 }
 
 // Creates a `Duration` of `v` nanoseconds.
-pub func ns(v: u64) -> Duration { return Duration { nanos: v }; }
+pub func Duration.ns(v: u64) -> Duration { return Duration { nanos: v }; }
 
 // Creates a `Duration` of `v` microseconds.
-pub func us(v: u64) -> Duration { return Duration { nanos: v * 1000u64 }; }
+pub func Duration.us(v: u64) -> Duration { return Duration { nanos: v * 1000u64 }; }
 
 // Creates a `Duration` of `v` milliseconds.
-pub func ms(v: u64) -> Duration { return Duration { nanos: v * 1000000u64 }; }
+pub func Duration.ms(v: u64) -> Duration { return Duration { nanos: v * 1000000u64 }; }
 
 // Creates a `Duration` of `v` seconds.
-pub func secs(v: u64) -> Duration { return Duration { nanos: v * 1000000000u64 }; }
+pub func Duration.secs(v: u64) -> Duration { return Duration { nanos: v * 1000000000u64 }; }
 
 // Creates a `Duration` of `v` minutes.
-pub func mins(v: u64) -> Duration { return Duration { nanos: v * 60000000000u64 }; }
+pub func Duration.mins(v: u64) -> Duration { return Duration { nanos: v * 60000000000u64 }; }
 
 // Creates a `Duration` of `v` hours.
-pub func hours(v: u64) -> Duration { return Duration { nanos: v * 3600000000000u64 }; }
+pub func Duration.hours(v: u64) -> Duration { return Duration { nanos: v * 3600000000000u64 }; }
 
 // Returns the total duration in whole nanoseconds.
 pub func asNs(self: Duration) -> u64 { return self.nanos; }
@@ -71,7 +71,7 @@ pub struct Instant {
 }
 
 // Captures the current monotonic clock reading as an `Instant`.
-pub func now() -> Instant {
+pub func Instant.now() -> Instant {
     return Instant { ticks_ns: unsafe(lm_rt_monotonic_ns()) };
 }
 
@@ -83,7 +83,7 @@ pub func durationSince(self: Instant, earlier: Instant) -> Duration {
 
 // Returns the duration elapsed since `self` was captured.
 pub func elapsed(self: Instant) -> Duration {
-    return durationSince(now(), self);
+    return durationSince(Instant.now(), self);
 }
 
 // Suspends the current thread for at least `d` (no-op if `d.nanos == 0`).
@@ -101,7 +101,7 @@ pub struct Ticker {
 }
 
 // Creates a new `Ticker` configured to fire at `interval` increments from now.
-pub func tickerNew(interval: Duration) -> Ticker {
+pub func Ticker.new(interval: Duration) -> Ticker {
     let t = unsafe(lm_rt_monotonic_ns());
     return Ticker {
         interval_ns: interval.nanos,

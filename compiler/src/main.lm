@@ -482,7 +482,7 @@ func main() -> i32 {
     var rm_c = false;
     var c_tmp: Option!(fs.TempFile) = None;
     if c_file.len() == 0usize {
-        match fs.tempFileCreate("/tmp/lumen_c_") {
+        match fs.TempFile.create("/tmp/lumen_c_") {
             Ok(tf) => {
                 var t = tf;
                 if !writeAllToFile(t.file, c_out.bytes()) {
@@ -514,7 +514,7 @@ func main() -> i32 {
     var rm_bin = false;
     var bin_tmp: Option!(fs.TempFile) = None;
     if is_run && bin_path.len() == 0usize {
-        match fs.tempFileCreate("/tmp/lumen_bin_") {
+        match fs.TempFile.create("/tmp/lumen_bin_") {
             Ok(tf) => {
                 var t = tf;
                 let _ = fs.close(t.file);
@@ -553,7 +553,7 @@ func main() -> i32 {
         }
     }
 
-    var cc_cmd = process.commandNew(cc);
+    var cc_cmd = process.Command.new(cc);
     cc_cmd.arg("-std=c11");
     cc_cmd.arg("-fno-strict-aliasing");
     if release {
@@ -619,7 +619,7 @@ func main() -> i32 {
     }
 
     if is_run {
-        var run_cmd = process.commandNew(bin_path);
+        var run_cmd = process.Command.new(bin_path);
         for k in 0usize..prog_args.len() {
             prog_args.withRef(k, func(pa: in String) { run_cmd.arg(pa); });
         }

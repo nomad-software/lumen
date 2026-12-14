@@ -182,8 +182,8 @@ func testExtendedArithmetic() {
 
 @test
 func testFlagsOperations() {
-    var f = flagsEmpty();
-    assert.isTrue(f.bits == 0u64, "flagsEmpty bits");
+    var f = Flags.empty();
+    assert.isTrue(f.bits == 0u64, "Flags.empty bits");
     assert.isTrue(f.has(0u64), "has empty mask");
     assert.isFalse(f.has(1u64), "empty lacks bit 0");
 
@@ -206,8 +206,8 @@ func testFlagsOperations() {
     assert.isFalse(f.has(EXEC), "clear EXEC");
     assert.isTrue(f.bits == WRITE, "remaining bit WRITE");
 
-    let a = flagsFromBits(0x0Fu64);
-    let b = flagsFromBits(0x33u64);
+    let a = Flags.fromBits(0x0Fu64);
+    let b = Flags.fromBits(0x33u64);
     assert.isTrue(a.unionWith(b).bits == 0x3Fu64, "unionWith");
     assert.isTrue(a.intersectWith(b).bits == 0x03u64, "intersectWith");
 }
@@ -215,7 +215,7 @@ func testFlagsOperations() {
 @test
 func testBitstreamRoundTripAndEdgeCases() {
     var buf: [16]u8 = [0u8; 16];
-    var w = writerNew();
+    var w = Writer.new();
     assert.eqUsize(w.byte_pos, 0usize, "writer init pos");
     assert.isTrue(w.bit_buf == 0u64 && w.bit_count == 0u32, "writer init buf");
 
@@ -234,7 +234,7 @@ func testBitstreamRoundTripAndEdgeCases() {
     assert.isTrue(w.alignWriterToByte(buf), "alignWriterToByte noop");
     assert.eqUsize(w.byte_pos, 10usize, "pos unchanged after noop align");
 
-    var r = readerNew();
+    var r = Reader.new();
     assert.eqUsize(r.byte_pos, 0usize, "reader init pos");
     assert.isTrue(r.bit_buf == 0u64 && r.bit_count == 0u32, "reader init buf");
 
@@ -260,7 +260,7 @@ func testBitstreamRoundTripAndEdgeCases() {
 
     // Exhaustion tests
     var small: [1]u8 = [0xABu8];
-    var r2 = readerNew();
+    var r2 = Reader.new();
     let lo = assert.isSome!(u64)(r2.readBits(small, 4u32), "read low nibble");
     assert.isTrue(lo == 0xBu64, "low nibble 0xB");
     assert.isNone!(u64)(r2.readBits(small, 5u32), "insufficient bits");
@@ -268,12 +268,12 @@ func testBitstreamRoundTripAndEdgeCases() {
     assert.isNone!(u64)(r2.readBits(small, 1u32), "past end");
 
     var tiny: [1]u8 = [0u8];
-    var w2 = writerNew();
+    var w2 = Writer.new();
     assert.isTrue(w2.writeBits(tiny, 0xFFu64, 8u32), "fill tiny");
     assert.isFalse(w2.writeBits(tiny, 0xFFu64, 8u32), "overflow tiny write");
 
     var tiny2: [1]u8 = [0u8];
-    var w3 = writerNew();
+    var w3 = Writer.new();
     assert.isTrue(w3.writeBits(tiny2, 0xAAu64, 8u32), "fill tiny2");
     assert.isTrue(w3.writeBits(tiny2, 0x1u64, 3u32), "buffer 3 pending bits");
     assert.isFalse(w3.alignWriterToByte(tiny2), "align fails when dst full");

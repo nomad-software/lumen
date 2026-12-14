@@ -23,7 +23,7 @@ func main() {
     let n: u32 = 14u32;
     let all: u32 = (1u32 << n) - 1u32;
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     let solutions = dfs(0u32, 0u32, 0u32, all);
     let elapsed_ms = cast!(f64)(t0.elapsed().asNs()) / 1000000.0;
     io.printf("BENCH nqueens %f %u\n", elapsed_ms, solutions);

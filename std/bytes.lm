@@ -152,17 +152,17 @@ pub struct ByteBuffer {
 }
 
 // Creates a new empty `ByteBuffer`.
-pub func byteBufferNew() -> ByteBuffer {
+pub func ByteBuffer.new() -> ByteBuffer {
     return ByteBuffer { data: List.new!(u8)(), rpos: 0usize };
 }
 
 // Creates a new empty `ByteBuffer` with pre-allocated capacity for at least `cap` bytes.
-pub func byteBufferWithCap(cap: usize) -> ByteBuffer {
+pub func ByteBuffer.withCap(cap: usize) -> ByteBuffer {
     return ByteBuffer { data: List.withCap!(u8)(cap), rpos: 0usize };
 }
 
 // Creates a `ByteBuffer` initialized with a copy of `bs` and read cursor at index `0`.
-pub func byteBufferFromSlice(bs: in [u8]) -> ByteBuffer {
+pub func ByteBuffer.fromSlice(bs: in [u8]) -> ByteBuffer {
     var out = List.withCap!(u8)(bs.len());
     for i in 0usize..bs.len() { out.push(bs[i]); }
     return ByteBuffer { data: out, rpos: 0usize };

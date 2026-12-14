@@ -1,0 +1,8 @@
+// EXPECT_ERROR: undefined
+struct Foo { x: i32 }
+
+func Foo.new() -> Foo { return Foo { x: 0 }; }
+
+func main() {
+    let _ = new();
+}

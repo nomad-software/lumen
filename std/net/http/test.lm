@@ -1,7 +1,7 @@
 // Socket-free HTTP handler testing (ResponseRecorder + dispatch).
 
 import std.net.http;
-import std.net.http.{Request, Response, ResponseWriter, Router, Headers, Param, headersNew, responseWriterNew, intoResponse, serve};
+import std.net.http.{Request, Response, ResponseWriter, Router, Headers, Param, intoResponse, serve};
 import std.strings;
 
 // In-memory HTTP response recorder for socket-free handler and router testing.
@@ -10,8 +10,8 @@ pub struct ResponseRecorder {
 }
 
 // Creates a new `ResponseRecorder` initialized with HTTP status 200 and empty body.
-pub func responseRecorderNew() -> ResponseRecorder {
-    return ResponseRecorder { writer: responseWriterNew() };
+pub func ResponseRecorder.new() -> ResponseRecorder {
+    return ResponseRecorder { writer: ResponseWriter.new() };
 }
 
 // Returns the recorded HTTP status code.
@@ -50,7 +50,7 @@ pub func requestWithBody(method: in str, target: in str, body_bytes: in [u8]) ->
         path: path,
         query: query,
         version: String.from("HTTP/1.1"),
-        headers: headersNew(),
+        headers: Headers.new(),
         body: b,
         params: List.new!(Param)(),
     };
@@ -64,7 +64,7 @@ pub func request(method: in str, target: in str) -> Request {
 
 // Dispatches `req` through `router` and returns the captured `ResponseRecorder`.
 pub func dispatch(router: in Router, req: inout Request) -> ResponseRecorder {
-    var rec = responseRecorderNew();
+    var rec = ResponseRecorder.new();
     router.serve(req, rec.writer);
     return rec;
 }

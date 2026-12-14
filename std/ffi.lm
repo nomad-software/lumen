@@ -31,7 +31,7 @@ func cstringFromBytes(bs: in [u8]) -> Result!(CString, Error) {
 
 // Creates a NUL-terminated `CString` from `s`.
 // Returns `Err(Error.InteriorNul)` if `s` contains any `0x00` byte.
-pub func cstringNew(s: in str) -> Result!(CString, Error) {
+pub func CString.new(s: in str) -> Result!(CString, Error) {
     return cstringFromBytes(s.bytes());
 }
 
@@ -64,7 +64,7 @@ pub struct CStr {
 
 // Wraps a raw pointer to a NUL-terminated C string (or null pointer) as a `CStr`.
 // Caller must ensure non-null pointers remain valid and NUL-terminated for the lifetime of the `CStr`.
-pub func cstrFromPtr(p: *const u8) -> CStr {
+pub func CStr.fromPtr(p: *const u8) -> CStr {
     return CStr { raw: p };
 }
 

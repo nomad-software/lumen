@@ -44,7 +44,7 @@ func main() {
         nxt.push(0u8);
     }
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     for _ in 0..400 {
         lifeStep(cur, nxt, w, h);
         let tmp = cur;

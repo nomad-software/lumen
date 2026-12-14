@@ -39,7 +39,7 @@ func testIsSafeLinkTargetValidation() {
 
 @test
 func testWriterReaderRoundTrip() {
-    var w = writerNew();
+    var w = Writer.new();
     assert.isTrue(w.addDir("docs", 493u32).isOk(), "addDir");
     assert.isTrue(w.addFile("docs/hello.txt", "hello tar!".bytes(), 420u32).isOk(), "addFile 1");
 
@@ -55,7 +55,7 @@ func testWriterReaderRoundTrip() {
     let archive = w.finish();
     assert.eqUsize(archive.len() % 512usize, 0usize, "archive 512-byte aligned");
 
-    var r = fromBytes(archive);
+    var r = Reader.fromBytes(archive);
     let entries = assert.isOk!(List!(Entry), Error)(r.readAll(), "readAll");
     assert.eqUsize(entries.len(), 4usize, "4 entries");
 
@@ -82,15 +82,15 @@ func testWriterReaderRoundTrip() {
     });
 
     // Empty archive (just end blocks)
-    let empty_tar = writerNew().finish();
-    var r_empty = fromBytes(empty_tar);
+    let empty_tar = Writer.new().finish();
+    var r_empty = Reader.fromBytes(empty_tar);
     let none_entry = assert.isOk!(Option!(Entry), Error)(r_empty.nextEntry(), "empty nextEntry");
     assert.isNone!(Entry)(none_entry, "empty archive yields None");
 }
 
 @test
 func testWriterValidationAndReaderErrors() {
-    var w = writerNew();
+    var w = Writer.new();
     match w.addFile("../evil.txt", "x".bytes(), 420u32) {
         Err(Error.UnsafePath) => {}
         _ => { assert.fail("expected UnsafePath on addFile"); }
@@ -106,11 +106,11 @@ func testWriterValidationAndReaderErrors() {
     }
 
     // Corrupt checksum detection
-    var w2 = writerNew();
+    var w2 = Writer.new();
     assert.isTrue(w2.addFile("ok.txt", "payload".bytes(), 420u32).isOk(), "addFile ok");
     var raw = w2.finish();
     raw[0usize] = 88u8; // mutate header name without recomputing checksum
-    var r_bad = fromBytes(raw);
+    var r_bad = Reader.fromBytes(raw);
     match r_bad.nextEntry() {
         Err(Error.ChecksumMismatch) => {}
         _ => { assert.fail("expected ChecksumMismatch"); }
@@ -118,17 +118,17 @@ func testWriterValidationAndReaderErrors() {
 
     // Truncated header
     let trunc_hdr: [100]u8 = [1u8; 100];
-    var r_trunc = fromBytes(trunc_hdr);
+    var r_trunc = Reader.fromBytes(trunc_hdr);
     match r_trunc.nextEntry() {
         Err(Error.Truncated) => {}
         _ => { assert.fail("expected Truncated on short header"); }
     }
 
     // Truncated payload
-    var w3 = writerNew();
+    var w3 = Writer.new();
     assert.isTrue(w3.addFile("ok.txt", "payload".bytes(), 420u32).isOk(), "addFile 3");
     let full = w3.finish();
-    var r_tp = fromBytes(full[0usize..600usize]);
+    var r_tp = Reader.fromBytes(full[0usize..600usize]);
     match r_tp.nextEntry() {
         Err(Error.Truncated) => {}
         _ => { assert.fail("expected Truncated on short payload"); }
@@ -155,7 +155,7 @@ func testConstantsAndSymlinkRejectionOnRead() {
     writeOctal(hdr[148usize..155usize], csum);
     hdr[155usize] = 32u8;
 
-    var r = fromBytes(hdr);
+    var r = Reader.fromBytes(hdr);
     match r.nextEntry() {
         Err(Error.UnsafePath) => {}
         _ => { assert.fail("expected UnsafePath for escaping symlink"); }

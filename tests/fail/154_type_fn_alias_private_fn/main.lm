@@ -1,0 +1,6 @@
+// EXPECT_ERROR: private
+import btn_mod.{Btn};
+
+func main() {
+    let _ = Btn.secret();
+}

@@ -23,7 +23,7 @@ func splitmix64(state: inout u64) -> u64 {
 }
 
 // Creates a deterministically seeded `Rng` by expanding `seed` through SplitMix64.
-pub func fromSeed(seed: u64) -> Rng {
+pub func Rng.fromSeed(seed: u64) -> Rng {
     var st = seed;
     let s0 = splitmix64(st);
     let s1 = splitmix64(st);
@@ -45,7 +45,7 @@ func readU64Le(b: in [u8], off: usize) -> u64 {
 
 // Creates an `Rng` seeded with 32 bytes from `os.getRandom`, returning `Err` if OS entropy fails.
 // Guarantees a non-zero internal Xoshiro256** state even if all random bytes happen to be zero.
-pub func fromEntropy() -> Result!(Rng, String) {
+pub func Rng.fromEntropy() -> Result!(Rng, String) {
     var buf: [32]u8 = [0u8; 32];
     os.getRandom(buf)?;
     var s0 = readU64Le(buf, 0usize);

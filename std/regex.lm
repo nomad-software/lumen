@@ -491,7 +491,7 @@ func copyPat(bs: in [u8]) -> List!(u8) {
 }
 
 // Compiles regular expression pattern `pat` into a `Regex`, returning an `Error` on invalid syntax.
-pub func compile(pat: in str) -> Result!(Regex, Error) {
+pub func Regex.compile(pat: in str) -> Result!(Regex, Error) {
     var c = Compiler {
         pat: copyPat(pat.bytes()),
         pos: 0usize,

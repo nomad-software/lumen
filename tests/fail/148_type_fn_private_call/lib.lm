@@ -1,0 +1,7 @@
+pub struct Secret {
+    x: i32,
+}
+
+func Secret.hidden() -> Secret {
+    return Secret { x: 1 };
+}

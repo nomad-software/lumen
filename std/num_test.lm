@@ -4,112 +4,112 @@ import std.testing.assert;
 
 @test
 func testWrappingI64() {
-    let a = wrapping!(i64)(10i64);
-    let b = wrapping!(i64)(3i64);
+    let a = Wrapping.new!(i64)(10i64);
+    let b = Wrapping.new!(i64)(3i64);
     assert.eqI64(a.add(b).val, 13i64, "wrapping i64 add");
     assert.eqI64(a.sub(b).val, 7i64, "wrapping i64 sub");
     assert.eqI64(a.mul(b).val, 30i64, "wrapping i64 mul");
 
-    assert.eqI64(wrapping!(i64)(I64_MAX).add(wrapping!(i64)(1i64)).val, I64_MIN, "i64 MAX+1 wraps to MIN");
-    assert.eqI64(wrapping!(i64)(I64_MIN).sub(wrapping!(i64)(1i64)).val, I64_MAX, "i64 MIN-1 wraps to MAX");
-    assert.eqI64(wrapping!(i64)(I64_MIN).mul(wrapping!(i64)(-1i64)).val, I64_MIN, "i64 MIN*-1 wraps to MIN");
-    assert.eqI64(wrapping!(i64)(I64_MAX).mul(wrapping!(i64)(2i64)).val, -2i64, "i64 MAX*2 wraps to -2");
+    assert.eqI64(Wrapping.new!(i64)(I64_MAX).add(Wrapping.new!(i64)(1i64)).val, I64_MIN, "i64 MAX+1 wraps to MIN");
+    assert.eqI64(Wrapping.new!(i64)(I64_MIN).sub(Wrapping.new!(i64)(1i64)).val, I64_MAX, "i64 MIN-1 wraps to MAX");
+    assert.eqI64(Wrapping.new!(i64)(I64_MIN).mul(Wrapping.new!(i64)(-1i64)).val, I64_MIN, "i64 MIN*-1 wraps to MIN");
+    assert.eqI64(Wrapping.new!(i64)(I64_MAX).mul(Wrapping.new!(i64)(2i64)).val, -2i64, "i64 MAX*2 wraps to -2");
 }
 
 @test
 func testWrappingU64() {
-    assert.isTrue(wrapping!(u64)(10u64).add(wrapping!(u64)(5u64)).val == 15u64, "wrapping u64 add");
-    assert.isTrue(wrapping!(u64)(10u64).sub(wrapping!(u64)(5u64)).val == 5u64, "wrapping u64 sub");
-    assert.isTrue(wrapping!(u64)(10u64).mul(wrapping!(u64)(5u64)).val == 50u64, "wrapping u64 mul");
+    assert.isTrue(Wrapping.new!(u64)(10u64).add(Wrapping.new!(u64)(5u64)).val == 15u64, "wrapping u64 add");
+    assert.isTrue(Wrapping.new!(u64)(10u64).sub(Wrapping.new!(u64)(5u64)).val == 5u64, "wrapping u64 sub");
+    assert.isTrue(Wrapping.new!(u64)(10u64).mul(Wrapping.new!(u64)(5u64)).val == 50u64, "wrapping u64 mul");
 
-    assert.isTrue(wrapping!(u64)(U64_MAX).add(wrapping!(u64)(1u64)).val == 0u64, "u64 MAX+1 wraps to 0");
-    assert.isTrue(wrapping!(u64)(0u64).sub(wrapping!(u64)(1u64)).val == U64_MAX, "u64 0-1 wraps to MAX");
-    assert.isTrue(wrapping!(u64)(U64_MAX).mul(wrapping!(u64)(2u64)).val == U64_MAX - 1u64, "u64 MAX*2");
-    assert.isTrue(wrapping!(u64)(1u64 << 32u64).mul(wrapping!(u64)(1u64 << 32u64)).val == 0u64, "u64 2^32*2^32");
+    assert.isTrue(Wrapping.new!(u64)(U64_MAX).add(Wrapping.new!(u64)(1u64)).val == 0u64, "u64 MAX+1 wraps to 0");
+    assert.isTrue(Wrapping.new!(u64)(0u64).sub(Wrapping.new!(u64)(1u64)).val == U64_MAX, "u64 0-1 wraps to MAX");
+    assert.isTrue(Wrapping.new!(u64)(U64_MAX).mul(Wrapping.new!(u64)(2u64)).val == U64_MAX - 1u64, "u64 MAX*2");
+    assert.isTrue(Wrapping.new!(u64)(1u64 << 32u64).mul(Wrapping.new!(u64)(1u64 << 32u64)).val == 0u64, "u64 2^32*2^32");
 }
 
 @test
 func testWrappingI32AndU32() {
-    assert.isTrue(wrapping!(i32)(7i32).add(wrapping!(i32)(8i32)).val == 15i32, "wrapping i32 add");
-    assert.isTrue(wrapping!(i32)(7i32).sub(wrapping!(i32)(8i32)).val == -1i32, "wrapping i32 sub");
-    assert.isTrue(wrapping!(i32)(7i32).mul(wrapping!(i32)(-3i32)).val == -21i32, "wrapping i32 mul");
-    assert.isTrue(wrapping!(i32)(I32_MAX).add(wrapping!(i32)(1i32)).val == I32_MIN, "i32 MAX+1");
-    assert.isTrue(wrapping!(i32)(I32_MIN).sub(wrapping!(i32)(1i32)).val == I32_MAX, "i32 MIN-1");
-    assert.isTrue(wrapping!(i32)(I32_MIN).mul(wrapping!(i32)(-1i32)).val == I32_MIN, "i32 MIN*-1");
+    assert.isTrue(Wrapping.new!(i32)(7i32).add(Wrapping.new!(i32)(8i32)).val == 15i32, "wrapping i32 add");
+    assert.isTrue(Wrapping.new!(i32)(7i32).sub(Wrapping.new!(i32)(8i32)).val == -1i32, "wrapping i32 sub");
+    assert.isTrue(Wrapping.new!(i32)(7i32).mul(Wrapping.new!(i32)(-3i32)).val == -21i32, "wrapping i32 mul");
+    assert.isTrue(Wrapping.new!(i32)(I32_MAX).add(Wrapping.new!(i32)(1i32)).val == I32_MIN, "i32 MAX+1");
+    assert.isTrue(Wrapping.new!(i32)(I32_MIN).sub(Wrapping.new!(i32)(1i32)).val == I32_MAX, "i32 MIN-1");
+    assert.isTrue(Wrapping.new!(i32)(I32_MIN).mul(Wrapping.new!(i32)(-1i32)).val == I32_MIN, "i32 MIN*-1");
 
-    assert.isTrue(wrapping!(u32)(10u32).add(wrapping!(u32)(20u32)).val == 30u32, "wrapping u32 add");
-    assert.isTrue(wrapping!(u32)(20u32).sub(wrapping!(u32)(10u32)).val == 10u32, "wrapping u32 sub");
-    assert.isTrue(wrapping!(u32)(10u32).mul(wrapping!(u32)(20u32)).val == 200u32, "wrapping u32 mul");
-    assert.isTrue(wrapping!(u32)(U32_MAX).add(wrapping!(u32)(1u32)).val == 0u32, "u32 MAX+1");
-    assert.isTrue(wrapping!(u32)(0u32).sub(wrapping!(u32)(1u32)).val == U32_MAX, "u32 0-1");
-    assert.isTrue(wrapping!(u32)(0x10000u32).mul(wrapping!(u32)(0x10000u32)).val == 0u32, "u32 2^16*2^16");
+    assert.isTrue(Wrapping.new!(u32)(10u32).add(Wrapping.new!(u32)(20u32)).val == 30u32, "wrapping u32 add");
+    assert.isTrue(Wrapping.new!(u32)(20u32).sub(Wrapping.new!(u32)(10u32)).val == 10u32, "wrapping u32 sub");
+    assert.isTrue(Wrapping.new!(u32)(10u32).mul(Wrapping.new!(u32)(20u32)).val == 200u32, "wrapping u32 mul");
+    assert.isTrue(Wrapping.new!(u32)(U32_MAX).add(Wrapping.new!(u32)(1u32)).val == 0u32, "u32 MAX+1");
+    assert.isTrue(Wrapping.new!(u32)(0u32).sub(Wrapping.new!(u32)(1u32)).val == U32_MAX, "u32 0-1");
+    assert.isTrue(Wrapping.new!(u32)(0x10000u32).mul(Wrapping.new!(u32)(0x10000u32)).val == 0u32, "u32 2^16*2^16");
 }
 
 @test
 func testSaturatingI64() {
     // add
-    assert.eqI64(saturating!(i64)(10i64).add(saturating!(i64)(20i64)).val, 30i64, "sat i64 add");
-    assert.eqI64(saturating!(i64)(I64_MAX).add(saturating!(i64)(1i64)).val, I64_MAX, "sat i64 MAX+1");
-    assert.eqI64(saturating!(i64)(I64_MAX).add(saturating!(i64)(I64_MAX)).val, I64_MAX, "sat i64 MAX+MAX");
-    assert.eqI64(saturating!(i64)(I64_MIN).add(saturating!(i64)(-1i64)).val, I64_MIN, "sat i64 MIN-1");
-    assert.eqI64(saturating!(i64)(I64_MIN).add(saturating!(i64)(I64_MIN)).val, I64_MIN, "sat i64 MIN+MIN");
-    assert.eqI64(saturating!(i64)(I64_MAX).add(saturating!(i64)(I64_MIN)).val, -1i64, "sat i64 MAX+MIN");
+    assert.eqI64(Saturating.new!(i64)(10i64).add(Saturating.new!(i64)(20i64)).val, 30i64, "sat i64 add");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).add(Saturating.new!(i64)(1i64)).val, I64_MAX, "sat i64 MAX+1");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).add(Saturating.new!(i64)(I64_MAX)).val, I64_MAX, "sat i64 MAX+MAX");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).add(Saturating.new!(i64)(-1i64)).val, I64_MIN, "sat i64 MIN-1");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).add(Saturating.new!(i64)(I64_MIN)).val, I64_MIN, "sat i64 MIN+MIN");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).add(Saturating.new!(i64)(I64_MIN)).val, -1i64, "sat i64 MAX+MIN");
 
     // sub
-    assert.eqI64(saturating!(i64)(10i64).sub(saturating!(i64)(25i64)).val, -15i64, "sat i64 sub");
-    assert.eqI64(saturating!(i64)(I64_MAX).sub(saturating!(i64)(-1i64)).val, I64_MAX, "sat i64 MAX-(-1)");
-    assert.eqI64(saturating!(i64)(0i64).sub(saturating!(i64)(I64_MIN)).val, I64_MAX, "sat i64 0-MIN");
-    assert.eqI64(saturating!(i64)(I64_MIN).sub(saturating!(i64)(1i64)).val, I64_MIN, "sat i64 MIN-1");
-    assert.eqI64(saturating!(i64)(I64_MIN).sub(saturating!(i64)(I64_MAX)).val, I64_MIN, "sat i64 MIN-MAX");
-    assert.eqI64(saturating!(i64)(I64_MIN).sub(saturating!(i64)(I64_MIN)).val, 0i64, "sat i64 MIN-MIN");
+    assert.eqI64(Saturating.new!(i64)(10i64).sub(Saturating.new!(i64)(25i64)).val, -15i64, "sat i64 sub");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).sub(Saturating.new!(i64)(-1i64)).val, I64_MAX, "sat i64 MAX-(-1)");
+    assert.eqI64(Saturating.new!(i64)(0i64).sub(Saturating.new!(i64)(I64_MIN)).val, I64_MAX, "sat i64 0-MIN");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).sub(Saturating.new!(i64)(1i64)).val, I64_MIN, "sat i64 MIN-1");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).sub(Saturating.new!(i64)(I64_MAX)).val, I64_MIN, "sat i64 MIN-MAX");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).sub(Saturating.new!(i64)(I64_MIN)).val, 0i64, "sat i64 MIN-MIN");
 
     // mul: all sign quadrants & boundaries
-    assert.eqI64(saturating!(i64)(0i64).mul(saturating!(i64)(I64_MIN)).val, 0i64, "sat i64 0*MIN");
-    assert.eqI64(saturating!(i64)(I64_MAX).mul(saturating!(i64)(0i64)).val, 0i64, "sat i64 MAX*0");
-    assert.eqI64(saturating!(i64)(6i64).mul(saturating!(i64)(-7i64)).val, -42i64, "sat i64 6*-7");
-    assert.eqI64(saturating!(i64)(-6i64).mul(saturating!(i64)(-7i64)).val, 42i64, "sat i64 -6*-7");
-    assert.eqI64(saturating!(i64)(I64_MAX).mul(saturating!(i64)(2i64)).val, I64_MAX, "sat i64 +*+ overflow");
-    assert.eqI64(saturating!(i64)(I64_MAX).mul(saturating!(i64)(-2i64)).val, I64_MIN, "sat i64 +*- overflow");
-    assert.eqI64(saturating!(i64)(I64_MIN).mul(saturating!(i64)(2i64)).val, I64_MIN, "sat i64 -*+ overflow");
-    assert.eqI64(saturating!(i64)(I64_MIN).mul(saturating!(i64)(-1i64)).val, I64_MAX, "sat i64 MIN*-1");
-    assert.eqI64(saturating!(i64)(-1i64).mul(saturating!(i64)(I64_MIN)).val, I64_MAX, "sat i64 -1*MIN");
-    assert.eqI64(saturating!(i64)(I64_MIN).mul(saturating!(i64)(1i64)).val, I64_MIN, "sat i64 MIN*1");
-    assert.eqI64(saturating!(i64)(1i64).mul(saturating!(i64)(I64_MIN)).val, I64_MIN, "sat i64 1*MIN");
-    assert.eqI64(saturating!(i64)(-1i64).mul(saturating!(i64)(-I64_MAX)).val, I64_MAX, "sat i64 -1*-MAX");
+    assert.eqI64(Saturating.new!(i64)(0i64).mul(Saturating.new!(i64)(I64_MIN)).val, 0i64, "sat i64 0*MIN");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).mul(Saturating.new!(i64)(0i64)).val, 0i64, "sat i64 MAX*0");
+    assert.eqI64(Saturating.new!(i64)(6i64).mul(Saturating.new!(i64)(-7i64)).val, -42i64, "sat i64 6*-7");
+    assert.eqI64(Saturating.new!(i64)(-6i64).mul(Saturating.new!(i64)(-7i64)).val, 42i64, "sat i64 -6*-7");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).mul(Saturating.new!(i64)(2i64)).val, I64_MAX, "sat i64 +*+ overflow");
+    assert.eqI64(Saturating.new!(i64)(I64_MAX).mul(Saturating.new!(i64)(-2i64)).val, I64_MIN, "sat i64 +*- overflow");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).mul(Saturating.new!(i64)(2i64)).val, I64_MIN, "sat i64 -*+ overflow");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).mul(Saturating.new!(i64)(-1i64)).val, I64_MAX, "sat i64 MIN*-1");
+    assert.eqI64(Saturating.new!(i64)(-1i64).mul(Saturating.new!(i64)(I64_MIN)).val, I64_MAX, "sat i64 -1*MIN");
+    assert.eqI64(Saturating.new!(i64)(I64_MIN).mul(Saturating.new!(i64)(1i64)).val, I64_MIN, "sat i64 MIN*1");
+    assert.eqI64(Saturating.new!(i64)(1i64).mul(Saturating.new!(i64)(I64_MIN)).val, I64_MIN, "sat i64 1*MIN");
+    assert.eqI64(Saturating.new!(i64)(-1i64).mul(Saturating.new!(i64)(-I64_MAX)).val, I64_MAX, "sat i64 -1*-MAX");
 }
 
 @test
 func testSaturatingU64() {
-    assert.isTrue(saturating!(u64)(10u64).add(saturating!(u64)(20u64)).val == 30u64, "sat u64 add");
-    assert.isTrue(saturating!(u64)(U64_MAX).add(saturating!(u64)(1u64)).val == U64_MAX, "sat u64 MAX+1");
-    assert.isTrue(saturating!(u64)(U64_MAX).add(saturating!(u64)(U64_MAX)).val == U64_MAX, "sat u64 MAX+MAX");
+    assert.isTrue(Saturating.new!(u64)(10u64).add(Saturating.new!(u64)(20u64)).val == 30u64, "sat u64 add");
+    assert.isTrue(Saturating.new!(u64)(U64_MAX).add(Saturating.new!(u64)(1u64)).val == U64_MAX, "sat u64 MAX+1");
+    assert.isTrue(Saturating.new!(u64)(U64_MAX).add(Saturating.new!(u64)(U64_MAX)).val == U64_MAX, "sat u64 MAX+MAX");
 
-    assert.isTrue(saturating!(u64)(20u64).sub(saturating!(u64)(5u64)).val == 15u64, "sat u64 sub");
-    assert.isTrue(saturating!(u64)(5u64).sub(saturating!(u64)(20u64)).val == 0u64, "sat u64 underflow");
-    assert.isTrue(saturating!(u64)(0u64).sub(saturating!(u64)(1u64)).val == 0u64, "sat u64 0-1");
+    assert.isTrue(Saturating.new!(u64)(20u64).sub(Saturating.new!(u64)(5u64)).val == 15u64, "sat u64 sub");
+    assert.isTrue(Saturating.new!(u64)(5u64).sub(Saturating.new!(u64)(20u64)).val == 0u64, "sat u64 underflow");
+    assert.isTrue(Saturating.new!(u64)(0u64).sub(Saturating.new!(u64)(1u64)).val == 0u64, "sat u64 0-1");
 
-    assert.isTrue(saturating!(u64)(0u64).mul(saturating!(u64)(U64_MAX)).val == 0u64, "sat u64 0*MAX");
-    assert.isTrue(saturating!(u64)(1u64).mul(saturating!(u64)(U64_MAX)).val == U64_MAX, "sat u64 1*MAX");
-    assert.isTrue(saturating!(u64)(U64_MAX).mul(saturating!(u64)(2u64)).val == U64_MAX, "sat u64 MAX*2");
-    assert.isTrue(saturating!(u64)(1u64 << 32u64).mul(saturating!(u64)(1u64 << 32u64)).val == U64_MAX, "sat u64 2^32*2^32");
+    assert.isTrue(Saturating.new!(u64)(0u64).mul(Saturating.new!(u64)(U64_MAX)).val == 0u64, "sat u64 0*MAX");
+    assert.isTrue(Saturating.new!(u64)(1u64).mul(Saturating.new!(u64)(U64_MAX)).val == U64_MAX, "sat u64 1*MAX");
+    assert.isTrue(Saturating.new!(u64)(U64_MAX).mul(Saturating.new!(u64)(2u64)).val == U64_MAX, "sat u64 MAX*2");
+    assert.isTrue(Saturating.new!(u64)(1u64 << 32u64).mul(Saturating.new!(u64)(1u64 << 32u64)).val == U64_MAX, "sat u64 2^32*2^32");
 }
 
 @test
 func testSaturatingI32AndU32() {
-    assert.isTrue(saturating!(i32)(100i32).add(saturating!(i32)(50i32)).val == 150i32, "sat i32 add");
-    assert.isTrue(saturating!(i32)(I32_MAX).add(saturating!(i32)(10i32)).val == I32_MAX, "sat i32 MAX+10");
-    assert.isTrue(saturating!(i32)(I32_MIN).add(saturating!(i32)(-10i32)).val == I32_MIN, "sat i32 MIN-10");
-    assert.isTrue(saturating!(i32)(10i32).sub(saturating!(i32)(25i32)).val == -15i32, "sat i32 sub");
-    assert.isTrue(saturating!(i32)(I32_MAX).sub(saturating!(i32)(-1i32)).val == I32_MAX, "sat i32 MAX-(-1)");
-    assert.isTrue(saturating!(i32)(I32_MIN).sub(saturating!(i32)(1i32)).val == I32_MIN, "sat i32 MIN-1");
-    assert.isTrue(saturating!(i32)(1000i32).mul(saturating!(i32)(-20i32)).val == -20000i32, "sat i32 mul");
-    assert.isTrue(saturating!(i32)(I32_MIN).mul(saturating!(i32)(-1i32)).val == I32_MAX, "sat i32 MIN*-1");
-    assert.isTrue(saturating!(i32)(100000i32).mul(saturating!(i32)(-100000i32)).val == I32_MIN, "sat i32 neg overflow");
+    assert.isTrue(Saturating.new!(i32)(100i32).add(Saturating.new!(i32)(50i32)).val == 150i32, "sat i32 add");
+    assert.isTrue(Saturating.new!(i32)(I32_MAX).add(Saturating.new!(i32)(10i32)).val == I32_MAX, "sat i32 MAX+10");
+    assert.isTrue(Saturating.new!(i32)(I32_MIN).add(Saturating.new!(i32)(-10i32)).val == I32_MIN, "sat i32 MIN-10");
+    assert.isTrue(Saturating.new!(i32)(10i32).sub(Saturating.new!(i32)(25i32)).val == -15i32, "sat i32 sub");
+    assert.isTrue(Saturating.new!(i32)(I32_MAX).sub(Saturating.new!(i32)(-1i32)).val == I32_MAX, "sat i32 MAX-(-1)");
+    assert.isTrue(Saturating.new!(i32)(I32_MIN).sub(Saturating.new!(i32)(1i32)).val == I32_MIN, "sat i32 MIN-1");
+    assert.isTrue(Saturating.new!(i32)(1000i32).mul(Saturating.new!(i32)(-20i32)).val == -20000i32, "sat i32 mul");
+    assert.isTrue(Saturating.new!(i32)(I32_MIN).mul(Saturating.new!(i32)(-1i32)).val == I32_MAX, "sat i32 MIN*-1");
+    assert.isTrue(Saturating.new!(i32)(100000i32).mul(Saturating.new!(i32)(-100000i32)).val == I32_MIN, "sat i32 neg overflow");
 
-    assert.isTrue(saturating!(u32)(10u32).add(saturating!(u32)(20u32)).val == 30u32, "sat u32 add");
-    assert.isTrue(saturating!(u32)(U32_MAX).add(saturating!(u32)(1u32)).val == U32_MAX, "sat u32 MAX+1");
-    assert.isTrue(saturating!(u32)(10u32).sub(saturating!(u32)(3u32)).val == 7u32, "sat u32 sub");
-    assert.isTrue(saturating!(u32)(3u32).sub(saturating!(u32)(10u32)).val == 0u32, "sat u32 underflow");
-    assert.isTrue(saturating!(u32)(100u32).mul(saturating!(u32)(200u32)).val == 20000u32, "sat u32 mul");
-    assert.isTrue(saturating!(u32)(0x10000u32).mul(saturating!(u32)(0x10000u32)).val == U32_MAX, "sat u32 overflow");
+    assert.isTrue(Saturating.new!(u32)(10u32).add(Saturating.new!(u32)(20u32)).val == 30u32, "sat u32 add");
+    assert.isTrue(Saturating.new!(u32)(U32_MAX).add(Saturating.new!(u32)(1u32)).val == U32_MAX, "sat u32 MAX+1");
+    assert.isTrue(Saturating.new!(u32)(10u32).sub(Saturating.new!(u32)(3u32)).val == 7u32, "sat u32 sub");
+    assert.isTrue(Saturating.new!(u32)(3u32).sub(Saturating.new!(u32)(10u32)).val == 0u32, "sat u32 underflow");
+    assert.isTrue(Saturating.new!(u32)(100u32).mul(Saturating.new!(u32)(200u32)).val == 20000u32, "sat u32 mul");
+    assert.isTrue(Saturating.new!(u32)(0x10000u32).mul(Saturating.new!(u32)(0x10000u32)).val == U32_MAX, "sat u32 overflow");
 }

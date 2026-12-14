@@ -1,0 +1,8 @@
+// EXPECT_ERROR: exported C function cannot be type-qualified
+struct Foo { x: i32 }
+
+export "C" func Foo.make() -> i32 {
+    return 1;
+}
+
+func main() {}

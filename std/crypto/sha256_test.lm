@@ -76,14 +76,14 @@ func test_sha256_streaming_equals_oneshot() {
     let expected = hash(data);
 
     // 1-byte chunks
-    var st1 = sha256New();
+    var st1 = Sha256.new();
     for i in 0usize..data.len() {
         st1.write(data[i..(i + 1usize)]);
     }
     assert.eqBytes(st1.finish(), expected, "1-byte streaming matches one-shot");
 
     // Odd prime chunk size (13 bytes) with interleaved empty writes
-    var st13 = sha256New();
+    var st13 = Sha256.new();
     let empty: [0]u8 = [];
     var pos: usize = 0usize;
     while pos < data.len() {
@@ -96,7 +96,7 @@ func test_sha256_streaming_equals_oneshot() {
     assert.eqBytes(st13.finish(), expected, "13-byte streaming with empty writes matches one-shot");
 
     // 70-byte chunks (crossing 64-byte block boundaries with non-empty internal buffer)
-    var st70 = sha256New();
+    var st70 = Sha256.new();
     pos = 0usize;
     while pos < data.len() {
         var end = pos + 70usize;
@@ -107,7 +107,7 @@ func test_sha256_streaming_equals_oneshot() {
     assert.eqBytes(st70.finish(), expected, "70-byte streaming matches one-shot");
 
     // Streaming empty input directly
-    var st0 = sha256New();
+    var st0 = Sha256.new();
     assert.eqStr(
         hex.encode(st0.finish()),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

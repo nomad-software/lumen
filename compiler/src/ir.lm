@@ -233,6 +233,10 @@ func mangleFnName(tc: in TypeCtx, ast: in AstStore, pool: inout StrPool,
         mangleIdentId(pool, mname, sb);
         sb.pushStr("__");
     }
+    if si.owner_type_sym >= 0 {
+        mangleIdentId(pool, tc.syms[cast!(usize)(si.owner_type_sym)].name_id, sb);
+        sb.pushStr("__");
+    }
     let sname = strClone(pool, si.name_id);
     sb.pushStr(sname);
     let suf = fmt.sprintf("_%d", si.id + 1);
@@ -402,7 +406,19 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         }
         return;
     }
-    if e.kind == EXPR_ARRAY_REPEAT || e.kind == EXPR_UNARY || e.kind == EXPR_FIELD ||
+    if e.kind == EXPR_FIELD {
+        if e.resolved_sym >= 0 {
+            let si = tc.syms[cast!(usize)(e.resolved_sym)];
+            if si.kind == SYM_FUNC && si.type_params.count == 0 {
+                let emp = List.new!(TypeId)();
+                let _ = irFindOrAddFunc(prog, s, tc, ast, pool, e.resolved_sym, emp);
+            }
+            return;
+        }
+        scanExpr(prog, s, tc, ast, pool, fn_id, e.a);
+        return;
+    }
+    if e.kind == EXPR_ARRAY_REPEAT || e.kind == EXPR_UNARY ||
        e.kind == EXPR_UNSAFE || e.kind == EXPR_TRY {
         scanExpr(prog, s, tc, ast, pool, fn_id, e.a);
         return;

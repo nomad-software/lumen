@@ -14,13 +14,13 @@ func addToAtomic(counter: in Atomic!(i64), idx: usize) {
 
 @test
 func testRwLockWaitGroupOnceBarrierSemPool() {
-    let rw = sync.rwLockNew!(i64)(10i64);
-    let wg = sync.waitGroupNew();
-    let once = sync.onceNew();
+    let rw = sync.RwLock.new!(i64)(10i64);
+    let wg = sync.WaitGroup.new();
+    let once = sync.Once.new();
     let init_runs = Atomic.new!(i64)(0i64);
-    let bar = sync.barrierNew(2usize);
+    let bar = sync.Barrier.new(2usize);
     let leaders = Atomic.new!(i64)(0i64);
-    let sem = sync.semaphoreNew(1usize);
+    let sem = sync.Semaphore.new(1usize);
     let active = Atomic.new!(i64)(0i64);
     let max_active = Atomic.new!(i64)(0i64);
 
@@ -61,7 +61,7 @@ func testRwLockWaitGroupOnceBarrierSemPool() {
     assert.isFalse(sem.tryAcquire(), "sem empty");
     sem.release();
 
-    let pool = sync.reusePoolNew!(String)(4usize);
+    let pool = sync.ReusePool.new!(String)(4usize);
     pool.put(String.from("buf1"));
     pool.put(String.from("buf2"));
     assert.eqUsize(pool.len(), 2usize, "pool len");
@@ -71,18 +71,18 @@ func testRwLockWaitGroupOnceBarrierSemPool() {
 
 @test
 func testContextCancelAndDeadline() {
-    let bg = context.background();
+    let bg = context.Context.background();
     assert.isFalse(bg.isCancelled(), "bg not cancelled");
     assert.isTrue(bg.remaining().isNone(), "bg no deadline");
 
-    let (ctx, guard_init) = context.withCancel();
+    let (ctx, guard_init) = context.Context.withCancel();
     var guard = guard_init;
     assert.isFalse(ctx.isCancelled(), "active before cancel");
     guard.cancel();
     assert.isTrue(ctx.isCancelled(), "cancelled after cancel");
     assert.isTrue(ctx.reason().isSome(), "reason present");
 
-    let (tctx, tguard) = context.withTimeout(time.ms(0u64));
+    let (tctx, tguard) = context.Context.withTimeout(time.Duration.ms(0u64));
     assert.isTrue(tctx.isCancelled(), "zero timeout immediately expired");
     let _ = tguard;
 }

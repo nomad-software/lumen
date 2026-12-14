@@ -102,27 +102,27 @@ func copyBytes(bs: in [u8]) -> List!(u8) {
 }
 
 // Constructs an unmasked final `Opcode.Text` frame containing UTF-8 string `s`.
-pub func textFrame(s: in str) -> Frame {
+pub func Frame.text(s: in str) -> Frame {
     return Frame { fin: true, opcode: Opcode.Text, masked: false, mask_key: [0u8; 4], payload: copyBytes(s.bytes()) };
 }
 
 // Constructs an unmasked final `Opcode.Binary` frame containing `data`.
-pub func binaryFrame(data: in [u8]) -> Frame {
+pub func Frame.binary(data: in [u8]) -> Frame {
     return Frame { fin: true, opcode: Opcode.Binary, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
 }
 
 // Constructs an unmasked final `Opcode.Ping` control frame carrying `data`.
-pub func pingFrame(data: in [u8]) -> Frame {
+pub func Frame.ping(data: in [u8]) -> Frame {
     return Frame { fin: true, opcode: Opcode.Ping, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
 }
 
 // Constructs an unmasked final `Opcode.Pong` control frame carrying `data`.
-pub func pongFrame(data: in [u8]) -> Frame {
+pub func Frame.pong(data: in [u8]) -> Frame {
     return Frame { fin: true, opcode: Opcode.Pong, masked: false, mask_key: [0u8; 4], payload: copyBytes(data) };
 }
 
 // Constructs an unmasked final `Opcode.Close` control frame with big-endian status `code`.
-pub func closeFrame(code: u16) -> Frame {
+pub func Frame.close(code: u16) -> Frame {
     var p = List.withCap!(u8)(2usize);
     p.push(cast!(u8)(code >> 8u16));
     p.push(cast!(u8)(code & 0xFFu16));

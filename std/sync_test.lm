@@ -28,7 +28,7 @@ struct Pair {
 
 @test
 func test_rwlock_basic_and_move_type() {
-    let rw_num = rwLockNew!(i64)(10i64);
+    let rw_num = RwLock.new!(i64)(10i64);
     var seen: i64 = 0i64;
     rw_num.read(func(v: in i64) { seen = v; });
     assert.eqI64(seen, 10i64, "initial read");
@@ -38,7 +38,7 @@ func test_rwlock_basic_and_move_type() {
     assert.eqI64(seen, 32i64, "read after write");
 
     // Move type (String) protected by RwLock
-    let rw_str = rwLockNew!(String)(String.from("hello"));
+    let rw_str = RwLock.new!(String)(String.from("hello"));
     var copy = String.new();
     rw_str.read(func(s: in String) { copy = s.clone(); });
     assert.eqStr(copy, "hello", "initial string read");
@@ -51,8 +51,8 @@ func test_rwlock_basic_and_move_type() {
 @test
 func test_rwlock_concurrent_readers_overlap() {
     // Two readers synchronizing on a Barrier INSIDE read() proves concurrent shared read access.
-    let rw = rwLockNew!(i64)(99i64);
-    let bar = barrierNew(2usize);
+    let rw = RwLock.new!(i64)(99i64);
+    let bar = Barrier.new(2usize);
     let ok_reads = Atomic.new!(i64)(0i64);
 
     scope {
@@ -74,7 +74,7 @@ func test_rwlock_concurrent_readers_overlap() {
 
 @test
 func test_rwlock_concurrent_readers_and_writers_consistency() {
-    let rw = rwLockNew!(Pair)(Pair { a: 0i64, b: 0i64 });
+    let rw = RwLock.new!(Pair)(Pair { a: 0i64, b: 0i64 });
     let mismatches = Atomic.new!(i64)(0i64);
     let reads_done = Atomic.new!(i64)(0i64);
 
@@ -128,7 +128,7 @@ func test_rwlock_concurrent_readers_and_writers_consistency() {
 
 @test
 func test_waitgroup_zero_multi_task_and_reuse() {
-    let wg = waitGroupNew();
+    let wg = WaitGroup.new();
     // Waiting when count is already 0 returns immediately
     wg.wait();
     wg.add(0i64);
@@ -176,17 +176,17 @@ func test_waitgroup_zero_multi_task_and_reuse() {
 @test
 func test_waitgroup_negative_panics() {
     assert.panics(func() {
-        let wg = waitGroupNew();
+        let wg = WaitGroup.new();
         wg.done();
     }, "done() on zero WaitGroup panics");
 
     assert.panics(func() {
-        let wg = waitGroupNew();
+        let wg = WaitGroup.new();
         wg.add(-1i64);
     }, "add(-1) on zero WaitGroup panics");
 
     assert.panics(func() {
-        let wg = waitGroupNew();
+        let wg = WaitGroup.new();
         wg.add(1i64);
         wg.done();
         wg.done();
@@ -196,7 +196,7 @@ func test_waitgroup_negative_panics() {
 @test
 func test_once_sequential_and_concurrent() {
     // Sequential calls including fast path
-    let o1 = onceNew();
+    let o1 = Once.new();
     let seq_runs = Atomic.new!(i64)(0i64);
     o1.callOnce(func() { let _ = seq_runs.fetchAdd(1i64); });
     o1.callOnce(func() { let _ = seq_runs.fetchAdd(10i64); });
@@ -204,7 +204,7 @@ func test_once_sequential_and_concurrent() {
     assert.eqI64(seq_runs.load(), 1i64, "sequential callOnce runs only first closure");
 
     // Concurrent calls: every caller must observe initialization complete when callOnce returns
-    let o2 = onceNew();
+    let o2 = Once.new();
     let runs = Atomic.new!(i64)(0i64);
     let ready_val = Atomic.new!(i64)(0i64);
     let all_saw_ready = Atomic.new!(i64)(0i64);
@@ -246,17 +246,17 @@ func test_once_sequential_and_concurrent() {
 @test
 func test_barrier_zero_one_and_reuse_across_phases() {
     // n == 0 clamps to 1
-    let b0 = barrierNew(0usize);
+    let b0 = Barrier.new(0usize);
     assert.isTrue(b0.wait(), "barrier(0) clamps to 1 and elects leader");
     assert.isTrue(b0.wait(), "barrier(0) reusable");
 
     // n == 1
-    let b1 = barrierNew(1usize);
+    let b1 = Barrier.new(1usize);
     assert.isTrue(b1.wait(), "barrier(1) elects leader");
     assert.isTrue(b1.wait(), "barrier(1) reusable");
 
     // 3 tasks synchronizing across 4 reusable phases
-    let bar = barrierNew(3usize);
+    let bar = Barrier.new(3usize);
     let p0 = Atomic.new!(i64)(0i64);
     let p1 = Atomic.new!(i64)(0i64);
     let p2 = Atomic.new!(i64)(0i64);
@@ -331,7 +331,7 @@ func test_barrier_zero_one_and_reuse_across_phases() {
 @test
 func test_semaphore_basic_and_zero_permits() {
     // Zero-permit semaphore
-    let s0 = semaphoreNew(0usize);
+    let s0 = Semaphore.new(0usize);
     assert.isFalse(s0.tryAcquire(), "zero permits tryAcquire fails");
     s0.release();
     assert.isTrue(s0.tryAcquire(), "tryAcquire succeeds after release");
@@ -351,7 +351,7 @@ func test_semaphore_basic_and_zero_permits() {
     assert.eqI64(done_flag.load(), 1i64, "blocked acquire unblocked by release");
 
     // Multi-permit tryAcquire / release
-    let s2 = semaphoreNew(2usize);
+    let s2 = Semaphore.new(2usize);
     assert.isTrue(s2.tryAcquire(), "1st permit");
     assert.isTrue(s2.tryAcquire(), "2nd permit");
     assert.isFalse(s2.tryAcquire(), "exhausted");
@@ -365,7 +365,7 @@ func test_semaphore_basic_and_zero_permits() {
 
 @test
 func test_semaphore_concurrency_limit_enforcement() {
-    let sem = semaphoreNew(2usize);
+    let sem = Semaphore.new(2usize);
     let active = Atomic.new!(i64)(0i64);
     let violations = Atomic.new!(i64)(0i64);
     let total_ops = Atomic.new!(i64)(0i64);
@@ -424,7 +424,7 @@ func test_semaphore_concurrency_limit_enforcement() {
 @test
 func test_reuse_pool_bounded_unbounded_and_concurrent() {
     // Bounded pool (max_cap = 2)
-    let bounded = reusePoolNew!(String)(2usize);
+    let bounded = ReusePool.new!(String)(2usize);
     assert.eqUsize(bounded.len(), 0usize, "empty bounded pool len");
     assert.isNone!(String)(bounded.get(), "get on empty pool returns None");
 
@@ -443,7 +443,7 @@ func test_reuse_pool_bounded_unbounded_and_concurrent() {
     assert.isNone!(String)(bounded.get(), "empty again returns None");
 
     // Unbounded pool (max_cap == 0)
-    let unbounded = reusePoolNew!(i64)(0usize);
+    let unbounded = ReusePool.new!(i64)(0usize);
     for i in 0i64..10i64 {
         unbounded.put(i);
     }
@@ -457,7 +457,7 @@ func test_reuse_pool_bounded_unbounded_and_concurrent() {
     assert.isNone!(i64)(unbounded.get(), "unbounded empty");
 
     // Concurrent put/get across tasks
-    let cpool = reusePoolNew!(i64)(16usize);
+    let cpool = ReusePool.new!(i64)(16usize);
     let popped_sum = Atomic.new!(i64)(0i64);
     let popped_cnt = Atomic.new!(i64)(0i64);
 

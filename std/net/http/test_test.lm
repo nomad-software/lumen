@@ -1,7 +1,7 @@
 // Exhaustive unit tests for std.net.http.test.
 
 import std.net.http;
-import std.net.http.{get, param, post, routerNew, setHeader, setStatus, writeBytes, writeStr};
+import std.net.http.{get, param, post, setHeader, setStatus, writeBytes, writeStr};
 import std.testing.assert;
 
 func greetHandler(req: in Request, w: inout ResponseWriter) {
@@ -20,7 +20,7 @@ func submitHandler(req: in Request, w: inout ResponseWriter) {
 
 @test
 func testRecorderDispatchAndHelpers() {
-    var router = routerNew();
+    var router = Router.new();
     router.get("/greet/:name", greetHandler);
     router.post("/submit", submitHandler);
 

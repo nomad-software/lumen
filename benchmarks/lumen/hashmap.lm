@@ -10,8 +10,8 @@ import std.time.{asNs, elapsed};
 
 func main() {
     let n: i64 = 200000i64;
-    let t0 = time.now();
-    var m = collections.mapNew!(i64, i64)();
+    let t0 = time.Instant.now();
+    var m = collections.Map.new!(i64, i64)();
     for i in 0i64..n {
         let k = (i *% 2654435761i64) ^ (i >> 7i64);
         let _ = m.insert(k, i);

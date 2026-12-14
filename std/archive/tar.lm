@@ -153,7 +153,7 @@ pub struct Writer {
 }
 
 // Creates an empty TAR archive writer.
-pub func writerNew() -> Writer {
+pub func Writer.new() -> Writer {
     return Writer { buf: List.new!(u8)() };
 }
 
@@ -216,7 +216,7 @@ func cloneBytes(bs: in [u8]) -> List!(u8) {
 }
 
 // Creates a TAR `Reader` over a copy of `bs`.
-pub func fromBytes(bs: in [u8]) -> Reader {
+pub func Reader.fromBytes(bs: in [u8]) -> Reader {
     return Reader { data: cloneBytes(bs), pos: 0usize };
 }
 

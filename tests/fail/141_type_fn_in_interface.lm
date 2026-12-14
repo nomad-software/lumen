@@ -1,0 +1,8 @@
+// EXPECT_ERROR: type-qualified function is not allowed here
+struct Foo { x: i32 }
+
+interface Maker {
+    func Foo.new() -> Foo;
+}
+
+func main() {}

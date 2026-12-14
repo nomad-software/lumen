@@ -50,7 +50,7 @@ pub struct Fnv1a64 {
 }
 
 // Creates a new `Fnv1a64` initialized with the standard 64-bit FNV offset basis (`0xCBF29CE484222325`).
-pub func fnv1a64New() -> Fnv1a64 {
+pub func Fnv1a64.new() -> Fnv1a64 {
     return Fnv1a64 { state: 0xCBF29CE484222325u64 };
 }
 
@@ -107,7 +107,7 @@ pub struct XxHash64 {
 }
 
 // Creates a new `XxHash64` hasher initialized with `seed`.
-pub func xxHash64New(seed: u64) -> XxHash64 {
+pub func XxHash64.new(seed: u64) -> XxHash64 {
     return XxHash64 {
         seed: seed,
         total_len: 0u64,
@@ -223,7 +223,7 @@ func sipRound(v0: inout u64, v1: inout u64, v2: inout u64, v3: inout u64) {
 }
 
 // Creates a new `SipHash13` hasher keyed by the 128-bit key `(k0, k1)`.
-pub func sipHash13New(k0: u64, k1: u64) -> SipHash13 {
+pub func SipHash13.new(k0: u64, k1: u64) -> SipHash13 {
     return SipHash13 {
         k0: k0,
         k1: k1,
@@ -307,12 +307,12 @@ pub struct Crc32 {
 }
 
 // Creates a new `Crc32` using the standard IEEE 802.3 reflected polynomial (`0xEDB88320`).
-pub func crc32Ieee() -> Crc32 {
+pub func Crc32.ieee() -> Crc32 {
     return Crc32 { poly: 0xEDB88320u32, state: 0xFFFFFFFFu32 };
 }
 
 // Creates a new `Crc32` using the Castagnoli (CRC-32C) reflected polynomial (`0x82F63B78`).
-pub func crc32Castagnoli() -> Crc32 {
+pub func Crc32.castagnoli() -> Crc32 {
     return Crc32 { poly: 0x82F63B78u32, state: 0xFFFFFFFFu32 };
 }
 
@@ -349,7 +349,7 @@ pub struct Crc64 {
 }
 
 // Creates a new `Crc64` checksum initialized to `0xFFFFFFFFFFFFFFFF`.
-pub func crc64New() -> Crc64 {
+pub func Crc64.new() -> Crc64 {
     return Crc64 { state: 0xFFFFFFFFFFFFFFFFu64 };
 }
 
@@ -390,7 +390,7 @@ pub struct Adler32 {
 }
 
 // Creates a new `Adler32` checksum initialized with `(a = 1, b = 0)`.
-pub func adler32New() -> Adler32 {
+pub func Adler32.new() -> Adler32 {
     return Adler32 { a: 1u32, b: 0u32 };
 }
 

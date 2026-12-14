@@ -51,7 +51,7 @@ func test_rfc6455_accept_key_and_handshake() {
 @test
 func test_rfc6455_unmasked_and_masked_text_vectors() {
     // RFC 6455 Section 5.7: single-frame unmasked text message "Hello"
-    let f = textFrame("Hello");
+    let f = Frame.text("Hello");
     assert.isTrue(f.fin, "fin true");
     assert.isFalse(f.masked, "unmasked");
     assert.eqI64(opCodeId(f.opcode), 1i64, "Text opcode");
@@ -93,7 +93,7 @@ func test_rfc6455_unmasked_and_masked_text_vectors() {
 func test_control_and_fragmented_frames() {
     // Binary frame (including empty payload)
     let empty_bin: [0]u8 = [];
-    let bf0 = binaryFrame(empty_bin);
+    let bf0 = Frame.binary(empty_bin);
     let bw0 = encodeFrame(bf0);
     assert.eqUsize(bw0.len(), 2usize, "empty binary frame is 2 bytes");
     let (bd0, bc0) = assert.isOk(decodeFrame(bw0), "decode empty binary");
@@ -103,18 +103,18 @@ func test_control_and_fragmented_frames() {
 
     // Ping & Pong frames
     let ping_data: [4]u8 = [1u8, 2u8, 3u8, 4u8];
-    let pwire = encodeFrame(pingFrame(ping_data));
+    let pwire = encodeFrame(Frame.ping(ping_data));
     let (pdec, _) = assert.isOk(decodeFrame(pwire), "decode ping");
     assert.eqI64(opCodeId(pdec.opcode), 9i64, "Ping opcode");
     assert.eqBytes(pdec.payload, ping_data, "ping payload");
 
-    let pong_wire = encodeFrame(pongFrame(ping_data));
+    let pong_wire = encodeFrame(Frame.pong(ping_data));
     let (pong_dec, _) = assert.isOk(decodeFrame(pong_wire), "decode pong");
     assert.eqI64(opCodeId(pong_dec.opcode), 10i64, "Pong opcode");
     assert.eqBytes(pong_dec.payload, ping_data, "pong payload");
 
     // Close frame with status code 1000 (0x03E8)
-    let cf = closeFrame(1000u16);
+    let cf = Frame.close(1000u16);
     let cwire = encodeFrame(cf);
     let (cdec, _) = assert.isOk(decodeFrame(cwire), "decode close");
     assert.eqI64(opCodeId(cdec.opcode), 8i64, "Close opcode");
@@ -147,7 +147,7 @@ func test_extended_payload_lengths_126_and_127() {
     // Boundary 125 bytes -> 7-bit length (header = 2 bytes)
     var b125 = List.withCap!(u8)(125usize);
     for i in 0usize..125usize { b125.push(cast!(u8)(i % 251usize)); }
-    let w125 = encodeFrame(binaryFrame(b125));
+    let w125 = encodeFrame(Frame.binary(b125));
     assert.eqUsize(w125.len(), 127usize, "125-byte payload uses 2-byte header");
     assert.eqI64(cast!(i64)(w125[1usize]), 125i64, "len7 == 125");
     let (d125, c125) = assert.isOk(decodeFrame(w125), "decode 125-byte frame");
@@ -157,7 +157,7 @@ func test_extended_payload_lengths_126_and_127() {
     // 16-bit extended length (126 bytes -> header = 4 bytes)
     var b126 = List.withCap!(u8)(126usize);
     for i in 0usize..126usize { b126.push(cast!(u8)((i * 7usize) & 0xFFusize)); }
-    let w126 = encodeFrame(binaryFrame(b126));
+    let w126 = encodeFrame(Frame.binary(b126));
     assert.eqUsize(w126.len(), 130usize, "126-byte payload uses 4-byte header");
     assert.eqI64(cast!(i64)(w126[1usize]), 126i64, "len7 == 126");
     let (d126, c126) = assert.isOk(decodeFrame(w126), "decode 126-byte frame");
@@ -187,7 +187,7 @@ func test_extended_payload_lengths_126_and_127() {
     // 64-bit extended length (65536 bytes -> header = 10 bytes)
     var b65536 = List.withCap!(u8)(65536usize);
     for i in 0usize..65536usize { b65536.push(cast!(u8)((i * 3usize + 1usize) & 0xFFusize)); }
-    let w65536 = encodeFrame(binaryFrame(b65536));
+    let w65536 = encodeFrame(Frame.binary(b65536));
     assert.eqUsize(w65536.len(), 65546usize, "65536-byte payload uses 10-byte header");
     assert.eqI64(cast!(i64)(w65536[1usize]), 127i64, "len7 == 127");
     let (d65536, c65536) = assert.isOk(decodeFrame(w65536), "decode 65536-byte frame");

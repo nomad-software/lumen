@@ -9,7 +9,7 @@ pub func deriveSha256(password: in [u8], salt: in [u8], iterations: u32, dst: in
     var pos: usize = 0usize;
     var block_idx: u32 = 1u32;
     while pos < dst.len() {
-        var h = hmac.hmacSha256New(password);
+        var h = hmac.HmacSha256.new(password);
         hmac.write(h, salt);
         let idx_be: [4]u8 = [
             cast!(u8)((block_idx >> 24u32) & 0xFFu32),

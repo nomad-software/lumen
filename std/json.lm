@@ -50,7 +50,7 @@ func blankNode(k: u8) -> JsonNode {
 }
 
 // Creates an empty `JsonDoc` with `root_idx == 0`.
-pub func jsonDocNew() -> JsonDoc {
+pub func JsonDoc.new() -> JsonDoc {
     return JsonDoc { nodes: List.new!(JsonNode)(), root_idx: 0usize };
 }
 
@@ -514,7 +514,7 @@ pub func parse(src: in str) -> Result!(JsonDoc, String) {
         src: copyBytes(src.bytes()),
         pos: 0usize,
         depth: 0usize,
-        doc: jsonDocNew(),
+        doc: JsonDoc.new(),
     };
     let rid = parseValue(p)?;
     skipWs(p);

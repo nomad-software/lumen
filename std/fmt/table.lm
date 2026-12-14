@@ -9,7 +9,7 @@ pub struct TableWriter {
 }
 
 // Creates a new empty `TableWriter`.
-pub func tableWriterNew() -> TableWriter {
+pub func TableWriter.new() -> TableWriter {
     return TableWriter { rows: List.new!(List!(String))() };
 }
 

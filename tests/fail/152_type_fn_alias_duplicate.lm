@@ -1,0 +1,7 @@
+// EXPECT_ERROR: duplicate type-qualified function
+type Meters = f64;
+
+func Meters.zero() -> Meters { return 0.0; }
+func Meters.zero() -> Meters { return 1.0; }
+
+func main() {}

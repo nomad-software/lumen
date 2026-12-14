@@ -105,7 +105,7 @@ func test_blake3_streaming_and_non_mutating_finish() {
     let expected = hash(data);
 
     // Feed in 37-byte chunks with interleaved empty writes
-    var st = blake3New();
+    var st = Blake3.new();
     let empty: [0]u8 = [];
     var pos: usize = 0usize;
     while pos < data.len() {
@@ -123,7 +123,7 @@ func test_blake3_streaming_and_non_mutating_finish() {
     assert.eqBytes(d1, d2, "finish is idempotent / non-mutating");
 
     // Incremental prefix hashing: write more after finish()
-    var inc = blake3New();
+    var inc = Blake3.new();
     inc.write("ab".bytes());
     let h_ab = inc.finish();
     assert.eqBytes(h_ab, hash("ab".bytes()), "prefix 'ab' digest");
@@ -134,7 +134,7 @@ func test_blake3_streaming_and_non_mutating_finish() {
 
 @test
 func test_blake3_xof_output() {
-    var st_abc = blake3New();
+    var st_abc = Blake3.new();
     st_abc.write("abc".bytes());
 
     // 100-byte XOF output (>1 64-byte root block)
@@ -151,7 +151,7 @@ func test_blake3_xof_output() {
     assert.eqBytes(xof100[0usize..32usize], d32, "XOF prefix matches 32-byte digest");
 
     // Empty input 131-byte XOF (>2 blocks)
-    let st_empty = blake3New();
+    let st_empty = Blake3.new();
     var xof131: [131]u8 = [0u8; 131];
     st_empty.finishXof(xof131);
     assert.eqStr(

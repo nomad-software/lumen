@@ -21,8 +21,8 @@ enum MathError {
 func describeError(err: in MathError) -> String {
     return match err {
         MathError.DivisionByZero => String.from("division by zero"),
-        MathError.NegativeInput(v) => errors.wrap("negative input", fmt.sprintf("%d", v)).message(),
-        MathError.ParseFailed(msg) => errors.wrap("parse error", msg).message(),
+        MathError.NegativeInput(v) => errors.ErrorContext.wrap("negative input", fmt.sprintf("%d", v)).message(),
+        MathError.ParseFailed(msg) => errors.ErrorContext.wrap("parse error", msg).message(),
     };
 }
 

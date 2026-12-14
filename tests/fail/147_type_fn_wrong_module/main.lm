@@ -1,0 +1,8 @@
+// EXPECT_ERROR: same module
+import other.{Other};
+
+func Other.new() -> Other {
+    return Other { x: 0 };
+}
+
+func main() {}

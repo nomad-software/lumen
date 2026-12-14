@@ -27,25 +27,25 @@ func testIsLeapYear() {
 @test
 func testUnixEpochPositiveNegativeAndRoundTrip() {
     // Unix epoch
-    let epoch = fromUnixSecs(0i64);
+    let epoch = DateTime.fromUnixSecs(0i64);
     assertDt(epoch, 1970, 1u8, 1u8, 0u8, 0u8, 0u8, "epoch");
     assert.eqI64(epoch.toUnixSecs(), 0i64, "epoch toUnixSecs");
 
     // Pre-1970 negative timestamps
-    let minus1 = fromUnixSecs(-1i64);
+    let minus1 = DateTime.fromUnixSecs(-1i64);
     assertDt(minus1, 1969, 12u8, 31u8, 23u8, 59u8, 59u8, "-1s");
     assert.eqI64(minus1.toUnixSecs(), -1i64, "-1s round-trip");
 
-    let minus_half_day = fromUnixSecs(-43200i64);
+    let minus_half_day = DateTime.fromUnixSecs(-43200i64);
     assertDt(minus_half_day, 1969, 12u8, 31u8, 12u8, 0u8, 0u8, "-43200s");
     assert.eqI64(minus_half_day.toUnixSecs(), -43200i64, "-43200s round-trip");
 
-    let minus_day = fromUnixSecs(-86400i64);
+    let minus_day = DateTime.fromUnixSecs(-86400i64);
     assertDt(minus_day, 1969, 12u8, 31u8, 0u8, 0u8, 0u8, "-86400s");
     assert.eqI64(minus_day.toUnixSecs(), -86400i64, "-86400s round-trip");
 
     // 1900-01-01T00:00:00Z = -2208988800
-    let y1900 = fromUnixSecs(-2208988800i64);
+    let y1900 = DateTime.fromUnixSecs(-2208988800i64);
     assertDt(y1900, 1900, 1u8, 1u8, 0u8, 0u8, 0u8, "1900-01-01");
     assert.eqI64(y1900.toUnixSecs(), -2208988800i64, "1900 round-trip");
 
@@ -53,20 +53,20 @@ func testUnixEpochPositiveNegativeAndRoundTrip() {
     let leap2000 = DateTime { year: 2000, month: 2u8, day: 29u8, hour: 12u8, minute: 34u8, second: 56u8 };
     let ts2000 = leap2000.toUnixSecs();
     assert.eqI64(ts2000, 951827696i64, "2000-02-29T12:34:56Z unix");
-    assertDt(fromUnixSecs(ts2000), 2000, 2u8, 29u8, 12u8, 34u8, 56u8, "2000-02-29 round-trip");
+    assertDt(DateTime.fromUnixSecs(ts2000), 2000, 2u8, 29u8, 12u8, 34u8, 56u8, "2000-02-29 round-trip");
 
     // 2024-02-29T23:59:59Z
     let leap2024 = DateTime { year: 2024, month: 2u8, day: 29u8, hour: 23u8, minute: 59u8, second: 59u8 };
     let ts2024 = leap2024.toUnixSecs();
-    assertDt(fromUnixSecs(ts2024), 2024, 2u8, 29u8, 23u8, 59u8, 59u8, "2024-02-29 round-trip");
+    assertDt(DateTime.fromUnixSecs(ts2024), 2024, 2u8, 29u8, 23u8, 59u8, 59u8, "2024-02-29 round-trip");
 
     // Y2038 boundary (2^31 - 1 = 2147483647 -> 2038-01-19T03:14:07Z)
-    let y2038 = fromUnixSecs(2147483647i64);
+    let y2038 = DateTime.fromUnixSecs(2147483647i64);
     assertDt(y2038, 2038, 1u8, 19u8, 3u8, 14u8, 7u8, "Y2038");
     assert.eqI64(y2038.toUnixSecs(), 2147483647i64, "Y2038 round-trip");
 
     // nowUtc sanity check
-    let cur = nowUtc();
+    let cur = DateTime.nowUtc();
     assert.ge(cast!(i64)(cur.year), 2020i64, "nowUtc year >= 2020");
     assert.inRange(cast!(i64)(cur.month), 1i64, 12i64, "nowUtc month");
     assert.inRange(cast!(i64)(cur.day), 1i64, 31i64, "nowUtc day");
@@ -78,11 +78,11 @@ func testUnixEpochPositiveNegativeAndRoundTrip() {
 @test
 func testWeekdayAndDayOfYear() {
     // 1970-01-01 was Thursday (4)
-    assert.eqI64(cast!(i64)(fromUnixSecs(0i64).weekday()), 4i64, "1970-01-01 Thu");
+    assert.eqI64(cast!(i64)(DateTime.fromUnixSecs(0i64).weekday()), 4i64, "1970-01-01 Thu");
     // 1969-12-31 was Wednesday (3) at both 00:00:00 and 12:00:00
-    assert.eqI64(cast!(i64)(fromUnixSecs(-86400i64).weekday()), 3i64, "1969-12-31 00:00 Wed");
-    assert.eqI64(cast!(i64)(fromUnixSecs(-43200i64).weekday()), 3i64, "1969-12-31 12:00 Wed");
-    assert.eqI64(cast!(i64)(fromUnixSecs(-1i64).weekday()), 3i64, "1969-12-31 23:59:59 Wed");
+    assert.eqI64(cast!(i64)(DateTime.fromUnixSecs(-86400i64).weekday()), 3i64, "1969-12-31 00:00 Wed");
+    assert.eqI64(cast!(i64)(DateTime.fromUnixSecs(-43200i64).weekday()), 3i64, "1969-12-31 12:00 Wed");
+    assert.eqI64(cast!(i64)(DateTime.fromUnixSecs(-1i64).weekday()), 3i64, "1969-12-31 23:59:59 Wed");
     // 1969-12-28 was Sunday (0), 1969-12-27 was Saturday (6)
     let sun69 = DateTime { year: 1969, month: 12u8, day: 28u8, hour: 15u8, minute: 0u8, second: 0u8 };
     let sat69 = DateTime { year: 1969, month: 12u8, day: 27u8, hour: 18u8, minute: 30u8, second: 0u8 };
@@ -125,41 +125,41 @@ func testFormattingFunctions() {
 @test
 func testParseRfc3339ValidAndInvalid() {
     // Basic UTC Z and lowercase t/z
-    let p1 = assert.isOk(parseRfc3339("2026-07-04T15:30:45Z"), "basic Z");
+    let p1 = assert.isOk(DateTime.parseRfc3339("2026-07-04T15:30:45Z"), "basic Z");
     assertDt(p1, 2026, 7u8, 4u8, 15u8, 30u8, 45u8, "p1");
     assert.eqStr(p1.formatRfc3339(), "2026-07-04T15:30:45Z", "round-trip formatRfc3339");
 
-    let p2 = assert.isOk(parseRfc3339("2024-02-29t01:02:03.987654z"), "lowercase t/z + frac");
+    let p2 = assert.isOk(DateTime.parseRfc3339("2024-02-29t01:02:03.987654z"), "lowercase t/z + frac");
     assertDt(p2, 2024, 2u8, 29u8, 1u8, 2u8, 3u8, "p2");
 
     // Positive offset +05:30 shifts back to UTC
-    let p3 = assert.isOk(parseRfc3339("2026-01-01T02:00:00+05:30"), "positive offset");
+    let p3 = assert.isOk(DateTime.parseRfc3339("2026-01-01T02:00:00+05:30"), "positive offset");
     assertDt(p3, 2025, 12u8, 31u8, 20u8, 30u8, 0u8, "p3 UTC adjusted");
 
     // Negative offset -04:00 shifts forward to UTC
-    let p4 = assert.isOk(parseRfc3339("2025-12-31T22:15:00-04:00"), "negative offset");
+    let p4 = assert.isOk(DateTime.parseRfc3339("2025-12-31T22:15:00-04:00"), "negative offset");
     assertDt(p4, 2026, 1u8, 1u8, 2u8, 15u8, 0u8, "p4 UTC adjusted");
 
     // Leap second (60)
-    let p5 = assert.isOk(parseRfc3339("2016-12-31T23:59:60Z"), "leap second");
+    let p5 = assert.isOk(DateTime.parseRfc3339("2016-12-31T23:59:60Z"), "leap second");
     assertDt(p5, 2016, 12u8, 31u8, 23u8, 59u8, 60u8, "p5");
 
     // Invalid inputs
-    let _ = assert.isErr(parseRfc3339(""), "empty");
-    let _ = assert.isErr(parseRfc3339("2026-01-01"), "date only");
-    let _ = assert.isErr(parseRfc3339("2026/01/01T00:00:00Z"), "bad date sep");
-    let _ = assert.isErr(parseRfc3339("2026-01-01 00:00:00Z"), "space instead of T");
-    let _ = assert.isErr(parseRfc3339("2026-00-01T00:00:00Z"), "month 0");
-    let _ = assert.isErr(parseRfc3339("2026-13-01T00:00:00Z"), "month 13");
-    let _ = assert.isErr(parseRfc3339("2026-02-29T00:00:00Z"), "non-leap Feb 29");
-    let _ = assert.isErr(parseRfc3339("1900-02-29T00:00:00Z"), "1900 non-leap Feb 29");
-    let _ = assert.isErr(parseRfc3339("2026-04-31T00:00:00Z"), "April 31");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T24:00:00Z"), "hour 24");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:60:00Z"), "minute 60");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:61Z"), "second 61");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:00"), "missing tz");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:00.Z"), "empty fraction");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:00Zextra"), "trailing chars");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:00+25:00"), "offset hour > 23");
-    let _ = assert.isErr(parseRfc3339("2026-01-01T00:00:00-00:60"), "offset minute > 59");
+    let _ = assert.isErr(DateTime.parseRfc3339(""), "empty");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01"), "date only");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026/01/01T00:00:00Z"), "bad date sep");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01 00:00:00Z"), "space instead of T");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-00-01T00:00:00Z"), "month 0");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-13-01T00:00:00Z"), "month 13");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-02-29T00:00:00Z"), "non-leap Feb 29");
+    let _ = assert.isErr(DateTime.parseRfc3339("1900-02-29T00:00:00Z"), "1900 non-leap Feb 29");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-04-31T00:00:00Z"), "April 31");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T24:00:00Z"), "hour 24");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:60:00Z"), "minute 60");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:61Z"), "second 61");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00"), "missing tz");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00.Z"), "empty fraction");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00Zextra"), "trailing chars");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00+25:00"), "offset hour > 23");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00-00:60"), "offset minute > 59");
 }

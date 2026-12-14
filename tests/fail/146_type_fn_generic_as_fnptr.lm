@@ -1,0 +1,10 @@
+// EXPECT_ERROR: cannot use generic function as a function pointer value
+struct Boxed!(T) { v: T }
+
+func Boxed.new!(T)(v: own T) -> Boxed!(T) {
+    return Boxed!(T) { v: v };
+}
+
+func main() {
+    let _ = Boxed.new;
+}

@@ -135,7 +135,7 @@ pub struct Map!(K: Hash + Eq, V) {
 }
 
 // Creates an empty `Map` backed by allocator `a`.
-pub func mapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> Map!(K, V) {
+pub func Map.newIn!(K: Hash + Eq, V)(a: own Allocator) -> Map!(K, V) {
     return Map!(K, V) {
         raw: MapRaw!(K, V) {
             ctrl: unsafe(cast!(*inout u8)(0usize)),
@@ -151,8 +151,8 @@ pub func mapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> Map!(K, V) {
 }
 
 // Creates an empty `Map` using the global allocator.
-pub func mapNew!(K: Hash + Eq, V)() -> Map!(K, V) {
-    return mapNewIn!(K, V)(Allocator.global());
+pub func Map.new!(K: Hash + Eq, V)() -> Map!(K, V) {
+    return Map.newIn!(K, V)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -476,13 +476,13 @@ pub struct Set!(T: Hash + Eq) {
 }
 
 // Creates an empty `Set` backed by allocator `a`.
-pub func setNewIn!(T: Hash + Eq)(a: own Allocator) -> Set!(T) {
-    return Set!(T) { inner: mapNewIn!(T, u8)(a) };
+pub func Set.newIn!(T: Hash + Eq)(a: own Allocator) -> Set!(T) {
+    return Set!(T) { inner: Map.newIn!(T, u8)(a) };
 }
 
 // Creates an empty `Set` using the global allocator.
-pub func setNew!(T: Hash + Eq)() -> Set!(T) {
-    return setNewIn!(T)(Allocator.global());
+pub func Set.new!(T: Hash + Eq)() -> Set!(T) {
+    return Set.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -533,7 +533,7 @@ pub func unionWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)
 
 // Replaces `self` with the intersection of `self` and `other` (`self = self ∩ other`).
 pub func intersectWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)) {
-    var keep = setNewIn!(T)(self.allocator());
+    var keep = Set.newIn!(T)(self.allocator());
     self.inner.each(func(k: in T, _v: in u8) -> bool {
             if other.contains(k) { let _ = keep.insert(k.clone()); }
             return true;
@@ -544,7 +544,7 @@ pub func intersectWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set
 
 // Removes from `self` all elements that appear in `other` (`self = self \ other`).
 pub func diffWith!(T: Hash + Eq + Clone)(self: inout Set!(T), other: in Set!(T)) {
-    var keep = setNewIn!(T)(self.allocator());
+    var keep = Set.newIn!(T)(self.allocator());
     self.inner.each(func(k: in T, _v: in u8) -> bool {
             if !other.contains(k) { let _ = keep.insert(k.clone()); }
             return true;
@@ -576,7 +576,7 @@ pub struct Deque!(T) {
 }
 
 // Creates an empty `Deque` backed by allocator `a`.
-pub func dequeNewIn!(T)(a: own Allocator) -> Deque!(T) {
+pub func Deque.newIn!(T)(a: own Allocator) -> Deque!(T) {
     return Deque!(T) {
         buf: List.newIn!(Option!(T))(a.clone()),
         head: 0usize,
@@ -586,8 +586,8 @@ pub func dequeNewIn!(T)(a: own Allocator) -> Deque!(T) {
 }
 
 // Creates an empty `Deque` using the global allocator.
-pub func dequeNew!(T)() -> Deque!(T) {
-    return dequeNewIn!(T)(Allocator.global());
+pub func Deque.new!(T)() -> Deque!(T) {
+    return Deque.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -749,7 +749,7 @@ pub struct BinaryHeap!(T: Ord) {
 }
 
 // Creates an empty `BinaryHeap` backed by allocator `a`.
-pub func binaryHeapNewIn!(T: Ord)(a: own Allocator) -> BinaryHeap!(T) {
+pub func BinaryHeap.newIn!(T: Ord)(a: own Allocator) -> BinaryHeap!(T) {
     return BinaryHeap!(T) {
         data: List.newIn!(T)(a.clone()),
         alloc: a,
@@ -757,8 +757,8 @@ pub func binaryHeapNewIn!(T: Ord)(a: own Allocator) -> BinaryHeap!(T) {
 }
 
 // Creates an empty `BinaryHeap` using the global allocator.
-pub func binaryHeapNew!(T: Ord)() -> BinaryHeap!(T) {
-    return binaryHeapNewIn!(T)(Allocator.global());
+pub func BinaryHeap.new!(T: Ord)() -> BinaryHeap!(T) {
+    return BinaryHeap.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -853,13 +853,13 @@ pub struct BitSet {
 }
 
 // Creates an empty `BitSet` backed by allocator `a`.
-pub func bitSetNewIn(a: own Allocator) -> BitSet {
+pub func BitSet.newIn(a: own Allocator) -> BitSet {
     return BitSet { words: List.newIn!(u64)(a.clone()), alloc: a };
 }
 
 // Creates an empty `BitSet` using the global allocator.
-pub func bitSetNew() -> BitSet {
-    return bitSetNewIn(Allocator.global());
+pub func BitSet.new() -> BitSet {
+    return BitSet.newIn(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -971,7 +971,7 @@ pub struct BTreeMap!(K: Ord, V) {
 }
 
 // Creates an empty `BTreeMap` backed by allocator `a`.
-pub func btreeMapNewIn!(K: Ord, V)(a: own Allocator) -> BTreeMap!(K, V) {
+pub func BTreeMap.newIn!(K: Ord, V)(a: own Allocator) -> BTreeMap!(K, V) {
     return BTreeMap!(K, V) {
         entries: List.newIn!(OrdEntry!(K, V))(a.clone()),
         alloc: a,
@@ -979,8 +979,8 @@ pub func btreeMapNewIn!(K: Ord, V)(a: own Allocator) -> BTreeMap!(K, V) {
 }
 
 // Creates an empty `BTreeMap` using the global allocator.
-pub func btreeMapNew!(K: Ord, V)() -> BTreeMap!(K, V) {
-    return btreeMapNewIn!(K, V)(Allocator.global());
+pub func BTreeMap.new!(K: Ord, V)() -> BTreeMap!(K, V) {
+    return BTreeMap.newIn!(K, V)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -1116,13 +1116,13 @@ pub struct BTreeSet!(T: Ord) {
 }
 
 // Creates an empty `BTreeSet` backed by allocator `a`.
-pub func btreeSetNewIn!(T: Ord)(a: own Allocator) -> BTreeSet!(T) {
-    return BTreeSet!(T) { inner: btreeMapNewIn!(T, u8)(a) };
+pub func BTreeSet.newIn!(T: Ord)(a: own Allocator) -> BTreeSet!(T) {
+    return BTreeSet!(T) { inner: BTreeMap.newIn!(T, u8)(a) };
 }
 
 // Creates an empty `BTreeSet` using the global allocator.
-pub func btreeSetNew!(T: Ord)() -> BTreeSet!(T) {
-    return btreeSetNewIn!(T)(Allocator.global());
+pub func BTreeSet.new!(T: Ord)() -> BTreeSet!(T) {
+    return BTreeSet.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -1163,7 +1163,7 @@ pub struct LruCache!(K: Hash + Eq, V) {
 }
 
 // Creates an empty `LruCache` backed by allocator `a` with capacity `max(cap, 1)`.
-pub func lruCacheNewIn!(K: Hash + Eq, V)(a: own Allocator, cap: usize) -> LruCache!(K, V) {
+pub func LruCache.newIn!(K: Hash + Eq, V)(a: own Allocator, cap: usize) -> LruCache!(K, V) {
     var c = cap;
     if c == 0usize { c = 1usize; }
     return LruCache!(K, V) {
@@ -1175,8 +1175,8 @@ pub func lruCacheNewIn!(K: Hash + Eq, V)(a: own Allocator, cap: usize) -> LruCac
 }
 
 // Creates an empty `LruCache` using the global allocator with capacity `max(cap, 1)`.
-pub func lruCacheNew!(K: Hash + Eq, V)(cap: usize) -> LruCache!(K, V) {
-    return lruCacheNewIn!(K, V)(Allocator.global(), cap);
+pub func LruCache.new!(K: Hash + Eq, V)(cap: usize) -> LruCache!(K, V) {
+    return LruCache.newIn!(K, V)(Allocator.global(), cap);
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -1303,7 +1303,7 @@ pub struct Pool!(T) {
 }
 
 // Creates an empty `Pool` backed by allocator `a`.
-pub func poolNewIn!(T)(a: own Allocator) -> Pool!(T) {
+pub func Pool.newIn!(T)(a: own Allocator) -> Pool!(T) {
     return Pool!(T) {
         slots: List.newIn!(PoolSlot!(T))(a.clone()),
         free_list: List.newIn!(u32)(a.clone()),
@@ -1313,8 +1313,8 @@ pub func poolNewIn!(T)(a: own Allocator) -> Pool!(T) {
 }
 
 // Creates an empty `Pool` using the global allocator.
-pub func poolNew!(T)() -> Pool!(T) {
-    return poolNewIn!(T)(Allocator.global());
+pub func Pool.new!(T)() -> Pool!(T) {
+    return Pool.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -1445,7 +1445,7 @@ pub struct IndexedMap!(K: Hash + Eq, V) {
 }
 
 // Creates an empty `IndexedMap` backed by allocator `a`.
-pub func indexedMapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> IndexedMap!(K, V) {
+pub func IndexedMap.newIn!(K: Hash + Eq, V)(a: own Allocator) -> IndexedMap!(K, V) {
     let entries_alloc = a.clone();
     return IndexedMap!(K, V) {
         table: IndexTableRaw {
@@ -1462,8 +1462,8 @@ pub func indexedMapNewIn!(K: Hash + Eq, V)(a: own Allocator) -> IndexedMap!(K, V
 }
 
 // Creates an empty `IndexedMap` using the global allocator.
-pub func indexedMapNew!(K: Hash + Eq, V)() -> IndexedMap!(K, V) {
-    return indexedMapNewIn!(K, V)(Allocator.global());
+pub func IndexedMap.new!(K: Hash + Eq, V)() -> IndexedMap!(K, V) {
+    return IndexedMap.newIn!(K, V)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -1951,13 +1951,13 @@ pub struct IndexedSet!(T: Hash + Eq): Iterable!(T) {
 }
 
 // Creates an empty `IndexedSet` backed by allocator `a`.
-pub func indexedSetNewIn!(T: Hash + Eq)(a: own Allocator) -> IndexedSet!(T) {
-    return IndexedSet!(T) { inner: indexedMapNewIn!(T, u8)(a) };
+pub func IndexedSet.newIn!(T: Hash + Eq)(a: own Allocator) -> IndexedSet!(T) {
+    return IndexedSet!(T) { inner: IndexedMap.newIn!(T, u8)(a) };
 }
 
 // Creates an empty `IndexedSet` using the global allocator.
-pub func indexedSetNew!(T: Hash + Eq)() -> IndexedSet!(T) {
-    return indexedSetNewIn!(T)(Allocator.global());
+pub func IndexedSet.new!(T: Hash + Eq)() -> IndexedSet!(T) {
+    return IndexedSet.newIn!(T)(Allocator.global());
 }
 
 // Returns a clone of the allocator backing `self`.
@@ -2088,7 +2088,7 @@ pub func unionWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in 
 
 // Replaces `self` with the intersection of `self` and `other`, preserving `self`'s insertion order (`self = self ∩ other`).
 pub func intersectWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in IndexedSet!(T)) {
-    var keep = indexedSetNewIn!(T)(self.allocator());
+    var keep = IndexedSet.newIn!(T)(self.allocator());
     self.inner.each(func(k: in T, _v: in u8) -> bool {
             if other.contains(k) { let _ = keep.insert(k.clone()); }
             return true;
@@ -2099,7 +2099,7 @@ pub func intersectWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other:
 
 // Removes from `self` all elements that appear in `other`, preserving `self`'s insertion order (`self = self \ other`).
 pub func diffWith!(T: Hash + Eq + Clone)(self: inout IndexedSet!(T), other: in IndexedSet!(T)) {
-    var keep = indexedSetNewIn!(T)(self.allocator());
+    var keep = IndexedSet.newIn!(T)(self.allocator());
     self.inner.each(func(k: in T, _v: in u8) -> bool {
             if !other.contains(k) { let _ = keep.insert(k.clone()); }
             return true;

@@ -54,14 +54,14 @@ func main() -> i32 {
     let parts = strings.split("alpha,beta,gamma", ",");
     let joined = strings.join(parts, " | ");
 
-    var sb = strings.stringBuilderNew();
+    var sb = strings.StringBuilder.new();
     sb.writeStr("built");
     sb.writeChar(':');
     sb.writeStr(strings.toAsciiUpper("ok"));
     let built = sb.toString();
 
     // Aligned ASCII table rendering via `std.fmt.table`.
-    var tbl = table.tableWriterNew();
+    var tbl = table.TableWriter.new();
     tbl.addRow3("Feature", "Type", "Heap?");
     tbl.addRow3("Literal", "str", "no");
     tbl.addRow3("Owned", "String", "yes");

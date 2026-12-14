@@ -1,0 +1,6 @@
+// EXPECT_ERROR: Mutex.new argument type mismatch
+type IntMutex = Mutex!(i64);
+
+func main() {
+    let _ = IntMutex.new("wrong");
+}

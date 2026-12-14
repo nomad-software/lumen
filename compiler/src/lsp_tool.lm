@@ -18,7 +18,7 @@ import ast.{
 import module.{ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphApplyMappings, modGraphFind};
 import types.{
     TypeId, SymId, TypeCtx, SymInfo, tyCtxNew, typeToStr, typeEq,
-    TY_ERROR, TY_STR, TY_CSTR, TY_ARRAY, TY_SLICE, TY_PTR, TY_STRUCT, TY_ENUM, TY_PARAM, TY_IFACE,
+    TY_ERROR, TY_CHAR, TY_STR, TY_CSTR, TY_ARRAY, TY_SLICE, TY_PTR, TY_STRUCT, TY_ENUM, TY_PARAM, TY_IFACE,
     BTY_OPTION, BTY_RESULT, BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA,
     BTY_ATOMIC, BTY_MUTEX, BTY_SENDER, BTY_RECEIVER,
     SYM_FUNC, SYM_EXTERN_FUNC, SYM_STRUCT, SYM_ENUM, SYM_INTERFACE, SYM_TYPE_ALIAS, SYM_CONST, SYM_VAR, SYM_PARAM
@@ -39,7 +39,7 @@ import std.time;
 import std.net.url;
 import std.json;
 import std.json.{
-    JsonDoc, jsonDocNew, root, setRoot,
+    JsonDoc, root, setRoot,
     addNull, addBool, addInt, addStr, addArray, addObject,
     arrayPush, objectSet, kind, asInt, asStr, objectGet, getStrField, getIntField, getBoolField, arrayLen, arrayGet
 };
@@ -361,7 +361,7 @@ func analyzeUri(st: in LspState, uri: in str) -> Option!(Analysis) {
 }
 
 func refreshCacheAndPublish(st: inout LspState, so: inout io.Stdout, uri: in str, do_publish: bool) -> bool {
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     match analyzeUri(st, uri) {
         Some(an) => {
             let dur = time.elapsed(t0);
@@ -406,7 +406,7 @@ func ensureCacheForUri(st: inout LspState, uri: in str, allow_stale: bool) -> bo
             return true;
         }
     }
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     match analyzeUri(st, uri) {
         Some(an) => {
             let dur = time.elapsed(t0);
@@ -495,7 +495,7 @@ func setRpcId(out_doc: inout JsonDoc, resp_obj: usize, req_doc: in JsonDoc, req_
 }
 
 func publishDiagnostics(so: inout io.Stdout, uri: in str, an: in Analysis) {
-    var doc = jsonDocNew();
+    var doc = JsonDoc.new();
     let root_o = doc.addObject();
     let jv = doc.addStr("2.0");
     let jm = doc.addStr("textDocument/publishDiagnostics");
@@ -530,7 +530,7 @@ func publishDiagnostics(so: inout io.Stdout, uri: in str, an: in Analysis) {
 }
 
 func clearDiagnostics(so: inout io.Stdout, uri: in str) {
-    var doc = jsonDocNew();
+    var doc = JsonDoc.new();
     let root_o = doc.addObject();
     let jv = doc.addStr("2.0");
     let jm = doc.addStr("textDocument/publishDiagnostics");
@@ -990,7 +990,13 @@ func buildDocumentSymbols(doc: inout JsonDoc, an: in Analysis) -> usize {
         if d.kind == DECL_FUNC {
             skind = 12i64;
             let sig = an.ast.fn_sigs[cast!(usize)(d.a)];
-            sname = strClone(an.pool, sig.name_id);
+            if sig.owner_type_name >= 0 {
+                sname = strClone(an.pool, sig.owner_type_name);
+                sname.push('.');
+                strPushTo(an.pool, sig.name_id, sname);
+            } else {
+                sname = strClone(an.pool, sig.name_id);
+            }
         } else if d.kind == DECL_STRUCT { skind = 23i64; }
         else if d.kind == DECL_ENUM { skind = 10i64; }
         else if d.kind == DECL_INTERFACE { skind = 11i64; }
@@ -1712,6 +1718,50 @@ func pushModuleMembers(doc: inout JsonDoc, items: usize, seen: inout List!(Strin
     }
 }
 
+func pushTypeStaticFns(doc: inout JsonDoc, items: usize, seen: inout List!(String),
+                       prefix: in str, an: in Analysis, type_sym: SymId, root_mod: i32) {
+    var cur = type_sym;
+    var depth: i32 = 0;
+    while cur >= 0 && cast!(usize)(cur) < an.tc.syms.len() && depth < 64 {
+        for i in 0usize..an.sema.type_fns.len() {
+            let tf = an.sema.type_fns[i];
+            if tf.type_sym != cur || tf.fn_sym < 0 { continue; }
+            if cast!(usize)(tf.fn_sym) >= an.tc.syms.len() { continue; }
+            let fsi = an.tc.syms[cast!(usize)(tf.fn_sym)];
+            if fsi.mod_id != root_mod && !fsi.is_pub { continue; }
+            let fname = strClone(an.pool, tf.name_id);
+            let (det, ddoc) = symDetailAndDoc(an, tf.fn_sym);
+            pushCompItem(doc, items, seen, prefix, fname, 3i64, det, ddoc);
+        }
+        let si = an.tc.syms[cast!(usize)(cur)];
+        if si.kind == SYM_ENUM {
+            pushEnumVariants(doc, items, seen, prefix, an, cur);
+            break;
+        }
+        if si.is_builtin {
+            let _ = pushBuiltinStaticCompletions(doc, items, seen, prefix, strClone(an.pool, si.name_id));
+            break;
+        }
+        if si.kind != SYM_TYPE_ALIAS { break; }
+        if si.alias_target_sym >= 0 {
+            cur = si.alias_target_sym;
+        } else if si.ty >= 0 && cast!(usize)(si.ty) < an.tc.types.len() {
+            let at = an.tc.types[cast!(usize)(si.ty)];
+            if (at.kind == TY_STRUCT || at.kind == TY_ENUM) && at.sym >= 0 {
+                cur = at.sym;
+            } else if at.kind == TY_CHAR {
+                let _ = pushBuiltinStaticCompletions(doc, items, seen, prefix, "char");
+                break;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        depth += 1;
+    }
+}
+
 func pushEnumVariants(doc: inout JsonDoc, items: usize, seen: inout List!(String),
                       prefix: in str, an: in Analysis, enum_sym: SymId) {
     if enum_sym < 0 || cast!(usize)(enum_sym) >= an.tc.syms.len() { return; }
@@ -1996,14 +2046,9 @@ func buildDotCompletionsFromAnalysis(doc: inout JsonDoc, items: usize, seen: ino
                     for j in 0usize..an.sema.scope_entries.len() {
                         let se = an.sema.scope_entries[j];
                         if se.mod_id == tm && !se.is_import && se.sym >= 0 && strEq(strClone(an.pool, se.name_id), t_name) {
-                            var es = se.sym;
-                            let esi = an.tc.syms[cast!(usize)(es)];
-                            if esi.kind == SYM_TYPE_ALIAS && esi.ty >= 0 {
-                                let at = an.tc.types[cast!(usize)(esi.ty)];
-                                if at.kind == TY_ENUM && at.sym >= 0 { es = at.sym; }
-                            }
-                            if an.tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
-                                pushEnumVariants(doc, items, seen, prefix, an, es);
+                            let rk = an.tc.syms[cast!(usize)(se.sym)].kind;
+                            if rk == SYM_ENUM || rk == SYM_STRUCT || rk == SYM_TYPE_ALIAS {
+                                pushTypeStaticFns(doc, items, seen, prefix, an, se.sym, root_mod);
                                 return true;
                             }
                         }
@@ -2036,14 +2081,9 @@ func buildDotCompletionsFromAnalysis(doc: inout JsonDoc, items: usize, seen: ino
             for i in 0usize..an.sema.scope_entries.len() {
                 let e = an.sema.scope_entries[i];
                 if e.mod_id == root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), lhs_ident) {
-                    var es = e.sym;
-                    let esi = an.tc.syms[cast!(usize)(es)];
-                    if esi.kind == SYM_TYPE_ALIAS && esi.ty >= 0 {
-                        let at = an.tc.types[cast!(usize)(esi.ty)];
-                        if at.kind == TY_ENUM && at.sym >= 0 { es = at.sym; }
-                    }
-                    if an.tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
-                        pushEnumVariants(doc, items, seen, prefix, an, es);
+                    let rk = an.tc.syms[cast!(usize)(e.sym)].kind;
+                    if rk == SYM_ENUM || rk == SYM_STRUCT || rk == SYM_TYPE_ALIAS {
+                        pushTypeStaticFns(doc, items, seen, prefix, an, e.sym, root_mod);
                         return true;
                     }
                 }
@@ -2264,6 +2304,37 @@ func buildSignatureHelpWithAnalysis(doc: inout JsonDoc, an: in Analysis, content
                         }
                     }
                     break;
+                }
+            }
+            // Check type-qualified static function on nominal type or type alias (`Type.fn(`)
+            if found_sym < 0 {
+                for i in 0usize..an.sema.scope_entries.len() {
+                    let e = an.sema.scope_entries[i];
+                    if e.mod_id == root_mod && e.sym >= 0 && strEq(strClone(an.pool, e.name_id), mod_or_recv) {
+                        var cur = e.sym;
+                        var depth: i32 = 0;
+                        while cur >= 0 && cast!(usize)(cur) < an.tc.syms.len() && depth < 64 {
+                            for ti in 0usize..an.sema.type_fns.len() {
+                                let tf = an.sema.type_fns[ti];
+                                if tf.type_sym == cur && strEq(strClone(an.pool, tf.name_id), callee_name) {
+                                    found_sym = tf.fn_sym;
+                                    break;
+                                }
+                            }
+                            if found_sym >= 0 { break; }
+                            let csi = an.tc.syms[cast!(usize)(cur)];
+                            if csi.kind != SYM_TYPE_ALIAS { break; }
+                            if csi.alias_target_sym >= 0 {
+                                cur = csi.alias_target_sym;
+                            } else if csi.ty >= 0 && cast!(usize)(csi.ty) < an.tc.types.len() {
+                                let at = an.tc.types[cast!(usize)(csi.ty)];
+                                if (at.kind == TY_STRUCT || at.kind == TY_ENUM) && at.sym >= 0 { cur = at.sym; }
+                                else { break; }
+                            } else { break; }
+                            depth += 1;
+                        }
+                        if found_sym >= 0 { break; }
+                    }
                 }
             }
             // Check UFCS method on variable
@@ -3045,7 +3116,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             None => { break; }
         }
         if raw_msg.len() == 0usize { continue; }
-        var req = jsonDocNew();
+        var req = JsonDoc.new();
         match json.parse(raw_msg) {
             Ok(d) => { req = d; }
             Err(_) => { continue; }
@@ -3055,7 +3126,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
         let has_id = req.objectGet(r, "id").isSome();
 
         if strEq(method, "initialize") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3112,7 +3183,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "shutdown") {
             st.shutdown_requested = true;
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             let nv = resp.addNull();
@@ -3214,7 +3285,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                 None => {}
             }
         } else if strEq(method, "textDocument/hover") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3255,7 +3326,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/definition") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3300,7 +3371,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/formatting") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3341,7 +3412,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/documentSymbol") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3364,7 +3435,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/completion") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3392,7 +3463,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/signatureHelp") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3427,7 +3498,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/references") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3479,7 +3550,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/implementation") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3511,7 +3582,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.setRoot(ro);
             writeLspMessage(so, json.stringify(resp));
         } else if strEq(method, "textDocument/rename") {
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             resp.objectSet(ro, "jsonrpc", jv);
@@ -3548,7 +3619,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             writeLspMessage(so, json.stringify(resp));
         } else if has_id {
             // Unknown request -> respond with null result so client never hangs
-            var resp = jsonDocNew();
+            var resp = JsonDoc.new();
             let ro = resp.addObject();
             let jv = resp.addStr("2.0");
             let nv = resp.addNull();

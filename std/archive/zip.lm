@@ -47,7 +47,7 @@ struct CentralRec {
 }
 
 func crc32Ieee(bs: in [u8]) -> u32 {
-    var c = hash.crc32Ieee();
+    var c = hash.Crc32.ieee();
     c.write(bs);
     return c.finish();
 }
@@ -75,7 +75,7 @@ pub struct Writer {
 }
 
 // Creates an empty ZIP archive writer.
-pub func writerNew() -> Writer {
+pub func Writer.new() -> Writer {
     return Writer { buf: List.new!(u8)(), recs: List.new!(CentralRec)() };
 }
 
@@ -175,7 +175,7 @@ pub struct Reader {
 func strEq(a: in str, b: in str) -> bool { return a == b; }
 
 // Parses, decompresses, and CRC-32 verifies all entries in a ZIP archive buffer.
-pub func parse(src: in [u8]) -> Result!(Reader, Error) {
+pub func Reader.parse(src: in [u8]) -> Result!(Reader, Error) {
     if src.len() < 22usize { return Err(Error.InvalidArchive); }
     // Locate EOCD signature 0x06054b50 from end
     var eocd_opt: Option!(usize) = None;

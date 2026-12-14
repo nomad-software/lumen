@@ -16,7 +16,7 @@ pub enum Error {
 }
 
 func crc32Ieee(bs: in [u8]) -> u32 {
-    var c = hash.crc32Ieee();
+    var c = hash.Crc32.ieee();
     c.write(bs);
     return c.finish();
 }

@@ -4,7 +4,7 @@
 
 - **Values, not aliases:** Variables own their values; passing and assignment copy or move.
 - **Second-class references:** `in T` and `inout T` parameters borrow without lifetimes and can never escape or be stored.
-- **Methods via UFCS:** Any function whose first parameter is `self` can be called as `x.f(y)`.
+- **Methods via UFCS:** Any function whose first parameter is `self` can be called as `x.f(y)`, and static constructors use `Type.new()`.
 - **Monomorphized generics:** Static dispatch over explicit interface bounds (`!(T: Ord + Clone)`).
 - **Data-race-free concurrency:** Structured `scope` / `spawn`, `Send` checking, `Mutex!(T)`, `Atomic!(T)`, and typed `channel!(T)` — with a swappable deterministic scheduler for reproducible concurrency testing.
 - **Batteries-included toolchain:** One `lumen` binary provides `build`, `run`, `test`, `bench`, `fmt`, `doc`, and `lsp`.

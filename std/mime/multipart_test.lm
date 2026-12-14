@@ -5,7 +5,7 @@ import std.testing.assert;
 @test
 func test_writer_and_parse_roundtrip_fields_and_binary_files() {
     let boundary = "----LumenBoundary98765";
-    var w = writerNew(boundary);
+    var w = Writer.new(boundary);
     w.writeField("username", "alice");
     w.writeField("bio", "hello\r\nworld — café 🚀");
     w.writeField("empty_field", "");
@@ -59,7 +59,7 @@ func test_writer_and_parse_roundtrip_fields_and_binary_files() {
 
 @test
 func test_empty_writer_and_no_boundary_in_body() {
-    let w = writerNew("B_EMPTY");
+    let w = Writer.new("B_EMPTY");
     let body = w.finish();
     let parts = assert.isOk(parseParts(body, "B_EMPTY"), "empty multipart");
     assert.eqUsize(parts.len(), 0usize, "0 parts");

@@ -15,7 +15,7 @@ pub struct HmacSha256 {
 
 // Creates a new streaming HMAC-SHA256 state keyed with `key`.
 // Keys longer than 64 bytes are hashed with SHA-256 per RFC 2104; shorter keys are zero-padded.
-pub func hmacSha256New(key: in [u8]) -> HmacSha256 {
+pub func HmacSha256.new(key: in [u8]) -> HmacSha256 {
     var kblock: [64]u8 = [0u8; 64];
     if key.len() > 64usize {
         let kh = sha256.hash(key);
@@ -29,7 +29,7 @@ pub func hmacSha256New(key: in [u8]) -> HmacSha256 {
         ipad[i] = kblock[i] ^ 0x36u8;
         opad[i] = kblock[i] ^ 0x5Cu8;
     }
-    var st = sha256.sha256New();
+    var st = sha256.Sha256.new();
     sha256.write(st, ipad);
     return HmacSha256 { inner: st, outer_key: opad };
 }
@@ -43,7 +43,7 @@ pub func write(self: inout HmacSha256, data: in [u8]) {
 // Mutates `self`; do not reuse the instance after calling `finish`.
 pub func finish(self: inout HmacSha256) -> [32]u8 {
     let ih = sha256.finish(self.inner);
-    var ost = sha256.sha256New();
+    var ost = sha256.Sha256.new();
     sha256.write(ost, self.outer_key);
     sha256.write(ost, ih);
     return sha256.finish(ost);
@@ -51,7 +51,7 @@ pub func finish(self: inout HmacSha256) -> [32]u8 {
 
 // Computes the 32-byte HMAC-SHA256 authentication tag for `msg` under `key` in one shot.
 pub func sha256Tag(key: in [u8], msg: in [u8]) -> [32]u8 {
-    var h = hmacSha256New(key);
+    var h = HmacSha256.new(key);
     h.write(msg);
     return h.finish();
 }
@@ -77,7 +77,7 @@ pub struct HmacSha512 {
 
 // Creates a new streaming HMAC-SHA512 state keyed with `key`.
 // Keys longer than 128 bytes are hashed with SHA-512 per RFC 2104; shorter keys are zero-padded.
-pub func hmacSha512New(key: in [u8]) -> HmacSha512 {
+pub func HmacSha512.new(key: in [u8]) -> HmacSha512 {
     var kblock: [128]u8 = [0u8; 128];
     if key.len() > 128usize {
         let kh = sha512.hash(key);
@@ -91,7 +91,7 @@ pub func hmacSha512New(key: in [u8]) -> HmacSha512 {
         ipad[i] = kblock[i] ^ 0x36u8;
         opad[i] = kblock[i] ^ 0x5Cu8;
     }
-    var st = sha512.sha512New();
+    var st = sha512.Sha512.new();
     sha512.write(st, ipad);
     return HmacSha512 { inner: st, outer_key: opad };
 }
@@ -105,7 +105,7 @@ pub func write(self: inout HmacSha512, data: in [u8]) {
 // Mutates `self`; do not reuse the instance after calling `finish`.
 pub func finish(self: inout HmacSha512) -> [64]u8 {
     let ih = sha512.finish(self.inner);
-    var ost = sha512.sha512New();
+    var ost = sha512.Sha512.new();
     sha512.write(ost, self.outer_key);
     sha512.write(ost, ih);
     return sha512.finish(ost);
@@ -113,7 +113,7 @@ pub func finish(self: inout HmacSha512) -> [64]u8 {
 
 // Computes the 64-byte HMAC-SHA512 authentication tag for `msg` under `key` in one shot.
 pub func sha512Tag(key: in [u8], msg: in [u8]) -> [64]u8 {
-    var h = hmacSha512New(key);
+    var h = HmacSha512.new(key);
     h.write(msg);
     return h.finish();
 }

@@ -4,7 +4,7 @@ import std.testing.assert;
 
 @test
 func testRunnerDefaultsAndConfiguration() {
-    var r = runnerNew();
+    var r = Runner.new();
     assert.eqUsize(r.warmup_iters, 10usize, "default warmup_iters");
     assert.eqUsize(r.samples, 25usize, "default samples");
     assert.eqUsize(r.iters_per_sample, 100usize, "default iters_per_sample");
@@ -27,7 +27,7 @@ func testRunnerDefaultsAndConfiguration() {
 
 @test
 func testRunnerRunAndInvariants() {
-    var r = runnerNew();
+    var r = Runner.new();
     r.withSampling(2usize, 5usize, 10usize);
     r.withBytesPerOp(64u64);
 
@@ -66,7 +66,7 @@ func testRunnerRunAndInvariants() {
 
 @test
 func testRunnerRunTrackedMeasuresAllocations() {
-    var r = runnerNew();
+    var r = Runner.new();
     r.withSampling(1usize, 4usize, 5usize);
     r.withBytesPerOp(128u64);
 
@@ -159,7 +159,7 @@ func testBenchResultFormatDeterministic() {
 
 @test
 func testAdaptiveRunnerAndBlackBox() {
-    var r = runnerAdaptive(15u64);
+    var r = Runner.adaptive(15u64);
     assert.eqI64(cast!(i64)(r.target_ms), 15i64, "adaptive target_ms");
 
     let res = r.run("adaptive_spin", func() {

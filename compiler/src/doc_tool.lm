@@ -216,6 +216,10 @@ pub func formatFnSig(ast: in AstStore, pool: in StrPool, sig_id: i32, is_pub: bo
     var out = String.new();
     if is_pub { out.pushStr("pub "); }
     out.pushStr("func ");
+    if sig.owner_type_name >= 0 {
+        strPushTo(pool, sig.owner_type_name, out);
+        out.push('.');
+    }
     strPushTo(pool, sig.name_id, out);
     out.pushStr(formatGenerics(ast, pool, sig.generics));
     out.push('(');
@@ -480,7 +484,20 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
             let fn_sig = formatFnSig(ast, pool, d.a, d.is_pub);
             let sig = ast.fn_sigs[cast!(usize)(d.a)];
             var attached = false;
-            if sig.params.count > 0 {
+            if sig.owner_type_name >= 0 {
+                let owner_name = strClone(pool, sig.owner_type_name);
+                match findDocType(doc_mod.types, owner_name) {
+                    Some(idx) => {
+                        let ms = String.from(fn_sig);
+                        let md = String.from(d_doc);
+                        doc_mod.types.with(idx, func(dt: inout DocType) {
+                            dt.methods.push(DocMember { sig: String.from(ms), doc: String.from(md) });
+                        });
+                        attached = true;
+                    }
+                    None => {}
+                }
+            } else if sig.params.count > 0 {
                 let p0 = ast.params[cast!(usize)(sig.params.start)];
                 if p0.is_self {
                     let recv_name = baseTypeNameOfExpr(ast, pool, p0.type_expr);

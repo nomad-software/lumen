@@ -3075,6 +3075,12 @@ func emitExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
         if e.resolved_sym >= 0 {
             let si = tc.syms[cast!(usize)(e.resolved_sym)];
             if si.kind == SYM_CONST { return emitConstVal(tc, ast, pool, ty, e.resolved_sym); }
+            if si.kind == SYM_FUNC {
+                let emp = List.new!(TypeId)();
+                let fid = irFindOrAddFunc(prog, s, tc, ast, pool, e.resolved_sym, emp);
+                if fid >= 0 { return strClone(pool, prog.funcs[cast!(usize)(fid)].c_name); }
+                return strClone(pool, si.name_id);
+            }
             if si.kind == SYM_ENUM {
                 let tmp = strClone(pool, nextTmp(cg, pool));
                 emitIndent(cg); let l = fmt.sprintf("%s %s = {0}; %s.tag = %d;\n", cts, tmp, tmp, e.variant_idx); emitStr(cg, l);

@@ -63,7 +63,7 @@ func main() {
     var buf: [262144]u8 = [0u8; 262144];
     var total: u64 = 0u64;
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
             for r in 0usize..rounds {
                 total = total +% processRequest(fba, r);

@@ -198,6 +198,17 @@ func add(a: i32, b: i32) -> i32 { return a + b; }
 - Every control-flow path in a non-`void` function or closure must end with `return` (or `panic`).
 - User-defined functions have fixed arity. Compile-time-checked formatting built-ins (`fprintf`, `sprintf`, `bprintf`, `printf`, `eprintf`) are exposed through `std.fmt` and `std.io` (see [stdlib.md](stdlib.md)).
 
+**Type-qualified functions:** A function may be scoped under a `struct`, `enum`, or `type` alias defined in the same module using `Type.name`:
+
+```
+pub func WaitGroup.new() -> WaitGroup { ... }
+pub func RwLock.new!(T: Send)(val: own T) -> RwLock!(T) { ... }
+```
+
+- Type-qualified functions are static (they cannot declare a `self` parameter) and are called as `Type.f(args)` or `mod.Type.f(args)` (with optional type arguments `Type.f!(T)(args)`).
+- They live in `Type`'s namespace rather than the module's flat function scope, may not duplicate another function on the same type or alias (or an enum's variant name), and cannot be `export "C"`, `@test`, or `@benchmark`.
+- Importing `Type` makes its `pub` type-qualified functions accessible via `Type.f`; when `Type` is a `type` alias (§3.9), lookup checks `Type`'s own functions first and then walks through the aliased type. Non-generic type-qualified functions can also be used as plain function values (§3.5).
+
 ### 4.3 Methods and UFCS
 
 There are no `impl` blocks. Any function whose first parameter is named `self` can be called with method syntax.

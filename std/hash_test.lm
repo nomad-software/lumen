@@ -9,12 +9,12 @@ func hashValue64!(T: Hash, H: Hasher + Hasher64)(val: in T, h: inout H) -> u64 {
 }
 
 func runXxHash64StreamingChecks(mb: in [u8]) {
-    var h1 = xxHash64New(42u64);
+    var h1 = XxHash64.new(42u64);
     h1.write(mb);
     let expected = h1.finish();
 
     // Feed in uneven chunks crossing the 32-byte stripe boundary multiple times
-    var h2 = xxHash64New(42u64);
+    var h2 = XxHash64.new(42u64);
     h2.write(mb[0usize..5usize]);
     h2.write(mb[5usize..19usize]);
     h2.write(mb[19usize..40usize]);
@@ -23,7 +23,7 @@ func runXxHash64StreamingChecks(mb: in [u8]) {
     assert.isTrue(h2.finish() == expected, "xxh64 chunked == oneshot");
 
     // Byte-by-byte streaming
-    var h3 = xxHash64New(42u64);
+    var h3 = XxHash64.new(42u64);
     for i in 0usize..mb.len() {
         h3.write(mb[i..(i + 1usize)]);
     }
@@ -38,8 +38,8 @@ func runXxHash64StreamingChecks(mb: in [u8]) {
     let lens: [9]usize = [1usize, 4usize, 7usize, 8usize, 12usize, 15usize, 31usize, 32usize, 33usize];
     for li in 0usize..9usize {
         let n = lens[li];
-        var a = xxHash64New(7u64);
-        var b = xxHash64New(7u64);
+        var a = XxHash64.new(7u64);
+        var b = XxHash64.new(7u64);
         a.write(mb[0usize..n]);
         for i in 0usize..n {
             b.write(mb[i..(i + 1usize)]);
@@ -49,31 +49,31 @@ func runXxHash64StreamingChecks(mb: in [u8]) {
 }
 
 func runCrc32Checks(check: in [u8]) {
-    var ieee = crc32Ieee();
-    assert.isTrue(ieee.finish() == 0u32, "crc32Ieee empty");
+    var ieee = Crc32.ieee();
+    assert.isTrue(ieee.finish() == 0u32, "Crc32.ieee empty");
     ieee.write(check);
-    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee 123456789");
-    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee finish idempotent");
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "Crc32.ieee 123456789");
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "Crc32.ieee finish idempotent");
 
     ieee.reset();
-    assert.isTrue(ieee.finish() == 0u32, "crc32Ieee reset");
+    assert.isTrue(ieee.finish() == 0u32, "Crc32.ieee reset");
     ieee.write(check[0usize..4usize]);
     ieee.write(check[4usize..9usize]);
-    assert.isTrue(ieee.finish() == 0xCBF43926u32, "crc32Ieee streaming");
+    assert.isTrue(ieee.finish() == 0xCBF43926u32, "Crc32.ieee streaming");
 
-    var crc_c = crc32Castagnoli();
-    assert.isTrue(crc_c.finish() == 0u32, "crc32Castagnoli empty");
+    var crc_c = Crc32.castagnoli();
+    assert.isTrue(crc_c.finish() == 0u32, "Crc32.castagnoli empty");
     crc_c.write(check);
-    assert.isTrue(crc_c.finish() == 0xE3069283u32, "crc32Castagnoli 123456789");
+    assert.isTrue(crc_c.finish() == 0xE3069283u32, "Crc32.castagnoli 123456789");
 
     crc_c.reset();
     crc_c.write(check[0usize..3usize]);
     crc_c.write(check[3usize..9usize]);
-    assert.isTrue(crc_c.finish() == 0xE3069283u32, "crc32Castagnoli streaming + reset preserves poly");
+    assert.isTrue(crc_c.finish() == 0xE3069283u32, "Crc32.castagnoli streaming + reset preserves poly");
 }
 
 func runCrc64AndAdler32Checks(check: in [u8]) {
-    var c64 = crc64New();
+    var c64 = Crc64.new();
     assert.isTrue(c64.finish() == 0u64, "crc64 empty");
     c64.write(check);
     assert.isTrue(c64.finish() == 0x995DC9BBDF1939FAu64, "crc64 123456789 (CRC-64/XZ)");
@@ -82,7 +82,7 @@ func runCrc64AndAdler32Checks(check: in [u8]) {
     c64.write(check[5usize..9usize]);
     assert.isTrue(c64.finish() == 0x995DC9BBDF1939FAu64, "crc64 streaming + reset");
 
-    var ad = adler32New();
+    var ad = Adler32.new();
     assert.isTrue(ad.finish() == 1u32, "adler32 empty");
     ad.write("Wikipedia".bytes());
     assert.isTrue(ad.finish() == 0x11E60398u32, "adler32 Wikipedia");
@@ -120,7 +120,7 @@ func runMurmur128Checks(msg: in [u8]) {
 
 @test
 func testFnv1a64VectorsAndStreaming() {
-    var h = fnv1a64New();
+    var h = Fnv1a64.new();
     assert.isTrue(h.finish() == 0xCBF29CE484222325u64, "fnv1a64 empty");
 
     h.write("a".bytes());
@@ -143,12 +143,12 @@ func testFnv1a64VectorsAndStreaming() {
 
 @test
 func testXxHash64VectorsAndStreaming() {
-    var h = xxHash64New(0u64);
+    var h = XxHash64.new(0u64);
     assert.isTrue(h.finish() == 0xEF46DB3751D8E999u64, "xxh64 empty seed 0");
     assert.isTrue(h.finish() == 0xEF46DB3751D8E999u64, "xxh64 finish idempotent");
 
     // Official xxHash test vector for empty input with PRIME32_1 seed (0x9E3779B1)
-    var hs = xxHash64New(0x9E3779B1u64);
+    var hs = XxHash64.new(0x9E3779B1u64);
     assert.isTrue(hs.finish() == 0xAC75FDA2929B17EFu64, "xxh64 empty prime seed");
 
     runXxHash64StreamingChecks("The quick brown fox jumps over the lazy dog and then keeps running past 64 bytes!!".bytes());
@@ -160,7 +160,7 @@ func testSipHash13VectorsAndStreaming() {
     let k1: u64 = 0x0F0E0D0C0B0A0908u64;
 
     // Official SipHash-1-3 empty vector for key 00..0f
-    var h0 = sipHash13New(k0, k1);
+    var h0 = SipHash13.new(k0, k1);
     assert.isTrue(h0.finish() == 0xABAC0158050FC4DCu64, "siphash13 empty vector");
 
     // Official 15-byte sequence 0x00..0x0e SipHash-1-3 vector
@@ -173,7 +173,7 @@ func testSipHash13VectorsAndStreaming() {
     assert.isTrue(d15 == 0xD320D86D2A519956u64, "siphash13 15-byte vector");
 
     // Streaming equivalence (byte-by-byte and split across 8-byte blocks)
-    var h1 = sipHash13New(k0, k1);
+    var h1 = SipHash13.new(k0, k1);
     for i in 0usize..15usize {
         h1.write(seq[i..(i + 1usize)]);
     }
@@ -186,7 +186,7 @@ func testSipHash13VectorsAndStreaming() {
     assert.isTrue(h1.finish() == d15, "siphash13 after reset matches");
 
     // Key sensitivity
-    var h_other = sipHash13New(k0 + 1u64, k1);
+    var h_other = SipHash13.new(k0 + 1u64, k1);
     h_other.write(seq);
     assert.isTrue(h_other.finish() != d15, "siphash13 key sensitivity");
 }
@@ -224,10 +224,10 @@ func testMurmurHash3And128() {
 
 @test
 func testHashInterfaceConformances() {
-    var fnv = fnv1a64New();
-    var xx = xxHash64New(123u64);
-    var sip = sipHash13New(1u64, 2u64);
-    var c64 = crc64New();
+    var fnv = Fnv1a64.new();
+    var xx = XxHash64.new(123u64);
+    var sip = SipHash13.new(1u64, 2u64);
+    var c64 = Crc64.new();
 
     // Consistency and discrimination across all 13 Hash conformances
     assert.isTrue(hashValue64!(bool, Fnv1a64)(true, fnv) != hashValue64!(bool, Fnv1a64)(false, fnv), "Hash bool");
@@ -252,13 +252,13 @@ func testHashInterfaceConformances() {
     assert.isTrue(hashValue64!(String, Crc64)(s1, c64) == hashValue64!(String, Crc64)(s2, c64), "Hash String eq (Crc64)");
 
     // String delimiter prevents tuple concatenation collisions: ("ab", "c") vs ("a", "bc")
-    var h_left = fnv1a64New();
+    var h_left = Fnv1a64.new();
     let ab = String.from("ab");
     let c = String.from("c");
     ab.hash!(Fnv1a64)(h_left);
     c.hash!(Fnv1a64)(h_left);
 
-    var h_right = fnv1a64New();
+    var h_right = Fnv1a64.new();
     let a = String.from("a");
     let bc = String.from("bc");
     a.hash!(Fnv1a64)(h_right);

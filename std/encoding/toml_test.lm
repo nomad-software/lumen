@@ -4,7 +4,7 @@ import std.testing.assert;
 
 @test
 func testDocCrudAndTypeMismatch() {
-    var d = docNew();
+    var d = Doc.new();
     d.setStr("name", "lumen");
     d.setInt("port", 8080i64);
     d.setBool("tls", true);
@@ -82,7 +82,7 @@ func testParseSectionsCommentsEscapesAndArrays() {
 
 @test
 func testStringifyRoundTrip() {
-    var d = docNew();
+    var d = Doc.new();
     d.setStr("app.name", "demo \"quoted\"\nnext");
     d.setInt("app.max", 123456789i64);
     d.setBool("app.debug", true);

@@ -103,7 +103,7 @@ func testDynamicHuffmanAndDecompressPrefix() {
 
 @test
 func testStreamingWriter() {
-    var w = writerNew();
+    var w = Writer.new();
     w.write("part one, ".bytes());
     w.write("part two, ".bytes());
     w.write("part one, part two!".bytes());

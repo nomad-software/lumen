@@ -14,18 +14,18 @@ func testExitStatusSuccess() {
 
 @test
 func testRunTrueFalseAndExitCode() {
-    let cmd_ok = commandNew("true");
+    let cmd_ok = Command.new("true");
     let st_ok = assert.isOk(cmd_ok.run(), "run true");
     assert.isTrue(st_ok.success(), "true succeeds");
     assert.eqI64(cast!(i64)(st_ok.code), 0i64, "true code 0");
     assert.eqI64(cast!(i64)(st_ok.signal), 0i64, "true signal 0");
 
-    let cmd_fail = commandNew("false");
+    let cmd_fail = Command.new("false");
     let st_fail = assert.isOk(cmd_fail.run(), "run false");
     assert.isFalse(st_fail.success(), "false fails");
     assert.eqI64(cast!(i64)(st_fail.code), 1i64, "false code 1");
 
-    var cmd_42 = commandNew("sh");
+    var cmd_42 = Command.new("sh");
     cmd_42.arg("-c");
     cmd_42.arg("exit 42");
     let st_42 = assert.isOk(cmd_42.run(), "run exit 42");
@@ -35,7 +35,7 @@ func testRunTrueFalseAndExitCode() {
 
 @test
 func testOutputStdoutStderrAndArgs() {
-    var cmd = commandNew("sh");
+    var cmd = Command.new("sh");
     var xs = List.new!(String)();
     xs.push(String.from("-c"));
     xs.push(String.from("printf 'hello %s' \"$1\"; printf 'err:%s' \"$2\" >&2"));
@@ -55,7 +55,7 @@ func testOutputStdoutStderrAndArgs() {
 @test
 func testEnvEnvClearAndCwd() {
     // Custom env variable
-    var cmd1 = commandNew("/bin/sh");
+    var cmd1 = Command.new("/bin/sh");
     cmd1.arg("-c");
     cmd1.arg("printf '%s' \"$LUMEN_PROC_TEST_KEY\"");
     cmd1.env("LUMEN_PROC_TEST_KEY", "abc123");
@@ -64,7 +64,7 @@ func testEnvEnvClearAndCwd() {
     assert.eqStr(s1, "abc123", "child received custom env var");
 
     // envClear removes inherited env and previously queued vars
-    var cmd2 = commandNew("/bin/sh");
+    var cmd2 = Command.new("/bin/sh");
     cmd2.arg("-c");
     cmd2.arg("printf '%s|%s' \"$LUMEN_DROPPED\" \"$LUMEN_KEPT\"");
     cmd2.env("LUMEN_DROPPED", "gone");
@@ -75,7 +75,7 @@ func testEnvEnvClearAndCwd() {
     assert.eqStr(s2, "|here", "envClear dropped earlier var and kept new var");
 
     // cwd sets child working directory
-    var cmd3 = commandNew("/bin/sh");
+    var cmd3 = Command.new("/bin/sh");
     cmd3.arg("-c");
     cmd3.arg("pwd");
     cmd3.cwd("/tmp");
@@ -87,7 +87,7 @@ func testEnvEnvClearAndCwd() {
 @test
 func testStartPipesTryWaitKillAndWait() {
     // Verify stdinPipe/stdoutPipe/stderrPipe allocate descriptors and capture data
-    var piped = commandNew("/bin/sh");
+    var piped = Command.new("/bin/sh");
     piped.arg("-c");
     piped.arg("printf out1; printf err1 >&2");
     piped.stdinPipe();
@@ -106,7 +106,7 @@ func testStartPipesTryWaitKillAndWait() {
     assert.eqBytes(e1[0usize..e1.len()], "err1".bytes(), "piped stderr");
 
     // Spawn a sleeping child, check tryWait == None, then kill and wait
-    var sleeper = commandNew("sleep");
+    var sleeper = Command.new("sleep");
     sleeper.arg("10");
     var ch2 = assert.isOk(sleeper.start(), "start sleep");
     assert.gt(ch2.pid(), 0i64, "sleep pid > 0");

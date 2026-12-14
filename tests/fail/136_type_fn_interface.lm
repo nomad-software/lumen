@@ -1,0 +1,8 @@
+// EXPECT_ERROR: only be defined for a struct, enum, or type alias
+interface Greeter {
+    func greet(self: in Self);
+}
+
+func Greeter.new() {}
+
+func main() {}

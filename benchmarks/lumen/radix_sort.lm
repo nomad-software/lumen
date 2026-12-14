@@ -17,7 +17,7 @@ func main() {
     }
 
     var counts: [256]usize = [0usize; 256];
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     for pass in 0u32..4u32 {
         let shift = pass * 8u32;
         for i in 0usize..256usize {

@@ -474,7 +474,7 @@ pub struct Writer {
 }
 
 // Creates a new empty DEFLATE `Writer`.
-pub func writerNew() -> Writer {
+pub func Writer.new() -> Writer {
     return Writer { buf: List.new!(u8)() };
 }
 

@@ -1065,9 +1065,19 @@ func parseOptGenerics(toks: in List!(Token), ps: inout ParseState, ast: inout As
 }
 
 func parseFnSig(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
-                pool: inout StrPool, diags: inout DiagList) -> i32 {
+                pool: inout StrPool, diags: inout DiagList, allow_type_qual: bool) -> i32 {
     let sp = expectTok(toks, ps, TOK_KW_FUNC, pool, diags).span;
     let n = expectTok(toks, ps, TOK_IDENT, pool, diags);
+    var owner_type_name: i32 = -1;
+    var fn_name: i32 = n.text_id;
+    if eatTok(toks, ps, TOK_DOT) {
+        owner_type_name = n.text_id;
+        let fn_t = expectTok(toks, ps, TOK_IDENT, pool, diags);
+        fn_name = fn_t.text_id;
+        if !allow_type_qual {
+            diagError(diags, pool, sp, "type-qualified function is not allowed here");
+        }
+    }
     let gens = parseOptGenerics(toks, ps, ast, pool, diags);
     let _ = expectTok(toks, ps, TOK_LPAREN, pool, diags);
     var params = List.new!(Param)();
@@ -1107,7 +1117,8 @@ func parseFnSig(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore
     for i in 0usize..params.len() { ast.params.push(params[i]); }
     let sid = cast!(i32)(ast.fn_sigs.len());
     ast.fn_sigs.push(FnSig {
-        name_id: n.text_id, generics: gens,
+        owner_type_name: owner_type_name,
+        name_id: fn_name, generics: gens,
         params: SliceRange { start: pstart, count: pcnt },
         ret_type: ret_te, span: sp,
     });
@@ -1223,7 +1234,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     }
 
     if atTok(toks, ps, TOK_KW_FUNC) {
-        let sid = parseFnSig(toks, ps, ast, pool, diags);
+        let sid = parseFnSig(toks, ps, ast, pool, diags, true);
         let body = parseBlock(toks, ps, ast, pool, diags);
         var d = declZero(DECL_FUNC, sp);
         d.is_pub = is_pub; d.layout_c = layout_c; d.owner_mod = owner_mod; d.attrs = arange;
@@ -1233,7 +1244,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     }
     if eatTok(toks, ps, TOK_KW_EXPORT) {
         let abi = expectTok(toks, ps, TOK_STRING, pool, diags);
-        let sid = parseFnSig(toks, ps, ast, pool, diags);
+        let sid = parseFnSig(toks, ps, ast, pool, diags, true);
         let body = parseBlock(toks, ps, ast, pool, diags);
         var d = declZero(DECL_FUNC, sp);
         d.is_pub = is_pub; d.layout_c = layout_c; d.is_flag = true; d.abi_id = abi.text_id;
@@ -1308,7 +1319,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         var msigs = List.new!(i32)();
         while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
             let before = ps.pos;
-            msigs.push(parseFnSig(toks, ps, ast, pool, diags));
+            msigs.push(parseFnSig(toks, ps, ast, pool, diags, false));
             let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
             if ps.pos == before { let _ = bumpTok(toks, ps); }
         }
@@ -1361,7 +1372,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         var sigs = List.new!(i32)();
         while !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
             let before = ps.pos;
-            sigs.push(parseFnSig(toks, ps, ast, pool, diags));
+            sigs.push(parseFnSig(toks, ps, ast, pool, diags, false));
             let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
             if ps.pos == before { let _ = bumpTok(toks, ps); }
         }

@@ -1,0 +1,7 @@
+// EXPECT_ERROR: cannot be type-qualified
+struct Foo { x: i32 }
+
+@test
+func Foo.check() {}
+
+func main() {}

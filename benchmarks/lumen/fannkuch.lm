@@ -14,7 +14,7 @@ func main() {
         perm1[i] = i;
     }
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     var max_flips: i64 = 0i64;
     var checksum: i64 = 0i64;
     var perm_count: i64 = 0i64;

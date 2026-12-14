@@ -1,0 +1,45 @@
+// EXPECT_STDOUT: ok
+import items.{Item};
+import lib;
+import std.io;
+
+type LocalItem = Item;
+type LocalWidget = lib.Widget;
+
+func callWidget(f: func(i64) -> lib.Widget, x: i64) -> i64 {
+    return f(x).id;
+}
+
+func main() {
+    // Module-qualified Type.fn calls
+    let w1 = lib.Widget.new(5i64);
+    if w1.id != 105i64 { panic("lib.Widget.new"); }
+
+    let w2 = lib.WidgetAlias.new(7i64);
+    if w2.id != 107i64 { panic("lib.WidgetAlias.new"); }
+
+    let w3 = LocalWidget.new(9i64);
+    if w3.id != 109i64 { panic("LocalWidget.new"); }
+
+    let h1 = lib.Holder.new!(i64)(20);
+    let h2 = lib.Holder.new(22i64);
+    if h1.val + h2.val != 42i64 { panic("lib.Holder.new"); }
+
+    match lib.Mode.defaultMode() {
+        lib.Mode.Safe => {}
+        lib.Mode.Fast => { panic("defaultMode"); }
+    }
+
+    // Module-qualified function-pointer value
+    let wf: func(i64) -> lib.Widget = lib.Widget.new;
+    if wf(1i64).id != 101i64 { panic("lib.Widget.new fnptr"); }
+    if callWidget(lib.WidgetAlias.new, 2i64) != 102i64 { panic("lib.WidgetAlias.new fnptr"); }
+
+    // Item-imported Type.fn calls & fnptr
+    let it1 = Item.new(11);
+    let it2 = LocalItem.new(13);
+    let itf: func(i32) -> Item = Item.new;
+    if it1.n + it2.n + itf(18).n != 42 { panic("Item.new"); }
+
+    io.printf("ok\n");
+}

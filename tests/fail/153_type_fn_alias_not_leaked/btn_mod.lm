@@ -1,0 +1,7 @@
+import types_mod;
+
+pub type Btn = types_mod.Btn;
+
+pub func Btn.new(id: i32) -> Btn {
+    return types_mod.Btn { id: id };
+}

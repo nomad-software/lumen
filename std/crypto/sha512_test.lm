@@ -63,7 +63,7 @@ func test_sha512_and_sha384_streaming_and_boundaries() {
         for i in 0usize..n { data.push(cast!(u8)((i * 17usize + 3usize) & 0xFFusize)); }
 
         let exp512 = hash(data);
-        var st512 = sha512New();
+        var st512 = Sha512.new();
         var pos: usize = 0usize;
         while pos < data.len() {
             var end = pos + 19usize;
@@ -74,7 +74,7 @@ func test_sha512_and_sha384_streaming_and_boundaries() {
         assert.eqBytes(st512.finish(), exp512, "SHA-512 19-byte streaming matches one-shot");
 
         let exp384 = hash384(data);
-        var st384 = sha384New();
+        var st384 = Sha512.new384();
         pos = 0usize;
         while pos < data.len() {
             var end = pos + 137usize;
@@ -86,12 +86,12 @@ func test_sha512_and_sha384_streaming_and_boundaries() {
     }
 
     // Streaming with empty writes
-    var s5 = sha512New();
+    var s5 = Sha512.new();
     let empty: [0]u8 = [];
     s5.write(empty);
     assert.eqStr(hex.encode(s5.finish()), hashHex(empty), "SHA-512 empty streaming");
 
-    var s3 = sha384New();
+    var s3 = Sha512.new384();
     s3.write(empty);
     assert.eqStr(hex.encode(s3.finish384()), hash384Hex(empty), "SHA-384 empty streaming");
 }

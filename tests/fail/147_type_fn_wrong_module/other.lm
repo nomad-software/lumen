@@ -1,0 +1,3 @@
+pub struct Other {
+    pub x: i32,
+}

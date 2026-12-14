@@ -367,7 +367,7 @@ func test_rows_stmt_conn_driver_interfaces() {
 
 @test
 func test_conn_pool_acquire_release_reuse_and_exhaustion() {
-    let pool = connPoolNew!(MockConn)("postgres://test", 2usize, okOpener);
+    let pool = ConnPool.new!(MockConn)("postgres://test", 2usize, okOpener);
     assert.eqUsize(pool.idleCount(), 0usize, "initial idleCount is 0");
 
     // Acquire up to max_open = 2
@@ -418,7 +418,7 @@ func test_conn_pool_acquire_release_reuse_and_exhaustion() {
 
 @test
 func test_conn_pool_zero_max_open_clamps_to_one() {
-    let pool = connPoolNew!(MockConn)("sqlite://mem", 0usize, okOpener);
+    let pool = ConnPool.new!(MockConn)("sqlite://mem", 0usize, okOpener);
     var c1 = assert.isOk!(MockConn, Error)(pool.acquire(), "clamped max_open=1 allows 1st acquire");
     c1.id = 77i64;
 
@@ -438,7 +438,7 @@ func test_conn_pool_zero_max_open_clamps_to_one() {
 
 @test
 func test_conn_pool_opener_failure_rolls_back_in_use() {
-    let pool = connPoolNew!(MockConn)("unreachable://host", 2usize, failingOpener);
+    let pool = ConnPool.new!(MockConn)("unreachable://host", 2usize, failingOpener);
 
     // Fail 5 times (more than max_open=2): every attempt must see ConnectionFailed, NOT PoolExhausted
     for _ in 0usize..5usize {
@@ -454,7 +454,7 @@ func test_conn_pool_opener_failure_rolls_back_in_use() {
 @test
 func test_conn_pool_closed_conn_and_concurrent_use() {
     // Closed connection handling
-    let pool1 = connPoolNew!(MockConn)("test://closed", 2usize, okOpener);
+    let pool1 = ConnPool.new!(MockConn)("test://closed", 2usize, okOpener);
     var c = assert.isOk!(MockConn, Error)(pool1.acquire(), "acquire conn");
     c.close();
     assert.isTrue(c.ping().isErr(), "closed conn ping fails");
@@ -464,7 +464,7 @@ func test_conn_pool_closed_conn_and_concurrent_use() {
     assert.eqUsize(pool1.idleCount(), 1usize, "released conn returned to pool");
 
     // Concurrent acquire/ping/exec/release across 4 tasks with max_open = 4
-    let pool = connPoolNew!(MockConn)("test://concurrent", 4usize, okOpener);
+    let pool = ConnPool.new!(MockConn)("test://concurrent", 4usize, okOpener);
     let ok_ops = Atomic.new!(i64)(0i64);
 
     scope {

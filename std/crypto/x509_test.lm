@@ -50,7 +50,7 @@ func test_self_signed_ed25519_san_der_pem_and_verify() {
     sans.push(String.from("example.com"));
     sans.push(String.from("*.api.example.com"));
 
-    let cert = assert.isOk(createSelfSignedEd25519(seed, "internal-cn.local", sans), "createSelfSignedEd25519");
+    let cert = assert.isOk(Certificate.createSelfSignedEd25519(seed, "internal-cn.local", sans), "createSelfSignedEd25519");
     assert.eqStr(cert.subject_cn, "internal-cn.local", "subject_cn");
     assert.eqStr(cert.issuer_cn, "internal-cn.local", "issuer_cn");
     assert.eqUsize(cert.dns_names.len(), 2usize, "2 SAN dns_names");
@@ -74,14 +74,14 @@ func test_self_signed_ed25519_san_der_pem_and_verify() {
     assert.isFalse(verifyEd25519(cert, wrong_pk), "wrong issuer key fails verifyEd25519");
 
     // DER round-trip
-    let reparsed_der = assert.isOk(parseDer(cert.der), "parseDer round-trip");
+    let reparsed_der = assert.isOk(Certificate.parseDer(cert.der), "parseDer round-trip");
     assert.eqStr(reparsed_der.subject_cn, "internal-cn.local", "DER round-trip subject_cn");
     assert.eqUsize(reparsed_der.dns_names.len(), 2usize, "DER round-trip SAN count");
     assert.isTrue(verifyEd25519(reparsed_der, expected_pk), "DER round-trip verifies");
 
     // PEM round-trip
     let pem_text = pem.encode("CERTIFICATE", cert.der);
-    let reparsed_pem = assert.isOk(parsePem(pem_text), "parsePem round-trip");
+    let reparsed_pem = assert.isOk(Certificate.parsePem(pem_text), "parsePem round-trip");
     assert.eqStr(reparsed_pem.subject_cn, "internal-cn.local", "PEM round-trip subject_cn");
     assert.eqStr(reparsed_pem.issuer_cn, "internal-cn.local", "PEM round-trip issuer_cn");
     assert.isTrue(reparsed_pem.matchesHost("v2.api.example.com"), "PEM round-trip matchesHost");
@@ -97,7 +97,7 @@ func test_self_signed_ed25519_san_der_pem_and_verify() {
 func test_self_signed_without_san_falls_back_to_cn() {
     let seed: [32]u8 = [0x99u8; 32];
     let no_sans = List.new!(String)();
-    let cert = assert.isOk(createSelfSignedEd25519(seed, "*.svc.local", no_sans), "create without SAN");
+    let cert = assert.isOk(Certificate.createSelfSignedEd25519(seed, "*.svc.local", no_sans), "create without SAN");
     assert.eqUsize(cert.dns_names.len(), 0usize, "no SAN entries");
     assert.isTrue(cert.matchesHost("auth.svc.local"), "falls back to wildcard subject_cn");
     assert.isFalse(cert.matchesHost("a.b.svc.local"), "multi-label rejected against CN");
@@ -111,23 +111,23 @@ func test_x509_error_paths() {
     let short_seed: [16]u8 = [0u8; 16];
     let empty_sans = List.new!(String)();
     assert.eqI64(
-        cast!(i64)(errTag(assert.isErr(createSelfSignedEd25519(short_seed, "cn", empty_sans), "short seed"))),
+        cast!(i64)(errTag(assert.isErr(Certificate.createSelfSignedEd25519(short_seed, "cn", empty_sans), "short seed"))),
         1i64,
         "short seed returns InvalidDer"
     );
 
     // parseDer on empty, non-SEQUENCE, truncated DER
     let empty: [0]u8 = [];
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(empty), "empty der"))), 1i64, "empty der -> InvalidDer");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(empty), "empty der"))), 1i64, "empty der -> InvalidDer");
 
     let wrong_tag: [4]u8 = [0x04u8, 0x02u8, 0x01u8, 0x02u8];
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(wrong_tag), "wrong tag"))), 1i64, "non-SEQUENCE -> InvalidDer");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(wrong_tag), "wrong tag"))), 1i64, "non-SEQUENCE -> InvalidDer");
 
     // Truncated valid cert DER
     let seed: [32]u8 = [0x11u8; 32];
-    let cert = assert.isOk(createSelfSignedEd25519(seed, "a.test", empty_sans), "cert");
+    let cert = assert.isOk(Certificate.createSelfSignedEd25519(seed, "a.test", empty_sans), "cert");
     let half = cert.der.len() / 2usize;
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(cert.der[0usize..half]), "truncated der"))), 1i64, "truncated -> InvalidDer");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(cert.der[0usize..half]), "truncated der"))), 1i64, "truncated -> InvalidDer");
 
     // Outer SEQUENCE with empty signatureValue BIT STRING (value_len == 0)
     var bad_cert_body = List.new!(u8)();
@@ -137,14 +137,14 @@ func test_x509_error_paths() {
     asn1.appendTlv(bad_cert_body, 0x03u8, empty_seq); // empty BIT STRING
     var bad_cert = List.new!(u8)();
     asn1.appendTlv(bad_cert, 0x30u8, bad_cert_body);
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parseDer(bad_cert), "empty sig bitstring"))), 1i64, "empty sig bitstring -> InvalidDer");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(bad_cert), "empty sig bitstring"))), 1i64, "empty sig bitstring -> InvalidDer");
 
     // parsePem on invalid PEM text -> InvalidPem
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parsePem("not a pem block at all"), "invalid pem"))), 2i64, "garbage -> InvalidPem");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parsePem("not a pem block at all"), "invalid pem"))), 2i64, "garbage -> InvalidPem");
 
     // Valid PEM wrapping invalid DER -> InvalidDer
     let bad_pem = pem.encode("CERTIFICATE", wrong_tag);
-    assert.eqI64(cast!(i64)(errTag(assert.isErr(parsePem(bad_pem), "pem with bad der"))), 1i64, "valid pem bad der -> InvalidDer");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parsePem(bad_pem), "pem with bad der"))), 1i64, "valid pem bad der -> InvalidDer");
 
     // Touch all Error variants for coverage
     assert.eqI64(cast!(i64)(errTag(Error.UnsupportedAlgorithm)), 3i64, "UnsupportedAlgorithm variant");

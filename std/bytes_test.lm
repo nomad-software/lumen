@@ -161,7 +161,7 @@ func testSplitTrimRepeatReplace() {
 
 @test
 func testByteBuffer() {
-    var bb = byteBufferNew();
+    var bb = ByteBuffer.new();
     assert.eqUsize(bb.len(), 0usize, "new len 0");
     assert.eqUsize(bb.remaining(), 0usize, "new remaining 0");
     assert.isNone!(u8)(bb.readByte(), "readByte on empty");
@@ -223,8 +223,8 @@ func testByteBuffer() {
     bb.writeStr("hi");
     assert.eqUsize(bb.remaining(), 2usize, "reuse after reset");
 
-    // byteBufferWithCap and byteBufferFromSlice and intoList
-    var cap_bb = byteBufferWithCap(64usize);
+    // ByteBuffer.withCap and ByteBuffer.fromSlice and intoList
+    var cap_bb = ByteBuffer.withCap(64usize);
     assert.eqUsize(cap_bb.len(), 0usize, "withCap len 0");
     cap_bb.writeStr("xyz");
     let _ = cap_bb.readByte();
@@ -232,7 +232,7 @@ func testByteBuffer() {
     let list1 = cap_bb.intoList();
     assert.eqBytes(list1, "xyz".bytes(), "intoList full");
 
-    var from_bb = byteBufferFromSlice("hello".bytes());
+    var from_bb = ByteBuffer.fromSlice("hello".bytes());
     assert.eqUsize(from_bb.len(), 5usize, "fromSlice len");
     assert.eqUsize(from_bb.remaining(), 5usize, "fromSlice remaining");
     from_bb.truncate(2usize);

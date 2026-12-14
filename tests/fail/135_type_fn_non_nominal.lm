@@ -1,0 +1,8 @@
+// EXPECT_ERROR: only be defined for a struct, enum, or type alias
+const LIMIT: i32 = 10;
+
+func LIMIT.new() -> i32 {
+    return 0;
+}
+
+func main() {}

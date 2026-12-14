@@ -1,0 +1,249 @@
+// EXPECT_STDOUT: ok
+import std.alloc;
+import std.collections;
+import std.collections.{insert, len};
+import std.io;
+
+struct Counter {
+    val: i64,
+}
+
+func Counter.new() -> Counter {
+    return Counter { val: 0i64 };
+}
+
+func Counter.withValue(v: i64) -> Counter {
+    return Counter { val: v };
+}
+
+// Type-qualified function named `drop` is a normal static function, not a destructor.
+func Counter.drop() -> i64 {
+    return 77i64;
+}
+
+// Coexists with UFCS method of the same name.
+func Counter.reset() -> i64 {
+    return 99i64;
+}
+
+func reset(self: inout Counter) {
+    self.val = 0i64;
+}
+
+func inc(self: inout Counter, d: i64) {
+    self.val += d;
+}
+
+// Second struct in the same module with its own `.new()`.
+struct Tag {
+    code: i32,
+}
+
+func Tag.new() -> Tag {
+    return Tag { code: 42 };
+}
+
+// Free function with the same name coexists in the flat module scope.
+func new() -> i32 {
+    return 123;
+}
+
+// Enum with both variants and type-qualified static functions.
+enum Color {
+    Rgb(u8, u8, u8),
+    Black,
+}
+
+func Color.red() -> Color {
+    return Color.Rgb(255u8, 0u8, 0u8);
+}
+
+func Color.fromCode(code: i32) -> Option!(Color) {
+    if code == 0 { return Some(Color.Black); }
+    if code == 1 { return Some(Color.red()); }
+    return None;
+}
+
+// Generic struct with generic type-qualified constructors.
+struct Boxed!(T) {
+    inner: T,
+}
+
+func Boxed.new!(T)(v: own T) -> Boxed!(T) {
+    return Boxed!(T) { inner: v };
+}
+
+struct PairBox!(A, B) {
+    a: Option!(A),
+    b: Option!(B),
+}
+
+func PairBox.empty!(A, B)() -> PairBox!(A, B) {
+    let ea: Option!(A) = None;
+    let eb: Option!(B) = None;
+    return PairBox!(A, B) { a: ea, b: eb };
+}
+
+type Cnt = Counter;
+type Col = Color;
+type IntBox = Boxed!(i64);
+type IntPair = PairBox!(i32, bool);
+type IntMap = collections.Map!(i64, String);
+
+// Alias-scoped static functions on struct alias (both adding new and overriding)
+type FancyCounter = Counter;
+func FancyCounter.ten() -> FancyCounter {
+    return Counter.withValue(10i64);
+}
+func FancyCounter.new() -> FancyCounter {
+    return Counter.withValue(1i64);
+}
+
+// Alias-scoped static functions on primitive alias + chained alias
+type Meters = f64;
+func Meters.fromKm(km: f64) -> Meters {
+    return km * 1000.0;
+}
+type Dist = Meters;
+
+// Built-in type aliases (with and without custom alias-scoped statics)
+type Str = String;
+func Str.dash() -> Str {
+    return String.from("-");
+}
+type Ints = List!(i32);
+type BoxI64 = Alloc!(i64);
+type RcI64 = Rc!(i64);
+type AtomU8 = Atomic!(u8);
+type MtxI64 = Mutex!(i64);
+type MyArena = alloc.Arena;
+type MyChar = char;
+
+func invokeMaker(f: func(i64) -> Counter, v: i64) -> i64 {
+    let c = f(v);
+    return c.val;
+}
+
+func main() {
+    var c = Counter.new();
+    if c.val != 0i64 { panic("Counter.new"); }
+    c.inc(5i64);
+    if c.val != 5i64 { panic("inc"); }
+    c.reset();
+    if c.val != 0i64 { panic("ufcs reset"); }
+    if Counter.reset() != 99i64 { panic("static reset"); }
+    if Counter.drop() != 77i64 { panic("static drop"); }
+
+    let c2 = Counter.withValue(15i64);
+    if c2.val != 15i64 { panic("Counter.withValue"); }
+
+    let t = Tag.new();
+    if t.code != 42 { panic("Tag.new"); }
+    if new() != 123 { panic("free new"); }
+
+    // Enum static functions
+    match Color.red() {
+        Color.Rgb(r, g, b) => {
+            if r != 255u8 || g != 0u8 || b != 0u8 { panic("Color.red"); }
+        }
+        Color.Black => { panic("unexpected Black"); }
+    }
+    match Color.fromCode(0) {
+        Some(Color.Black) => {}
+        _ => { panic("Color.fromCode(0)"); }
+    }
+
+    // Generic type-qualified calls (explicit, arg-inferred, expected-type-inferred)
+    let b1 = Boxed.new!(i64)(11);
+    let b2 = Boxed.new(22i64);
+    if b1.inner + b2.inner != 33i64 { panic("Boxed.new"); }
+
+    let p1 = PairBox.empty!(i32, bool)();
+    let p2: PairBox!(i32, bool) = PairBox.empty();
+    let p3 = IntPair.empty();
+    if p1.a.isSome() || p2.b.isSome() || p3.a.isSome() { panic("PairBox.empty"); }
+
+    var m = IntMap.new();
+    let _ = m.insert(1i64, String.from("one"));
+    if m.len() != 1usize { panic("IntMap.new"); }
+
+    // Type aliases (direct, alias-defined, overridden, fallback, primitive, chained)
+    let ca = Cnt.withValue(88i64);
+    if ca.val != 88i64 { panic("Cnt.withValue"); }
+    if FancyCounter.ten().val != 10i64 { panic("FancyCounter.ten"); }
+    if FancyCounter.new().val != 1i64 { panic("FancyCounter.new override"); }
+    if FancyCounter.withValue(77i64).val != 77i64 { panic("FancyCounter fallback"); }
+    if Counter.new().val != 0i64 { panic("Counter.new unaffected"); }
+
+    let d1 = Meters.fromKm(2.5);
+    let d2 = Dist.fromKm(1.5);
+    let fm: func(f64) -> Meters = Dist.fromKm;
+    if d1 != 2500.0 || d2 != 1500.0 || fm(3.0) != 3000.0 { panic("Meters/Dist"); }
+
+    let ba = IntBox.new(55);
+    if ba.inner != 55i64 { panic("IntBox.new"); }
+    match Col.red() {
+        Col.Rgb(r, _, _) => { if r != 255u8 { panic("Col.red"); } }
+        Col.Black => { panic("unexpected"); }
+    }
+
+    // Built-in type aliases
+    let s0 = Str.new();
+    let s1 = Str.from("hi");
+    let s2 = Str.dash();
+    if s0.len() != 0usize || s1.len() != 2usize || s2.len() != 1usize { panic("Str alias"); }
+
+    var xs = Ints.new();
+    xs.push(10);
+    var ys = Ints.withCap(4usize);
+    ys.push(20);
+    if xs.len() != 1usize || ys.len() != 1usize { panic("Ints alias"); }
+
+    let bx = BoxI64.new(42);
+    if bx.intoInner() != 42i64 { panic("BoxI64 alias"); }
+    let rc = RcI64.new(12);
+    var rc_v = 0i64;
+    rc.with(func(v: in i64) { rc_v = v; });
+    if rc_v != 12i64 { panic("RcI64 alias"); }
+
+    let at = AtomU8.new(5);
+    if at.load() != 5u8 { panic("AtomU8 alias"); }
+
+    let mx = MtxI64.new(99);
+    var mx_v = 0i64;
+    mx.lock(func(v: inout i64) { mx_v = v; });
+    if mx_v != 99i64 { panic("MtxI64 alias"); }
+
+    var ar = MyArena.new();
+    var ls = Ints.newIn(ar.allocator());
+    ls.push(7);
+    if ls.len() != 1usize { panic("MyArena / Ints.newIn"); }
+
+    match MyChar.fromU32(65u32) {
+        Some(ch) => { if ch != 'A' { panic("MyChar"); } }
+        None => { panic("MyChar None"); }
+    }
+
+    // Function-pointer values (direct & through alias)
+    let f0: func() -> Counter = Counter.new;
+    let f1: func() -> Counter = Cnt.new;
+    let f2: func() -> FancyCounter = FancyCounter.new;
+    if f0().val != 0i64 || f1().val != 0i64 || f2().val != 1i64 { panic("fnptr"); }
+    if invokeMaker(Counter.withValue, 64i64) != 64i64 { panic("callback"); }
+
+    // Inside scope / spawn
+    var spawn_res = Atomic.new!(i64)(0i64);
+    scope {
+        spawn {
+            let sc = Counter.withValue(321i64);
+            spawn_res.store(sc.val);
+        }
+    }
+    if spawn_res.load() != 321i64 { panic("spawn"); }
+
+    // Local variable shadowing type name still resolves to local
+    let Tag = Counter.withValue(7i64);
+    if Tag.val != 7i64 { panic("shadow"); }
+
+    io.printf("ok\n");
+}

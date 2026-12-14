@@ -40,7 +40,7 @@ func makeMt(m: in str, s: in str) -> MediaType {
 
 // Looks up a `MediaType` for a file extension (with or without a leading `.`, case-insensitive).
 // Returns `None` if the extension is not recognized.
-pub func fromExtension(ext_in: in str) -> Option!(MediaType) {
+pub func MediaType.fromExtension(ext_in: in str) -> Option!(MediaType) {
     var ext = strings.toAsciiLower(ext_in);
     if strings.startsWith(ext, ".") {
         ext = sliceStr(ext.bytes(), 1usize, ext.len());
@@ -72,7 +72,7 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
 // `"multipart/form-data; boundary=\"abc\""`.
 // Normalizes the type and subtype to ASCII lowercase and strips optional surrounding quotes
 // from `charset` and `boundary` parameters. Returns `None` if the `main/sub` type is missing or malformed.
-pub func parseContentType(header: in str) -> Option!(MediaType) {
+pub func MediaType.parse(header: in str) -> Option!(MediaType) {
     let parts = strings.split(header, ";");
     if parts.len() == 0usize { return None; }
     let main_part = strings.trim(parts[0usize]);

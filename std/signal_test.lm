@@ -14,13 +14,13 @@ func testSignalConstants() {
 @test
 func testListenRaiseSelfAndRecvUsr1AndUsr2() {
     // SIGUSR1 listen -> raiseSelf -> recv
-    var l1 = assert.isOk(listen(SIGUSR1), "listen SIGUSR1");
+    var l1 = assert.isOk(Listener.listen(SIGUSR1), "listen SIGUSR1");
     let _ = assert.isOk(raiseSelf(SIGUSR1), "raiseSelf SIGUSR1");
     let got1 = assert.isSome(l1.recv(), "recv SIGUSR1");
     assert.eqI64(cast!(i64)(got1), cast!(i64)(SIGUSR1), "received SIGUSR1");
 
     // SIGUSR2 listen -> multiple raiseSelf -> recv twice
-    var l2 = assert.isOk(listen(SIGUSR2), "listen SIGUSR2");
+    var l2 = assert.isOk(Listener.listen(SIGUSR2), "listen SIGUSR2");
     let _ = assert.isOk(raiseSelf(SIGUSR2), "raiseSelf SIGUSR2 #1");
     let _ = assert.isOk(raiseSelf(SIGUSR2), "raiseSelf SIGUSR2 #2");
     let g2a = assert.isSome(l2.recv(), "recv SIGUSR2 #1");
@@ -31,8 +31,8 @@ func testListenRaiseSelfAndRecvUsr1AndUsr2() {
 
 @test
 func testInvalidSignalReturnsError() {
-    let _ = assert.isErr(listen(-1), "listen(-1) returns Err");
-    let _ = assert.isErr(listen(9999), "listen(9999) returns Err");
+    let _ = assert.isErr(Listener.listen(-1), "Listener.listen(-1) returns Err");
+    let _ = assert.isErr(Listener.listen(9999), "Listener.listen(9999) returns Err");
     let _ = assert.isErr(raiseSelf(-1), "raiseSelf(-1) returns Err");
     let _ = assert.isErr(raiseSelf(9999), "raiseSelf(9999) returns Err");
 }

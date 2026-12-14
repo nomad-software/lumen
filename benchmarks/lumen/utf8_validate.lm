@@ -18,7 +18,7 @@ func main() {
     }
 
     var ok_count: u64 = 0u64;
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     for _ in 0..20 {
         if utf8.isValid(data) {
             ok_count += 1u64;

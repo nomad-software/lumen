@@ -41,7 +41,7 @@ pub func resolveHost(host: in str) -> Result!(List!(ip.Addr), String) {
     let lines = strings.splitLines(lines_buf);
     var out = List.new!(ip.Addr)();
     for i in 0usize..lines.len() {
-        match ip.parse(lines[i]) {
+        match ip.Addr.parse(lines[i]) {
             Ok(a) => { out.push(a); }
             Err(_) => {}
         }
@@ -66,7 +66,7 @@ func drop(self: inout TcpStream) {
 }
 
 // Opens a TCP connection to `host:port`.
-pub func tcpConnect(host: in str, port: u16) -> Result!(TcpStream, String) {
+pub func TcpStream.connect(host: in str, port: u16) -> Result!(TcpStream, String) {
     let fd = unsafe(lm_rt_tcp_connect(host.bytes(), port));
     if fd < 0 { return Err(lastErr("tcpConnect")); }
     return Ok(TcpStream { fd: fd });
@@ -145,7 +145,7 @@ func drop(self: inout TcpListener) {
 }
 
 // Binds and listens for incoming TCP connections on `host:port` (`port = 0` selects an ephemeral port).
-pub func tcpBind(host: in str, port: u16) -> Result!(TcpListener, String) {
+pub func TcpListener.bind(host: in str, port: u16) -> Result!(TcpListener, String) {
     let fd = unsafe(lm_rt_tcp_bind(host.bytes(), port));
     if fd < 0 { return Err(lastErr("tcpBind")); }
     return Ok(TcpListener { fd: fd });
@@ -199,7 +199,7 @@ func drop(self: inout UdpSocket) {
 }
 
 // Binds a UDP socket on `host:port` (`port = 0` selects an ephemeral port).
-pub func udpBind(host: in str, port: u16) -> Result!(UdpSocket, String) {
+pub func UdpSocket.bind(host: in str, port: u16) -> Result!(UdpSocket, String) {
     let fd = unsafe(lm_rt_udp_bind(host.bytes(), port));
     if fd < 0 { return Err(lastErr("udpBind")); }
     return Ok(UdpSocket { fd: fd });
@@ -252,7 +252,7 @@ pub func close(self: inout UdpSocket) {
 
 // Sends a basic HTTP/1.1 request to `url_str` with `method` and `body`, returning raw response bytes.
 pub func httpRequest(method: in str, url_str: in str, body: in [u8]) -> Result!(List!(u8), String) {
-    let u = url.parse(url_str)?;
+    let u = url.Url.parse(url_str)?;
     var port: u16 = 80u16;
     if u.port.len() > 0usize {
         match parse.toU32(u.port) {
@@ -260,7 +260,7 @@ pub func httpRequest(method: in str, url_str: in str, body: in [u8]) -> Result!(
             Err(_) => { return Err(String.from("invalid port")); }
         }
     }
-    var stream = tcpConnect(u.host, port)?;
+    var stream = TcpStream.connect(u.host, port)?;
     stream.setTimeoutMs(10000u64)?;
     var req = String.from(method);
     req.push(' ');

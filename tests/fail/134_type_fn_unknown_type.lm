@@ -1,0 +1,6 @@
+// EXPECT_ERROR: unknown type
+func Missing.new() -> i32 {
+    return 0;
+}
+
+func main() {}

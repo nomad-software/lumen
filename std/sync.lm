@@ -2,7 +2,7 @@
 // Note: `SendError`, `TrySendError`, and `TryRecvError` are compiler-injected into `std.sync`.
 
 import std.mem;
-import std.mem.{UnsafeCell, unsafeCellNew, get};
+import std.mem.{UnsafeCell, get};
 
 // Atomic memory ordering semantics for synchronization operations.
 pub enum MemoryOrder {
@@ -40,7 +40,7 @@ pub struct RwLock!(T: Send) {
 unsafe impl!(T: Send) Send for RwLock!(T);
 
 // Creates a new `RwLock` wrapping `val`.
-pub func rwLockNew!(T: Send)(val: own T) -> RwLock!(T) {
+pub func RwLock.new!(T: Send)(val: own T) -> RwLock!(T) {
     let st = RwState {
         readers: 0usize,
         writer: false,
@@ -49,7 +49,7 @@ pub func rwLockNew!(T: Send)(val: own T) -> RwLock!(T) {
     };
     return RwLock!(T) {
         state: Mutex.new!(RwState)(st),
-        cell: unsafeCellNew!(T)(val),
+        cell: UnsafeCell.new!(T)(val),
     };
 }
 
@@ -161,7 +161,7 @@ pub struct WaitGroup {
 }
 
 // Creates a new `WaitGroup` initialized with a counter of zero.
-pub func waitGroupNew() -> WaitGroup {
+pub func WaitGroup.new() -> WaitGroup {
     return WaitGroup {
         state: Mutex.new!(WgState)(WgState { count: 0i64, waiters: List.new!(Sender!(u8))() }),
     };
@@ -223,7 +223,7 @@ pub struct Once {
 }
 
 // Creates a new uninitialized `Once` instance.
-pub func onceNew() -> Once {
+pub func Once.new() -> Once {
     return Once {
         done_fast: Atomic.new!(u8)(0u8),
         state: Mutex.new!(OnceState)(OnceState { status: 0u8, waiters: List.new!(Sender!(u8))() }),
@@ -289,7 +289,7 @@ pub struct Barrier {
 
 // Creates a new `Barrier` requiring `n` tasks per phase.
 // Values of `n == 0` are clamped to `1`.
-pub func barrierNew(n: usize) -> Barrier {
+pub func Barrier.new(n: usize) -> Barrier {
     var t = n;
     if t == 0usize { t = 1usize; }
     return Barrier {
@@ -345,7 +345,7 @@ pub struct Semaphore {
 }
 
 // Creates a new `Semaphore` initialized with `permits` available permits.
-pub func semaphoreNew(permits: usize) -> Semaphore {
+pub func Semaphore.new(permits: usize) -> Semaphore {
     return Semaphore {
         state: Mutex.new!(SemState)(SemState {
             permits: permits,
@@ -409,7 +409,7 @@ pub struct ReusePool!(T: Send) {
 
 // Creates a new empty `ReusePool` retaining up to `max_cap` items.
 // A `max_cap` of `0` creates an unbounded pool.
-pub func reusePoolNew!(T: Send)(max_cap: usize) -> ReusePool!(T) {
+pub func ReusePool.new!(T: Send)(max_cap: usize) -> ReusePool!(T) {
     return ReusePool!(T) {
         items: Mutex.new!(List!(T))(List.new!(T)()),
         max_cap: max_cap,

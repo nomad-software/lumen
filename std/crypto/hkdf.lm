@@ -21,7 +21,7 @@ pub func expand(prk: in [u8], info: in [u8], dst: inout [u8]) -> bool {
     var pos: usize = 0usize;
     var ctr: u8 = 1u8;
     while pos < dst.len() {
-        var h = hmac.hmacSha256New(prk);
+        var h = hmac.HmacSha256.new(prk);
         if t_len > 0usize { hmac.write(h, t[0usize..t_len]); }
         hmac.write(h, info);
         let c: [1]u8 = [ctr];

@@ -45,7 +45,7 @@ import types.{
     TY_U8, TY_U16, TY_U32, TY_U64, TY_USIZE,
     TY_F32, TY_F64, TY_STR, TY_CSTR, TY_INT_LIT, TY_FLOAT_LIT,
     TY_ARRAY, TY_SLICE, TY_PTR, TY_TUPLE, TY_FUNC, TY_STRUCT, TY_ENUM, TY_RANGE, TY_PARAM, TY_IFACE, TY_SELF,
-    BTY_OPTION, BTY_RESULT, BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA,
+    BTY_NONE, BTY_OPTION, BTY_RESULT, BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA,
     BTY_ATOMIC, BTY_MUTEX, BTY_SENDER, BTY_RECEIVER, BTY_SEND_IFACE, BTY_ITERABLE_IFACE,
     BTY_FMT_WRITER_IFACE, BTY_FORMAT_IFACE, BTY_FMT_ERROR, BTY_ALLOC_ERROR, BTY_SEND_ERROR,
     BTY_TRY_SEND_ERROR, BTY_TRY_RECV_ERROR, BTY_UTF8_ERROR,
@@ -88,12 +88,19 @@ pub struct BenchEntry {
     pub span: Span,
 }
 
+pub struct TypeFnEntry {
+    pub type_sym: SymId,
+    pub name_id: StrId,
+    pub fn_sym: SymId,
+}
+
 pub struct Sema {
     pub next_closure_id: i32,
     pub next_spawn_id: i32,
     pub confs_ready: bool,
 
     pub scope_entries: List!(ModScopeEntry),
+    pub type_fns: List!(TypeFnEntry),
     pub confs: List!(Conformance),
     pub tests: List!(TestEntry),
     pub benchmarks: List!(BenchEntry),
@@ -162,6 +169,98 @@ func modScopeAdd(s: inout Sema, mod_id: i32, name_id: StrId, sym: SymId, target_
         target_mod: target_mod,
         is_import: is_import,
     });
+}
+
+pub func semaFindTypeFn(s: in Sema, type_sym: SymId, name_id: StrId) -> SymId {
+    if type_sym < 0 { return -1; }
+    for i in 0usize..s.type_fns.len() {
+        let e = s.type_fns[i];
+        if e.type_sym == type_sym && e.name_id == name_id {
+            return e.fn_sym;
+        }
+    }
+    return -1;
+}
+
+pub func semaFindTypeFnChain(s: in Sema, tc: in TypeCtx, start_sym: SymId, name_id: StrId) -> SymId {
+    var cur = start_sym;
+    var depth: i32 = 0;
+    while cur >= 0 && depth < 64 {
+        let hit = semaFindTypeFn(s, cur, name_id);
+        if hit >= 0 { return hit; }
+        let si = tc.syms[cast!(usize)(cur)];
+        if si.kind != SYM_TYPE_ALIAS { break; }
+        if si.alias_target_sym >= 0 {
+            cur = si.alias_target_sym;
+        } else if si.ty >= 0 {
+            let at = tc.types[cast!(usize)(si.ty)];
+            if (at.kind == TY_STRUCT || at.kind == TY_ENUM) && at.sym >= 0 {
+                cur = at.sym;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        depth += 1;
+    }
+    return -1;
+}
+
+func aliasExpectedForFn(tc: in TypeCtx, orig_sym: SymId, fn_sym: SymId, outer_expected: TypeId) -> TypeId {
+    if outer_expected >= 0 || orig_sym < 0 || fn_sym < 0 { return outer_expected; }
+    let osi = tc.syms[cast!(usize)(orig_sym)];
+    if osi.kind != SYM_TYPE_ALIAS || osi.ty < 0 || typeContainsGeneric(tc, osi.ty) { return outer_expected; }
+    let at = tc.types[cast!(usize)(osi.ty)];
+    if (at.kind != TY_STRUCT && at.kind != TY_ENUM) || at.sym < 0 { return outer_expected; }
+    let fsi = tc.syms[cast!(usize)(fn_sym)];
+    if fsi.ret_ty < 0 { return outer_expected; }
+    let rt = tc.types[cast!(usize)(fsi.ret_ty)];
+    if rt.kind == at.kind && rt.sym == at.sym {
+        return osi.ty;
+    }
+    return outer_expected;
+}
+
+func resolveAliasDirectTargetSym(s: in Sema, tc: in TypeCtx, ast: in AstStore,
+                                 pool: in StrPool, mod_id: i32, te_id: i32) -> SymId {
+    if te_id < 0 { return -1; }
+    let te = ast.texprs[cast!(usize)(te_id)];
+    if te.kind != TYEXPR_PATH || te.is_flag { return -1; }
+    if te.segs.count == 1 {
+        let name_id = ast.ints[cast!(usize)(te.segs.start)];
+        var sym = modScopeFindNonFn(s, tc, mod_id, name_id, false);
+        if sym < 0 { sym = lookupPreludeTypeSym(s, pool, name_id); }
+        return sym;
+    }
+    if te.segs.count == 2 {
+        let alias_id = ast.ints[cast!(usize)(te.segs.start)];
+        let name_id = ast.ints[cast!(usize)(te.segs.start + 1)];
+        let target = modScopeFindModAlias(s, mod_id, alias_id);
+        if target >= 0 {
+            if ast.mods[cast!(usize)(target)].is_builtin_ns {
+                return lookupVirtualModSym(s, pool, ast.mods[cast!(usize)(target)].name_id, name_id);
+            }
+            return modScopeFindNonFn(s, tc, target, name_id, true);
+        }
+    }
+    return -1;
+}
+
+func unwrapNominalTypeSym(tc: in TypeCtx, sym: SymId) -> SymId {
+    if sym < 0 { return -1; }
+    let si = tc.syms[cast!(usize)(sym)];
+    if si.kind == SYM_TYPE_ALIAS && si.ty >= 0 {
+        let at = tc.types[cast!(usize)(si.ty)];
+        if (at.kind == TY_STRUCT || at.kind == TY_ENUM) && at.sym >= 0 {
+            return at.sym;
+        }
+        return -1;
+    }
+    if si.kind == SYM_STRUCT || si.kind == SYM_ENUM {
+        return sym;
+    }
+    return -1;
 }
 
 func modScopeFindNonFn(s: in Sema, tc: in TypeCtx, mod_id: i32, name_id: StrId, only_local: bool) -> SymId {
@@ -244,6 +343,7 @@ pub func semaNew(tc: inout TypeCtx, pool: inout StrPool) -> Sema {
         next_spawn_id: 0,
         confs_ready: false,
         scope_entries: List.new!(ModScopeEntry)(),
+        type_fns: List.new!(TypeFnEntry)(),
         confs: List.new!(Conformance)(),
         tests: List.new!(TestEntry)(),
         benchmarks: List.new!(BenchEntry)(),
@@ -1071,8 +1171,10 @@ func resolveTypeExpr(s: in Sema, mg: in ModGraph, tc: inout TypeCtx, ast: in Ast
                     atp.push(tc.ints[cast!(usize)(si.type_params.start + k)]);
                 }
                 aliased = resolveTypeExpr(s, mg, tc, ast, pool, diags, si.mod_id, ad.a, atp, false);
+                let direct_sym = resolveAliasDirectTargetSym(s, tc, ast, pool, si.mod_id, ad.a);
                 var si2 = tc.syms[cast!(usize)(sym)];
                 si2.ty = aliased;
+                si2.alias_target_sym = direct_sym;
                 si2.alias_state = 2;
                 tc.syms[cast!(usize)(sym)] = si2;
             }
@@ -2306,7 +2408,8 @@ func checkFmtCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: ino
 
 func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout TypeCtx,
                  ast: inout AstStore, pool: inout StrPool, diags: inout DiagList,
-                 call_id: i32, fn_sym: SymId, recv_id: i32, explicit_targs: in List!(TypeId)) -> TypeId {
+                 call_id: i32, fn_sym: SymId, recv_id: i32, explicit_targs: in List!(TypeId),
+                 expected: TypeId) -> TypeId {
     let call = ast.exprs[cast!(usize)(call_id)];
     let fn_si = tc.syms[cast!(usize)(fn_sym)];
 
@@ -2335,6 +2438,20 @@ func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inou
     for i in 0..tpc {
         if i < et_cnt { inferred.push(explicit_targs[cast!(usize)(i)]); }
         else { inferred.push(-1); }
+    }
+    if tpc > 0 && et_cnt == 0 && expected >= 0 && fn_si.ret_ty >= 0 {
+        let rtk = tc.types[cast!(usize)(fn_si.ret_ty)].kind;
+        if rtk == TY_STRUCT || rtk == TY_ENUM {
+            var ret_inf = List.new!(TypeId)();
+            for i in 0..tpc { ret_inf.push(-1); }
+            if unifyType(s, tc, fn_si.ret_ty, expected, MODE_OWN, fn_si.type_params, ret_inf) {
+                for i in 0..tpc {
+                    if ret_inf[cast!(usize)(i)] >= 0 && !typeIsSecondClass(tc, ret_inf[cast!(usize)(i)]) {
+                        inferred[cast!(usize)(i)] = ret_inf[cast!(usize)(i)];
+                    }
+                }
+            }
+        }
     }
 
     var arg_modes = List.new!(i32)();
@@ -2388,6 +2505,15 @@ func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inou
     }
 
     if tpc > 0 {
+        if expected >= 0 {
+            var any_missing = false;
+            for i in 0..tpc {
+                if inferred[cast!(usize)(i)] < 0 { any_missing = true; break; }
+            }
+            if any_missing {
+                let _ = unifyType(s, tc, fn_si.ret_ty, expected, MODE_OWN, fn_si.type_params, inferred);
+            }
+        }
         for i in 0..tpc {
             if inferred[cast!(usize)(i)] < 0 {
                 diagError(diags, pool, call.span, "cannot infer generic type argument in call");
@@ -3246,6 +3372,275 @@ func checkBuiltinMethod(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, t
     return -1;
 }
 
+func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout TypeCtx,
+                            ast: inout AstStore, pool: inout StrPool, diags: inout DiagList,
+                            call_id: i32, bty_id: i32, mname: StrId, argc: i32,
+                            explicit_targs: in List!(TypeId), expected: TypeId, strict_exp: bool) -> TypeId {
+    let call = ast.exprs[cast!(usize)(call_id)];
+    let et_cnt = cast!(i32)(explicit_targs.len());
+
+    if bty_id == BTY_STRING {
+        if strIs(pool, mname, "new") && argc == 0 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.new", -1);
+            return tc.syms[cast!(usize)(s.sym_string)].ty;
+        }
+        if strIs(pool, mname, "newIn") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.newIn", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
+            if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.newIn expects 'Allocator'");
+            }
+            setCallArgMode1(ast, call_id, MODE_OWN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
+            return tc.syms[cast!(usize)(s.sym_string)].ty;
+        }
+        if strIs(pool, mname, "withCap") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.withCap", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
+            if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.withCap expects 'usize'");
+            }
+            return tc.syms[cast!(usize)(s.sym_string)].ty;
+        }
+        if strIs(pool, mname, "from") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.from", -1);
+            let a0 = ast.ints[cast!(usize)(call.list1.start)];
+            let t_str = tc.ty_str;
+            let at = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_str);
+            if !typesCompatible(s, tc, at, tc.ty_str, MODE_IN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "String.from expects 'in str'");
+            }
+            return tc.syms[cast!(usize)(s.sym_string)].ty;
+        }
+        if strIs(pool, mname, "fromIn") && argc == 2 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.fromIn", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
+            if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.fromIn expects 'Allocator'");
+            }
+            let ca1 = ast.ints[cast!(usize)(call.list1.start + 1)]; let t_str = tc.ty_str;
+            let at1 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca1, t_str);
+            if !typesCompatible(s, tc, at1, t_str, MODE_IN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca1)].span, "String.fromIn expects 'in str'");
+            }
+            setCallArgMode2(ast, call_id, MODE_OWN, MODE_IN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
+            return tc.syms[cast!(usize)(s.sym_string)].ty;
+        }
+        if strIs(pool, mname, "fromUtf8") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.fromUtf8", -1);
+            let a0 = ast.ints[cast!(usize)(call.list1.start)];
+            let t_u8 = tc.ty_u8;
+            let sl_u8 = tySlice(tc, t_u8);
+            let at = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, sl_u8);
+            if !typesCompatible(s, tc, at, sl_u8, MODE_IN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "String.fromUtf8 expects 'in [u8]'");
+            }
+            var ra = List.new!(TypeId)();
+            ra.push(tc.syms[cast!(usize)(s.sym_string)].ty);
+            ra.push(tc.syms[cast!(usize)(s.sym_utf8_error)].ty);
+            return tyEnum(tc, s.sym_result, ra);
+        }
+        return -1;
+    }
+    if bty_id == BTY_LIST {
+        var elem: TypeId = -1;
+        if et_cnt == 1 { elem = explicit_targs[0usize]; }
+        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                tc.types[cast!(usize)(expected)].sym == s.sym_list {
+            elem = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        }
+        if elem < 0 {
+            diagError(diags, pool, call.span, "List static constructor requires an explicit type argument");
+            return tc.ty_error;
+        }
+        if typeIsSecondClass(tc, elem) {
+            diagError(diags, pool, call.span, "second-class type cannot be stored in List");
+        }
+        setCallInferred1(tc, ast, call_id, elem);
+        var la = List.new!(TypeId)(); la.push(elem);
+        let l_ty = tyStruct(tc, s.sym_list, la);
+        if strIs(pool, mname, "new") && argc == 0 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.new", -1);
+            return l_ty;
+        }
+        if strIs(pool, mname, "newIn") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.newIn", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
+            if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "List.newIn expects 'Allocator'");
+            }
+            setCallArgMode1(ast, call_id, MODE_OWN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
+            return l_ty;
+        }
+        if strIs(pool, mname, "withCap") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.withCap", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
+            if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "List.withCap expects 'usize'");
+            }
+            return l_ty;
+        }
+        return -1;
+    }
+    if bty_id == BTY_ALLOC {
+        if strIs(pool, mname, "new") && argc == 1 {
+            var exp: TypeId = -1;
+            if et_cnt == 1 { exp = explicit_targs[0usize]; }
+            else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                    tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
+                exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+            }
+            let a0 = ast.ints[cast!(usize)(call.list1.start)];
+            let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
+            var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
+            if typeIsSecondClass(tc, vt) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Alloc");
+            }
+            if (et_cnt == 1 || strict_exp) && exp >= 0 && !typesCompatible(s, tc, vt, exp, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Alloc.new argument type mismatch");
+            }
+            checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
+            setCallArgMode1(ast, call_id, MODE_OWN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Alloc.new", -1);
+            setCallInferred1(tc, ast, call_id, vt);
+            var aa = List.new!(TypeId)(); aa.push(vt);
+            return tyStruct(tc, s.sym_alloc, aa);
+        }
+        if strIs(pool, mname, "newIn") && argc == 2 {
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
+            if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "Alloc.newIn expects 'Allocator'");
+            }
+            var exp: TypeId = -1;
+            if et_cnt == 1 { exp = explicit_targs[0usize]; }
+            else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                    tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
+                exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+            }
+            let a1 = ast.ints[cast!(usize)(call.list1.start + 1)];
+            let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, exp));
+            var a1u = ast.exprs[cast!(usize)(a1)]; a1u.resolved_ty = vt; ast.exprs[cast!(usize)(a1)] = a1u;
+            if typeIsSecondClass(tc, vt) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "second-class value cannot be stored in Alloc");
+            }
+            if (et_cnt == 1 || strict_exp) && exp >= 0 && !typesCompatible(s, tc, vt, exp, MODE_OWN) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "Alloc.newIn argument type mismatch");
+            }
+            checkNotBorrowedStr(s, tc, ast, pool, diags, a1);
+            setCallArgMode2(ast, call_id, MODE_OWN, MODE_OWN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
+            checkCapturePlace(ctx, tc, ast, pool, diags, a1, MODE_OWN);
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Alloc.newIn", -1);
+            setCallInferred1(tc, ast, call_id, vt);
+            var aa = List.new!(TypeId)(); aa.push(vt);
+            return tyStruct(tc, s.sym_alloc, aa);
+        }
+        return -1;
+    }
+    if bty_id == BTY_RC && strIs(pool, mname, "new") && argc == 1 {
+        var exp: TypeId = -1;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
+        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                tc.types[cast!(usize)(expected)].sym == s.sym_rc {
+            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        }
+        let a0 = ast.ints[cast!(usize)(call.list1.start)];
+        let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
+        var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
+        if typeIsSecondClass(tc, vt) {
+            diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Rc");
+        }
+        if (et_cnt == 1 || strict_exp) && exp >= 0 && !typesCompatible(s, tc, vt, exp, MODE_OWN) {
+            diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Rc.new argument type mismatch");
+        }
+        checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
+        setCallArgMode1(ast, call_id, MODE_OWN);
+        checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
+        setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Rc.new", -1);
+        setCallInferred1(tc, ast, call_id, vt);
+        var ra = List.new!(TypeId)(); ra.push(vt);
+        return tyStruct(tc, s.sym_rc, ra);
+    }
+    if bty_id == BTY_ALLOCATOR && strIs(pool, mname, "global") && argc == 0 {
+        setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Allocator.global", -1);
+        return tc.syms[cast!(usize)(s.sym_allocator)].ty;
+    }
+    if bty_id == BTY_ARENA {
+        if strIs(pool, mname, "new") && argc == 0 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.new", -1);
+            return tc.syms[cast!(usize)(s.sym_arena)].ty;
+        }
+        if strIs(pool, mname, "withCap") && argc == 1 {
+            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.withCap", -1);
+            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
+            if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "Arena.withCap expects 'usize'");
+            }
+            return tc.syms[cast!(usize)(s.sym_arena)].ty;
+        }
+        return -1;
+    }
+    if bty_id == BTY_ATOMIC && strIs(pool, mname, "new") && argc == 1 {
+        var exp: TypeId = -1;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
+        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                tc.types[cast!(usize)(expected)].sym == s.sym_atomic {
+            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        }
+        let a0 = ast.ints[cast!(usize)(call.list1.start)];
+        let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
+        var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
+        if (et_cnt == 1 || strict_exp) && exp >= 0 && !typesCompatible(s, tc, vt, exp, MODE_COPY) {
+            diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Atomic.new argument type mismatch");
+        }
+        if tc.types[cast!(usize)(vt)].kind != TY_ERROR && !typeIsAtomicElem(tc, vt) {
+            diagError(diags, pool, call.span, "Atomic element type must be bool, integer primitive, or raw pointer");
+        }
+        setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Atomic.new", -1);
+        setCallInferred1(tc, ast, call_id, vt);
+        var aa = List.new!(TypeId)(); aa.push(vt);
+        return tyStruct(tc, s.sym_atomic, aa);
+    }
+    if bty_id == BTY_MUTEX && strIs(pool, mname, "new") && argc == 1 {
+        var exp: TypeId = -1;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
+        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+                tc.types[cast!(usize)(expected)].sym == s.sym_mutex {
+            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        }
+        let a0 = ast.ints[cast!(usize)(call.list1.start)];
+        let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
+        var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
+        if typeIsSecondClass(tc, vt) {
+            diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Mutex");
+        }
+        if (et_cnt == 1 || strict_exp) && exp >= 0 && !typesCompatible(s, tc, vt, exp, MODE_OWN) {
+            diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Mutex.new argument type mismatch");
+        }
+        if tc.types[cast!(usize)(vt)].kind != TY_ERROR && !typeIsSend(tc, vt) {
+            diagError(diags, pool, call.span, "Mutex element type must implement Send");
+        }
+        checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
+        setCallArgMode1(ast, call_id, MODE_OWN);
+        checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
+        setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Mutex.new", -1);
+        setCallInferred1(tc, ast, call_id, vt);
+        var ma = List.new!(TypeId)(); ma.push(vt);
+        return tyStruct(tc, s.sym_mutex, ma);
+    }
+    return -1;
+}
+
 func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout TypeCtx,
                    ast: inout AstStore, pool: inout StrPool, diags: inout DiagList,
                    call_id: i32, expected: TypeId) -> TypeId {
@@ -3725,241 +4120,6 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                 var oa = List.new!(TypeId)(); oa.push(tc.ty_char);
                 return tyEnum(tc, s.sym_option, oa);
             }
-            if strIs(pool, tname, "String") {
-                if strIs(pool, mname, "new") && argc == 0 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.new", -1);
-                    return tc.syms[cast!(usize)(s.sym_string)].ty;
-                }
-                if strIs(pool, mname, "newIn") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.newIn", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
-                    if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.newIn expects 'Allocator'");
-                    }
-                    setCallArgMode1(ast, call_id, MODE_OWN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
-                    return tc.syms[cast!(usize)(s.sym_string)].ty;
-                }
-                if strIs(pool, mname, "withCap") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.withCap", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
-                    if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.withCap expects 'usize'");
-                    }
-                    return tc.syms[cast!(usize)(s.sym_string)].ty;
-                }
-                if strIs(pool, mname, "from") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.from", -1);
-                    let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                    let t_str = tc.ty_str;
-                    let at = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_str);
-                    if !typesCompatible(s, tc, at, tc.ty_str, MODE_IN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "String.from expects 'in str'");
-                    }
-                    return tc.syms[cast!(usize)(s.sym_string)].ty;
-                }
-                if strIs(pool, mname, "fromIn") && argc == 2 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.fromIn", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
-                    if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "String.fromIn expects 'Allocator'");
-                    }
-                    let ca1 = ast.ints[cast!(usize)(call.list1.start + 1)]; let t_str = tc.ty_str;
-                    let at1 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca1, t_str);
-                    if !typesCompatible(s, tc, at1, t_str, MODE_IN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca1)].span, "String.fromIn expects 'in str'");
-                    }
-                    setCallArgMode2(ast, call_id, MODE_OWN, MODE_IN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
-                    return tc.syms[cast!(usize)(s.sym_string)].ty;
-                }
-                if strIs(pool, mname, "fromUtf8") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "String.fromUtf8", -1);
-                    let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                    let t_u8 = tc.ty_u8;
-                    let sl_u8 = tySlice(tc, t_u8);
-                    let at = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, sl_u8);
-                    if !typesCompatible(s, tc, at, sl_u8, MODE_IN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "String.fromUtf8 expects 'in [u8]'");
-                    }
-                    var ra = List.new!(TypeId)();
-                    ra.push(tc.syms[cast!(usize)(s.sym_string)].ty);
-                    ra.push(tc.syms[cast!(usize)(s.sym_utf8_error)].ty);
-                    return tyEnum(tc, s.sym_result, ra);
-                }
-            }
-            if strIs(pool, tname, "List") {
-                var elem: TypeId = -1;
-                if et_cnt == 1 { elem = explicit_targs[0usize]; }
-                else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                        tc.types[cast!(usize)(expected)].sym == s.sym_list {
-                    elem = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
-                }
-                if elem < 0 {
-                    diagError(diags, pool, call.span, "List static constructor requires an explicit type argument");
-                    return tc.ty_error;
-                }
-                if typeIsSecondClass(tc, elem) {
-                    diagError(diags, pool, call.span, "second-class type cannot be stored in List");
-                }
-                setCallInferred1(tc, ast, call_id, elem);
-                var la = List.new!(TypeId)(); la.push(elem);
-                let l_ty = tyStruct(tc, s.sym_list, la);
-                if strIs(pool, mname, "new") && argc == 0 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.new", -1);
-                    return l_ty;
-                }
-                if strIs(pool, mname, "newIn") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.newIn", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
-                    if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "List.newIn expects 'Allocator'");
-                    }
-                    setCallArgMode1(ast, call_id, MODE_OWN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
-                    return l_ty;
-                }
-                if strIs(pool, mname, "withCap") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "List.withCap", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
-                    if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "List.withCap expects 'usize'");
-                    }
-                    return l_ty;
-                }
-            }
-            if strIs(pool, tname, "Alloc") {
-                if strIs(pool, mname, "new") && argc == 1 {
-                    var exp: TypeId = -1;
-                    if et_cnt == 1 { exp = explicit_targs[0usize]; }
-                    let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                    let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
-                    var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
-                    if typeIsSecondClass(tc, vt) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Alloc");
-                    }
-                    if et_cnt == 1 && !typesCompatible(s, tc, vt, explicit_targs[0usize], MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Alloc.new argument type mismatch");
-                    }
-                    checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
-                    setCallArgMode1(ast, call_id, MODE_OWN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Alloc.new", -1);
-                    setCallInferred1(tc, ast, call_id, vt);
-                    var aa = List.new!(TypeId)(); aa.push(vt);
-                    return tyStruct(tc, s.sym_alloc, aa);
-                }
-                if strIs(pool, mname, "newIn") && argc == 2 {
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_alloc);
-                    if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "Alloc.newIn expects 'Allocator'");
-                    }
-                    var exp: TypeId = -1;
-                    if et_cnt == 1 { exp = explicit_targs[0usize]; }
-                    let a1 = ast.ints[cast!(usize)(call.list1.start + 1)];
-                    let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, exp));
-                    var a1u = ast.exprs[cast!(usize)(a1)]; a1u.resolved_ty = vt; ast.exprs[cast!(usize)(a1)] = a1u;
-                    if typeIsSecondClass(tc, vt) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "second-class value cannot be stored in Alloc");
-                    }
-                    if et_cnt == 1 && !typesCompatible(s, tc, vt, explicit_targs[0usize], MODE_OWN) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "Alloc.newIn argument type mismatch");
-                    }
-                    checkNotBorrowedStr(s, tc, ast, pool, diags, a1);
-                    setCallArgMode2(ast, call_id, MODE_OWN, MODE_OWN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, ca0, MODE_OWN);
-                    checkCapturePlace(ctx, tc, ast, pool, diags, a1, MODE_OWN);
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Alloc.newIn", -1);
-                    setCallInferred1(tc, ast, call_id, vt);
-                    var aa = List.new!(TypeId)(); aa.push(vt);
-                    return tyStruct(tc, s.sym_alloc, aa);
-                }
-            }
-            if strIs(pool, tname, "Rc") && strIs(pool, mname, "new") && argc == 1 {
-                var exp: TypeId = -1;
-                if et_cnt == 1 { exp = explicit_targs[0usize]; }
-                let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
-                var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
-                if typeIsSecondClass(tc, vt) {
-                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Rc");
-                }
-                if et_cnt == 1 && !typesCompatible(s, tc, vt, explicit_targs[0usize], MODE_OWN) {
-                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Rc.new argument type mismatch");
-                }
-                checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
-                setCallArgMode1(ast, call_id, MODE_OWN);
-                checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
-                setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Rc.new", -1);
-                setCallInferred1(tc, ast, call_id, vt);
-                var ra = List.new!(TypeId)(); ra.push(vt);
-                return tyStruct(tc, s.sym_rc, ra);
-            }
-            if strIs(pool, tname, "Allocator") && strIs(pool, mname, "global") && argc == 0 {
-                setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Allocator.global", -1);
-                return tc.syms[cast!(usize)(s.sym_allocator)].ty;
-            }
-            if strIs(pool, tname, "Arena") {
-                if strIs(pool, mname, "new") && argc == 0 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.new", -1);
-                    return tc.syms[cast!(usize)(s.sym_arena)].ty;
-                }
-                if strIs(pool, mname, "withCap") && argc == 1 {
-                    setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.withCap", -1);
-                    let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
-                    let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
-                    if !typesCompatible(s, tc, at0, t_usize, MODE_COPY) {
-                        diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "Arena.withCap expects 'usize'");
-                    }
-                    return tc.syms[cast!(usize)(s.sym_arena)].ty;
-                }
-            }
-            if strIs(pool, tname, "Atomic") && strIs(pool, mname, "new") && argc == 1 {
-                var exp: TypeId = -1;
-                if et_cnt == 1 { exp = explicit_targs[0usize]; }
-                let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
-                var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
-                if et_cnt == 1 && !typesCompatible(s, tc, vt, explicit_targs[0usize], MODE_COPY) {
-                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Atomic.new argument type mismatch");
-                }
-                if tc.types[cast!(usize)(vt)].kind != TY_ERROR && !typeIsAtomicElem(tc, vt) {
-                    diagError(diags, pool, call.span, "Atomic element type must be bool, integer primitive, or raw pointer");
-                }
-                setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Atomic.new", -1);
-                setCallInferred1(tc, ast, call_id, vt);
-                var aa = List.new!(TypeId)(); aa.push(vt);
-                return tyStruct(tc, s.sym_atomic, aa);
-            }
-            if strIs(pool, tname, "Mutex") && strIs(pool, mname, "new") && argc == 1 {
-                var exp: TypeId = -1;
-                if et_cnt == 1 { exp = explicit_targs[0usize]; }
-                let a0 = ast.ints[cast!(usize)(call.list1.start)];
-                let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
-                var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
-                if typeIsSecondClass(tc, vt) {
-                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "second-class value cannot be stored in Mutex");
-                }
-                if et_cnt == 1 && !typesCompatible(s, tc, vt, explicit_targs[0usize], MODE_OWN) {
-                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "Mutex.new argument type mismatch");
-                }
-                if tc.types[cast!(usize)(vt)].kind != TY_ERROR && !typeIsSend(tc, vt) {
-                    diagError(diags, pool, call.span, "Mutex element type must implement Send");
-                }
-                checkNotBorrowedStr(s, tc, ast, pool, diags, a0);
-                setCallArgMode1(ast, call_id, MODE_OWN);
-                checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_OWN);
-                setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Mutex.new", -1);
-                setCallInferred1(tc, ast, call_id, vt);
-                var ma = List.new!(TypeId)(); ma.push(vt);
-                return tyStruct(tc, s.sym_mutex, ma);
-            }
 
             // 2b. Module-qualified function call: mod.func(args)
             let tmod = modScopeFindModAlias(s, ctx.mod_id, tname);
@@ -3999,7 +4159,7 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                     diagError(diags, pool, call.span, "imported function is private");
                 }
                 var cu = ast.exprs[cast!(usize)(call_id)]; cu.call_kind = CALL_NORMAL; ast.exprs[cast!(usize)(call_id)] = cu;
-                return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, chosen, -1, explicit_targs);
+                return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, chosen, -1, explicit_targs, expected);
             }
 
             // 2c. Enum-qualified variant constructor: MyEnum.Variant(args)
@@ -4092,29 +4252,76 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                     return tyEnum(tc, esym, inferred);
                 }
             }
+
+            // 2c-static. Type-qualified function call or built-in static constructor: MyType.fn(args)
+            var orig_tsym = modScopeFindNonFn(s, tc, ctx.mod_id, tname, false);
+            if orig_tsym < 0 { orig_tsym = lookupPreludeTypeSym(s, pool, tname); }
+            if orig_tsym >= 0 {
+                let osk = tc.syms[cast!(usize)(orig_tsym)].kind;
+                if osk == SYM_STRUCT || osk == SYM_ENUM || osk == SYM_TYPE_ALIAS {
+                    let fn_sym = semaFindTypeFnChain(s, tc, orig_tsym, mname);
+                    if fn_sym >= 0 {
+                        if !tc.syms[cast!(usize)(fn_sym)].is_pub && tc.syms[cast!(usize)(fn_sym)].mod_id != ctx.mod_id {
+                            diagError(diags, pool, call.span, "type-qualified function is private");
+                        }
+                        var lu_t = ast.exprs[cast!(usize)(lhs_id)];
+                        lu_t.resolved_sym = orig_tsym;
+                        ast.exprs[cast!(usize)(lhs_id)] = lu_t;
+                        var cu = ast.exprs[cast!(usize)(call_id)];
+                        cu.call_kind = CALL_NORMAL;
+                        ast.exprs[cast!(usize)(call_id)] = cu;
+                        let call_exp = aliasExpectedForFn(tc, orig_tsym, fn_sym, expected);
+                        return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, fn_sym, -1, explicit_targs, call_exp);
+                    }
+                    // Built-in static constructor (direct or via type alias)
+                    let tsym = unwrapNominalTypeSym(tc, orig_tsym);
+                    if tsym >= 0 && tc.syms[cast!(usize)(tsym)].builtin_id != BTY_NONE {
+                        var b_exp = expected;
+                        var strict_b = false;
+                        if osk == SYM_TYPE_ALIAS {
+                            let aty = tc.syms[cast!(usize)(orig_tsym)].ty;
+                            if aty >= 0 && !typeContainsGeneric(tc, aty) {
+                                b_exp = aty;
+                                strict_b = true;
+                            }
+                        }
+                        let bty_id = tc.syms[cast!(usize)(tsym)].builtin_id;
+                        let bres = checkBuiltinStaticCall(s, ctx, mg, tc, ast, pool, diags, call_id,
+                                                          bty_id, mname, argc,
+                                                          explicit_targs, b_exp, strict_b);
+                        if bres >= 0 {
+                            var lu_t = ast.exprs[cast!(usize)(lhs_id)];
+                            lu_t.resolved_sym = orig_tsym;
+                            ast.exprs[cast!(usize)(lhs_id)] = lu_t;
+                            return bres;
+                        }
+                    } else if osk == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_tsym)].ty == tc.ty_char &&
+                              strIs(pool, mname, "fromU32") && argc == 1 {
+                        setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "char.fromU32", -1);
+                        let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_u32 = tc.ty_u32;
+                        let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_u32);
+                        if !typesCompatible(s, tc, at0, t_u32, MODE_COPY) {
+                            diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "char.fromU32 expects 'u32'");
+                        }
+                        var oa = List.new!(TypeId)(); oa.push(tc.ty_char);
+                        return tyEnum(tc, s.sym_option, oa);
+                    }
+                    diagError(diags, pool, call.span, "type has no such static function");
+                    return tc.ty_error;
+                }
+            }
         }
 
-        // 2c2. Module-qualified enum variant constructor or Arena static: mod.Enum.Variant(args)
+        // 2c2. Module-qualified enum variant constructor, built-in static, or type-qualified function: mod.Type.fn(args)
         if lhs.kind == EXPR_FIELD {
             let mod_e = ast.exprs[cast!(usize)(lhs.a)];
             if mod_e.kind == EXPR_IDENT && scopeLookupIdx(ctx, mod_e.text_id) < 0 {
                 let tmod = modScopeFindModAlias(s, ctx.mod_id, mod_e.text_id);
                 if tmod >= 0 {
-                    let esym = modScopeFindNonFn(s, tc, tmod, lhs.text_id, true);
-                    if esym >= 0 && tc.syms[cast!(usize)(esym)].builtin_id == BTY_ARENA {
-                        if strIs(pool, mname, "new") && argc == 0 {
-                            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.new", -1);
-                            return tc.syms[cast!(usize)(s.sym_arena)].ty;
-                        }
-                        if strIs(pool, mname, "withCap") && argc == 1 {
-                            setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "Arena.withCap", -1);
-                            let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_usize = tc.ty_usize;
-                            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_usize);
-                            return tc.syms[cast!(usize)(s.sym_arena)].ty;
-                        }
-                    }
+                    let orig_sym = modScopeFindNonFn(s, tc, tmod, lhs.text_id, true);
+                    let esym = unwrapNominalTypeSym(tc, orig_sym);
                     if esym >= 0 && tc.syms[cast!(usize)(esym)].kind == SYM_ENUM {
-                        if !tc.syms[cast!(usize)(esym)].is_pub && tmod != ctx.mod_id {
+                        if !tc.syms[cast!(usize)(orig_sym)].is_pub && tmod != ctx.mod_id {
                             diagError(diags, pool, call.span, "imported enum is private");
                         }
                         let esi = tc.syms[cast!(usize)(esym)];
@@ -4193,6 +4400,61 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                             cu.list2 = mr;
                             ast.exprs[cast!(usize)(call_id)] = cu;
                             return tyEnum(tc, esym, inferred);
+                        }
+                    }
+                    if orig_sym >= 0 {
+                        let osk = tc.syms[cast!(usize)(orig_sym)].kind;
+                        if osk == SYM_STRUCT || osk == SYM_ENUM || osk == SYM_TYPE_ALIAS {
+                            if !tc.syms[cast!(usize)(orig_sym)].is_pub && tmod != ctx.mod_id {
+                                diagError(diags, pool, call.span, "imported type is private");
+                            }
+                            let fn_sym = semaFindTypeFnChain(s, tc, orig_sym, mname);
+                            if fn_sym >= 0 {
+                                if !tc.syms[cast!(usize)(fn_sym)].is_pub && tc.syms[cast!(usize)(fn_sym)].mod_id != ctx.mod_id {
+                                    diagError(diags, pool, call.span, "type-qualified function is private");
+                                }
+                                var lu_t = ast.exprs[cast!(usize)(lhs_id)];
+                                lu_t.resolved_sym = orig_sym;
+                                ast.exprs[cast!(usize)(lhs_id)] = lu_t;
+                                var cu = ast.exprs[cast!(usize)(call_id)];
+                                cu.call_kind = CALL_NORMAL;
+                                ast.exprs[cast!(usize)(call_id)] = cu;
+                                let call_exp = aliasExpectedForFn(tc, orig_sym, fn_sym, expected);
+                                return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, fn_sym, -1, explicit_targs, call_exp);
+                            }
+                            if esym >= 0 && tc.syms[cast!(usize)(esym)].builtin_id != BTY_NONE {
+                                var b_exp = expected;
+                                var strict_b = false;
+                                if osk == SYM_TYPE_ALIAS {
+                                    let aty = tc.syms[cast!(usize)(orig_sym)].ty;
+                                    if aty >= 0 && !typeContainsGeneric(tc, aty) {
+                                        b_exp = aty;
+                                        strict_b = true;
+                                    }
+                                }
+                                let bty_id = tc.syms[cast!(usize)(esym)].builtin_id;
+                                let bres = checkBuiltinStaticCall(s, ctx, mg, tc, ast, pool, diags, call_id,
+                                                                  bty_id, mname, argc,
+                                                                  explicit_targs, b_exp, strict_b);
+                                if bres >= 0 {
+                                    var lu_t = ast.exprs[cast!(usize)(lhs_id)];
+                                    lu_t.resolved_sym = orig_sym;
+                                    ast.exprs[cast!(usize)(lhs_id)] = lu_t;
+                                    return bres;
+                                }
+                            } else if osk == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_sym)].ty == tc.ty_char &&
+                                      strIs(pool, mname, "fromU32") && argc == 1 {
+                                setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "char.fromU32", -1);
+                                let ca0 = ast.ints[cast!(usize)(call.list1.start)]; let t_u32 = tc.ty_u32;
+                                let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, ca0, t_u32);
+                                if !typesCompatible(s, tc, at0, t_u32, MODE_COPY) {
+                                    diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "char.fromU32 expects 'u32'");
+                                }
+                                var oa = List.new!(TypeId)(); oa.push(tc.ty_char);
+                                return tyEnum(tc, s.sym_option, oa);
+                            }
+                            diagError(diags, pool, call.span, "type has no such static function");
+                            return tc.ty_error;
                         }
                     }
                 }
@@ -4310,7 +4572,7 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                 }
             }
             var cu = ast.exprs[cast!(usize)(call_id)]; cu.call_kind = CALL_UFCS; ast.exprs[cast!(usize)(call_id)] = cu;
-            return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, matched, lhs_id, explicit_targs);
+            return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, matched, lhs_id, explicit_targs, expected);
         }
 
         // Rule 3: Interface bounds on generic TY_PARAM receiver
@@ -4523,7 +4785,7 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
         modScopeFindFns(s, tc, ctx.mod_id, name, false, cands);
         if cands.len() == 1usize {
             var cu = ast.exprs[cast!(usize)(call_id)]; cu.call_kind = CALL_NORMAL; ast.exprs[cast!(usize)(call_id)] = cu;
-            return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, cands[0usize], -1, explicit_targs);
+            return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, cands[0usize], -1, explicit_targs, expected);
         }
         if cands.len() > 1usize {
             if argc > 0 {
@@ -4546,7 +4808,7 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                 }
                 if mc == 1 {
                     var cu = ast.exprs[cast!(usize)(call_id)]; cu.call_kind = CALL_NORMAL; ast.exprs[cast!(usize)(call_id)] = cu;
-                    return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, m, -1, explicit_targs);
+                    return checkFnCall(s, ctx, mg, tc, ast, pool, diags, call_id, m, -1, explicit_targs, expected);
                 }
             }
             diagError(diags, pool, call.span, "ambiguous function call");
@@ -5468,15 +5730,51 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                     }
                 }
             }
+            if !resolved_static {
+                var orig_ts = modScopeFindNonFn(s, tc, ctx.mod_id, lhs_name, false);
+                if orig_ts < 0 { orig_ts = lookupPreludeTypeSym(s, pool, lhs_name); }
+                if orig_ts >= 0 {
+                    let osk = tc.syms[cast!(usize)(orig_ts)].kind;
+                    if osk == SYM_STRUCT || osk == SYM_ENUM || osk == SYM_TYPE_ALIAS {
+                        let fn_sym = semaFindTypeFnChain(s, tc, orig_ts, e.text_id);
+                        if fn_sym >= 0 {
+                            let fsi = tc.syms[cast!(usize)(fn_sym)];
+                            if !fsi.is_pub && fsi.mod_id != ctx.mod_id {
+                                diagError(diags, pool, e.span, "type-qualified function is private");
+                            }
+                            if fsi.type_params.count > 0 {
+                                diagError(diags, pool, e.span, "cannot use generic function as a function pointer value");
+                                res = tc.ty_error;
+                            } else {
+                                var beu = ast.exprs[cast!(usize)(e.a)];
+                                beu.resolved_sym = orig_ts;
+                                ast.exprs[cast!(usize)(e.a)] = beu;
+                                var eu = ast.exprs[cast!(usize)(eid)];
+                                eu.resolved_sym = fn_sym;
+                                ast.exprs[cast!(usize)(eid)] = eu;
+                                var pm = List.new!(i32)();
+                                var pt = List.new!(TypeId)();
+                                for k in 0..fsi.param_types.count {
+                                    pm.push(tc.ints[cast!(usize)(fsi.param_modes.start + k)]);
+                                    pt.push(tc.ints[cast!(usize)(fsi.param_types.start + k)]);
+                                }
+                                res = tyFunc(tc, pm, pt, fsi.ret_ty, false, MODE_COPY);
+                            }
+                            resolved_static = true;
+                        }
+                    }
+                }
+            }
         }
         if !resolved_static && base_e.kind == EXPR_FIELD {
             let mod_e = ast.exprs[cast!(usize)(base_e.a)];
             if mod_e.kind == EXPR_IDENT && scopeLookupIdx(ctx, mod_e.text_id) < 0 {
                 let tm = modScopeFindModAlias(s, ctx.mod_id, mod_e.text_id);
                 if tm >= 0 {
-                    let es = modScopeFindNonFn(s, tc, tm, base_e.text_id, true);
+                    let orig_es = modScopeFindNonFn(s, tc, tm, base_e.text_id, true);
+                    let es = unwrapNominalTypeSym(tc, orig_es);
                     if es >= 0 && tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
-                        if !tc.syms[cast!(usize)(es)].is_pub && tm != ctx.mod_id {
+                        if !tc.syms[cast!(usize)(orig_es)].is_pub && tm != ctx.mod_id {
                             diagError(diags, pool, e.span, "imported enum is private");
                         }
                         let esi = tc.syms[cast!(usize)(es)];
@@ -5503,6 +5801,40 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                                 }
                                 resolved_static = true;
                                 break;
+                            }
+                        }
+                    }
+                    if !resolved_static && orig_es >= 0 {
+                        let osk = tc.syms[cast!(usize)(orig_es)].kind;
+                        if osk == SYM_STRUCT || osk == SYM_ENUM || osk == SYM_TYPE_ALIAS {
+                            let fn_sym = semaFindTypeFnChain(s, tc, orig_es, e.text_id);
+                            if fn_sym >= 0 {
+                                if !tc.syms[cast!(usize)(orig_es)].is_pub && tm != ctx.mod_id {
+                                    diagError(diags, pool, e.span, "imported type is private");
+                                }
+                                let fsi = tc.syms[cast!(usize)(fn_sym)];
+                                if !fsi.is_pub && fsi.mod_id != ctx.mod_id {
+                                    diagError(diags, pool, e.span, "type-qualified function is private");
+                                }
+                                if fsi.type_params.count > 0 {
+                                    diagError(diags, pool, e.span, "cannot use generic function as a function pointer value");
+                                    res = tc.ty_error;
+                                } else {
+                                    var beu = ast.exprs[cast!(usize)(e.a)];
+                                    beu.resolved_sym = orig_es;
+                                    ast.exprs[cast!(usize)(e.a)] = beu;
+                                    var eu = ast.exprs[cast!(usize)(eid)];
+                                    eu.resolved_sym = fn_sym;
+                                    ast.exprs[cast!(usize)(eid)] = eu;
+                                    var pm = List.new!(i32)();
+                                    var pt = List.new!(TypeId)();
+                                    for k in 0..fsi.param_types.count {
+                                        pm.push(tc.ints[cast!(usize)(fsi.param_modes.start + k)]);
+                                        pt.push(tc.ints[cast!(usize)(fsi.param_types.start + k)]);
+                                    }
+                                    res = tyFunc(tc, pm, pt, fsi.ret_ty, false, MODE_COPY);
+                                }
+                                resolved_static = true;
                             }
                         }
                     }
@@ -6519,7 +6851,9 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 si.extern_abi = d.abi_id;
                 tc.syms[cast!(usize)(sym)] = si;
                 var du = ast.decls[cast!(usize)(did)]; du.sym_id = sym; ast.decls[cast!(usize)(did)] = du;
-                modScopeAdd(s, mid, sig.name_id, sym, -1, false);
+                if sig.owner_type_name < 0 {
+                    modScopeAdd(s, mid, sig.name_id, sym, -1, false);
+                }
             } else if d.kind == DECL_EXTERN {
                 var ext_syms = List.new!(SymId)();
                 for i in 0..d.list1.count {
@@ -6689,8 +7023,10 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 var tps = List.new!(TypeId)();
                 for k in 0..tp_r.count { tps.push(tc.ints[cast!(usize)(tp_r.start + k)]); }
                 let target_t = resolveTypeExpr(s, mg, tc, ast, pool, diags, mid, d.a, tps, false);
+                let direct_sym = resolveAliasDirectTargetSym(s, tc, ast, pool, mid, d.a);
                 var si = tc.syms[cast!(usize)(d.sym_id)];
                 si.ty = target_t;
+                si.alias_target_sym = direct_sym;
                 si.alias_state = 2;
                 tc.syms[cast!(usize)(d.sym_id)] = si;
             } else if d.kind == DECL_CONST && d.sym_id >= 0 {
@@ -6827,8 +7163,57 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
             let d = ast.decls[cast!(usize)(did)];
             if d.kind == DECL_FUNC && d.sym_id >= 0 {
                 resolveFnSigIntoSym(s, mg, tc, ast, pool, diags, mid, d.sym_id, d.a, false, emptyRange());
+                let sig = ast.fn_sigs[cast!(usize)(d.a)];
                 let fsi = tc.syms[cast!(usize)(d.sym_id)];
-                if strIs(pool, fsi.name_id, "drop") {
+                if sig.owner_type_name >= 0 {
+                    let local_tsym = modScopeFindNonFn(s, tc, mid, sig.owner_type_name, true);
+                    if local_tsym < 0 {
+                        let any_tsym = modScopeFindNonFn(s, tc, mid, sig.owner_type_name, false);
+                        if any_tsym >= 0 || lookupPreludeTypeSym(s, pool, sig.owner_type_name) >= 0 {
+                            diagError(diags, pool, d.span, "type-qualified function must be defined in the same module as the type");
+                        } else {
+                            diagError(diags, pool, d.span, "unknown type in type-qualified function declaration");
+                        }
+                    } else {
+                        let tsi = tc.syms[cast!(usize)(local_tsym)];
+                        if tsi.kind != SYM_STRUCT && tsi.kind != SYM_ENUM && tsi.kind != SYM_TYPE_ALIAS {
+                            diagError(diags, pool, d.span, "type-qualified function may only be defined for a struct, enum, or type alias");
+                        } else if tsi.mod_id != mid || tsi.is_builtin {
+                            diagError(diags, pool, d.span, "type-qualified function must be defined in the same module as the type");
+                        } else {
+                            var fsi2 = fsi;
+                            fsi2.owner_type_sym = local_tsym;
+                            tc.syms[cast!(usize)(d.sym_id)] = fsi2;
+                            var collision = false;
+                            let base_enum = unwrapNominalTypeSym(tc, local_tsym);
+                            if base_enum >= 0 && tc.syms[cast!(usize)(base_enum)].kind == SYM_ENUM {
+                                let besi = tc.syms[cast!(usize)(base_enum)];
+                                for vi in 0..besi.variants.count {
+                                    if tc.variants[cast!(usize)(besi.variants.start + vi)].name_id == sig.name_id {
+                                        diagError(diags, pool, d.span, "type-qualified function name collides with enum variant");
+                                        collision = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !collision {
+                                if semaFindTypeFn(s, local_tsym, sig.name_id) >= 0 {
+                                    diagError(diags, pool, d.span, "duplicate type-qualified function");
+                                } else {
+                                    s.type_fns.push(TypeFnEntry {
+                                        type_sym: local_tsym,
+                                        name_id: sig.name_id,
+                                        fn_sym: d.sym_id,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if fsi.param_types.count > 0 && strIs(pool, tc.ints[cast!(usize)(fsi.param_names.start)], "self") {
+                        diagError(diags, pool, ast.params[cast!(usize)(sig.params.start)].span,
+                                  "type-qualified function cannot declare a 'self' parameter");
+                    }
+                } else if strIs(pool, fsi.name_id, "drop") {
                     var fsi2 = fsi; fsi2.is_drop_fn = true; tc.syms[cast!(usize)(d.sym_id)] = fsi2;
                     if fsi.param_types.count != 1 ||
                        !strIs(pool, tc.ints[cast!(usize)(fsi.param_names.start)], "self") ||
@@ -6945,27 +7330,30 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 }
             }
 
-            // Duplicate function check
-            for dj in 0..di {
-                let pdid = ast.ints[cast!(usize)(m.decls.start + dj)];
-                let pd = ast.decls[cast!(usize)(pdid)];
-                if pd.kind != DECL_FUNC || pd.sym_id < 0 { continue; }
-                let psi = tc.syms[cast!(usize)(pd.sym_id)];
-                if psi.name_id != fn_si.name_id { continue; }
-                let both_self = (fn_si.param_types.count > 0 && strIs(pool, tc.ints[cast!(usize)(fn_si.param_names.start)], "self") &&
-                                 psi.param_types.count > 0 && strIs(pool, tc.ints[cast!(usize)(psi.param_names.start)], "self"));
-                var same_recv = false;
-                if both_self {
-                    let rt1 = tc.ints[cast!(usize)(fn_si.param_types.start)];
-                    let rt2 = tc.ints[cast!(usize)(psi.param_types.start)];
-                    if typeEq(tc, rt1, rt2) {
-                        same_recv = true;
-                    } else if fn_si.type_params.count > 0 || psi.type_params.count > 0 {
-                        same_recv = typesOverlapForCoherence(tc, rt1, fn_si.type_params, rt2, psi.type_params);
+            // Duplicate function check (flat module functions; type-qualified duplicates checked per owner type)
+            if sig.owner_type_name < 0 {
+                for dj in 0..di {
+                    let pdid = ast.ints[cast!(usize)(m.decls.start + dj)];
+                    let pd = ast.decls[cast!(usize)(pdid)];
+                    if pd.kind != DECL_FUNC || pd.sym_id < 0 { continue; }
+                    if ast.fn_sigs[cast!(usize)(pd.a)].owner_type_name >= 0 { continue; }
+                    let psi = tc.syms[cast!(usize)(pd.sym_id)];
+                    if psi.name_id != fn_si.name_id { continue; }
+                    let both_self = (fn_si.param_types.count > 0 && strIs(pool, tc.ints[cast!(usize)(fn_si.param_names.start)], "self") &&
+                                     psi.param_types.count > 0 && strIs(pool, tc.ints[cast!(usize)(psi.param_names.start)], "self"));
+                    var same_recv = false;
+                    if both_self {
+                        let rt1 = tc.ints[cast!(usize)(fn_si.param_types.start)];
+                        let rt2 = tc.ints[cast!(usize)(psi.param_types.start)];
+                        if typeEq(tc, rt1, rt2) {
+                            same_recv = true;
+                        } else if fn_si.type_params.count > 0 || psi.type_params.count > 0 {
+                            same_recv = typesOverlapForCoherence(tc, rt1, fn_si.type_params, rt2, psi.type_params);
+                        }
                     }
-                }
-                if !both_self || same_recv {
-                    diagError(diags, pool, d.span, "duplicate function (function overloading is not allowed)");
+                    if !both_self || same_recv {
+                        diagError(diags, pool, d.span, "duplicate function (function overloading is not allowed)");
+                    }
                 }
             }
 
@@ -6984,6 +7372,9 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
 
             // export "C" check
             if fn_si.is_export_c {
+                if sig.owner_type_name >= 0 {
+                    diagError(diags, pool, d.span, "exported C function cannot be type-qualified");
+                }
                 if !strIs(pool, fn_si.extern_abi, "C") {
                     diagError(diags, pool, d.span, "only export \"C\" ABI is supported");
                 }
@@ -7202,8 +7593,11 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 diagError(diags, pool, d.span, "function cannot be annotated with both @test and @benchmark");
             } else if has_test {
                 let fsi = tc.syms[cast!(usize)(d.sym_id)];
+                let tsig = ast.fn_sigs[cast!(usize)(d.a)];
                 let rk = tc.types[cast!(usize)(fsi.ret_ty)].kind;
-                if fsi.type_params.count != 0 || fsi.param_types.count != 0 || rk != TY_VOID {
+                if tsig.owner_type_name >= 0 {
+                    diagError(diags, pool, d.span, "@test function cannot be type-qualified");
+                } else if fsi.type_params.count != 0 || fsi.param_types.count != 0 || rk != TY_VOID {
                     diagError(diags, pool, d.span, "@test function must be non-generic, take no parameters, and return void");
                 } else {
                     s.tests.push(TestEntry {
@@ -7216,8 +7610,11 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 }
             } else if has_bench {
                 let fsi = tc.syms[cast!(usize)(d.sym_id)];
+                let bsig = ast.fn_sigs[cast!(usize)(d.a)];
                 let rk = tc.types[cast!(usize)(fsi.ret_ty)].kind;
-                if fsi.type_params.count != 0 || fsi.param_types.count != 0 || rk != TY_VOID {
+                if bsig.owner_type_name >= 0 {
+                    diagError(diags, pool, d.span, "@benchmark function cannot be type-qualified");
+                } else if fsi.type_params.count != 0 || fsi.param_types.count != 0 || rk != TY_VOID {
                     diagError(diags, pool, d.span, "@benchmark function must be non-generic, take no parameters, and return void");
                 } else {
                     s.benchmarks.push(BenchEntry {

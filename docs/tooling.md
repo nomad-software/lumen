@@ -228,7 +228,7 @@ pub func area(self: in Circle) -> f64 {
 ### 5.2 Output
 
 - Documents `pub` declarations by default; pass `--private` to include module-private items.
-- Generates both static HTML and Markdown by default (`--format all`) into `./docs-out/` (or `-o <dir>`), including type signatures, interface conformances, and UFCS methods grouped with their receiver type.
+- Generates both static HTML and Markdown by default (`--format all`) into `./docs-out/` (or `-o <dir>`), including type signatures, interface conformances, type-qualified static functions, and UFCS methods grouped with their type.
 
 ---
 

@@ -67,7 +67,7 @@ pub struct Memoizer!(K: Eq, V: Clone) {
 }
 
 // Creates a new empty `Memoizer!(K, V)`.
-pub func memoizerNew!(K: Eq, V: Clone)() -> Memoizer!(K, V) {
+pub func Memoizer.new!(K: Eq, V: Clone)() -> Memoizer!(K, V) {
     return Memoizer!(K, V) {
         entries: List.new!(MemoEntry!(K, V))(),
     };

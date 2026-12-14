@@ -11,14 +11,14 @@ func errTag(e: Error) -> i32 {
 
 @test
 func test_cstring_happy_and_empty() {
-    let empty = assert.isOk(cstringNew(""), "empty CString");
+    let empty = assert.isOk(CString.new(""), "empty CString");
     assert.eqUsize(empty.len(), 0usize, "empty len 0");
     assert.eqStr(assert.isOk(empty.toString(), "empty toString"), "", "empty roundtrip");
     // Verify trailing NUL terminator
     let b0 = unsafe(*(empty.asPtr()));
     assert.eqI64(cast!(i64)(b0), 0i64, "empty CString has NUL terminator");
 
-    let cs = assert.isOk(cstringNew("hello, 世界!"), "utf8 CString");
+    let cs = assert.isOk(CString.new("hello, 世界!"), "utf8 CString");
     assert.eqUsize(cs.len(), 14usize, "utf8 byte len");
     assert.eqStr(assert.isOk(cs.toString(), "utf8 toString"), "hello, 世界!", "utf8 roundtrip");
     // Verify trailing NUL at index len()
@@ -28,31 +28,31 @@ func test_cstring_happy_and_empty() {
 
 @test
 func test_cstring_interior_nul_errors() {
-    let e1 = assert.isErr(cstringNew("\0"), "lone NUL");
+    let e1 = assert.isErr(CString.new("\0"), "lone NUL");
     assert.eqI64(cast!(i64)(errTag(e1)), 1i64, "InteriorNul on lone NUL");
 
-    let e2 = assert.isErr(cstringNew("abc\0def"), "middle NUL");
+    let e2 = assert.isErr(CString.new("abc\0def"), "middle NUL");
     assert.eqI64(cast!(i64)(errTag(e2)), 1i64, "InteriorNul on middle NUL");
 
-    let e3 = assert.isErr(cstringNew("trailing\0"), "trailing NUL");
+    let e3 = assert.isErr(CString.new("trailing\0"), "trailing NUL");
     assert.eqI64(cast!(i64)(errTag(e3)), 1i64, "InteriorNul on trailing NUL");
 
-    let e4 = assert.isErr(cstringNew("\0leading"), "leading NUL");
+    let e4 = assert.isErr(CString.new("\0leading"), "leading NUL");
     assert.eqI64(cast!(i64)(errTag(e4)), 1i64, "InteriorNul on leading NUL");
 }
 
 @test
 func test_cstr_borrow_and_null_pointer() {
-    let cs = assert.isOk(cstringNew("lumen ffi"), "cstring");
+    let cs = assert.isOk(CString.new("lumen ffi"), "cstring");
     let ptr = cs.asPtr();
-    let borrowed = cstrFromPtr(ptr);
+    let borrowed = CStr.fromPtr(ptr);
     assert.isTrue(unsafe(cast!(usize)(borrowed.asPtr()) == cast!(usize)(ptr)), "CStr.asPtr matches original");
     assert.eqUsize(borrowed.len(), 9usize, "CStr.len via strlen");
     assert.eqStr(assert.isOk(borrowed.toString(), "CStr.toString"), "lumen ffi", "CStr roundtrip");
 
     // Null pointer safety
     let null_ptr = unsafe(cast!(*const u8)(0usize));
-    let null_cstr = cstrFromPtr(null_ptr);
+    let null_cstr = CStr.fromPtr(null_ptr);
     assert.isTrue(unsafe(cast!(usize)(null_cstr.asPtr()) == 0usize), "null CStr asPtr == 0");
     assert.eqUsize(null_cstr.len(), 0usize, "null CStr len == 0");
     assert.eqStr(assert.isOk(null_cstr.toString(), "null CStr toString"), "", "null CStr toString == empty");
@@ -68,7 +68,7 @@ func test_invalid_utf8_for_cstring_and_cstr() {
     let e_cs = assert.isErr(bad_cs.toString(), "CString.toString invalid UTF-8");
     assert.eqI64(cast!(i64)(errTag(e_cs)), 2i64, "CString -> Error.InvalidUtf8");
 
-    let bad_cstr = cstrFromPtr(bad_cs.asPtr());
+    let bad_cstr = CStr.fromPtr(bad_cs.asPtr());
     assert.eqUsize(bad_cstr.len(), 3usize, "CStr len 3");
     let e_cstr = assert.isErr(bad_cstr.toString(), "CStr.toString invalid UTF-8");
     assert.eqI64(cast!(i64)(errTag(e_cstr)), 2i64, "CStr -> Error.InvalidUtf8");

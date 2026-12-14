@@ -15,12 +15,12 @@ pub struct Saturating!(T) {
 }
 
 // Wraps `v` in a `Wrapping!(T)` value.
-pub func wrapping!(T)(v: own T) -> Wrapping!(T) {
+pub func Wrapping.new!(T)(v: own T) -> Wrapping!(T) {
     return Wrapping!(T) { val: v };
 }
 
 // Wraps `v` in a `Saturating!(T)` value.
-pub func saturating!(T)(v: own T) -> Saturating!(T) {
+pub func Saturating.new!(T)(v: own T) -> Saturating!(T) {
     return Saturating!(T) { val: v };
 }
 

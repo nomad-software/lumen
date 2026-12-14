@@ -27,7 +27,7 @@ func main() -> i32 {
     let first_target = doc.asStr(doc.arrayGet(targets, 0usize).orPanic("t0")).orPanic("str");
 
     // 2. Compile and run linear-time regular expressions (`std.regex`).
-    let kv_re = regex.compile("([a-z]+)=([0-9]+)").orPanic("compile regex");
+    let kv_re = regex.Regex.compile("([a-z]+)=([0-9]+)").orPanic("compile regex");
     let line = "job host=web01 retries=3 timeout=45";
     let caps = kv_re.captures(line).orPanic("captures");
     let g_key = caps.group(1usize).orPanic("group 1");

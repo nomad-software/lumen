@@ -206,7 +206,7 @@ pub struct Runner {
 }
 
 // Creates a `Runner` with default fixed-sampling settings (10 warmup iters, 25 samples, 100 iters/sample, 0 bytes/op).
-pub func runnerNew() -> Runner {
+pub func Runner.new() -> Runner {
     return Runner {
         warmup_iters: 10usize,
         samples: 25usize,
@@ -218,7 +218,7 @@ pub func runnerNew() -> Runner {
 
 // Creates an adaptive `Runner` that auto-calibrates iteration counts to run for approximately `target_ms` milliseconds
 // (defaults to 500 ms if `target_ms == 0`).
-pub func runnerAdaptive(target_ms: u64) -> Runner {
+pub func Runner.adaptive(target_ms: u64) -> Runner {
     var ms = target_ms;
     if ms == 0u64 { ms = 500u64; }
     return Runner {
@@ -231,7 +231,7 @@ pub func runnerAdaptive(target_ms: u64) -> Runner {
 }
 
 // Creates an adaptive `Runner` configured from `LUMEN_BENCH_TIME_MS` (default 500 ms).
-pub func runnerFromEnv() -> Runner {
+pub func Runner.fromEnv() -> Runner {
     var ms: u64 = 500u64;
     match os.getenv("LUMEN_BENCH_TIME_MS") {
         Some(s) => {
@@ -244,7 +244,7 @@ pub func runnerFromEnv() -> Runner {
         }
         None => {}
     }
-    return runnerAdaptive(ms);
+    return Runner.adaptive(ms);
 }
 
 // Configures `bytes_per_op` so benchmark output reports throughput in MB/s.
@@ -383,7 +383,7 @@ func calibrateRun(target_ms: u64, desired_samples: usize, f: inout func(),
     var batch: usize = 1usize;
     var elapsed_ns: u64 = 0u64;
     while true {
-        let t0 = time.now();
+        let t0 = time.Instant.now();
         for _ in 0usize..batch {
             f();
         }
@@ -413,7 +413,7 @@ func calibrateRunTracked(target_ms: u64, desired_samples: usize, f: inout func(i
     var batch: usize = 1usize;
     var elapsed_ns: u64 = 0u64;
     while true {
-        let t0 = time.now();
+        let t0 = time.Instant.now();
         for _ in 0usize..batch {
             f(g);
         }
@@ -444,7 +444,7 @@ pub func run(self: in Runner, name: in str, f: inout func()) -> BenchResult {
     }
     var raw_dts = List.withCap!(u64)(num_samples);
     for _ in 0usize..num_samples {
-        let t0 = time.now();
+        let t0 = time.Instant.now();
         for _ in 0usize..iters {
             f();
         }
@@ -465,11 +465,11 @@ pub func runTracked(self: in Runner, name: in str, f: inout func(in Allocator)) 
             f(g);
         }
     }
-    let tr = alloc.trackingGlobal();
+    let tr = alloc.TrackingAllocator.global();
     let ta = tr.allocator();
     var raw_dts = List.withCap!(u64)(num_samples);
     for _ in 0usize..num_samples {
-        let t0 = time.now();
+        let t0 = time.Instant.now();
         for _ in 0usize..iters {
             f(ta);
         }
@@ -543,7 +543,7 @@ pub func report(res: in BenchResult) {
 // and prints each measurement to stdout.
 pub func measure(name: in str, f: inout func()) {
     let qname = qualifyBenchName(name);
-    let r = runnerFromEnv();
+    let r = Runner.fromEnv();
     let count = envBenchCount();
     for _ in 0usize..count {
         let res = r.run(qname, f);
@@ -554,7 +554,7 @@ pub func measure(name: in str, f: inout func()) {
 // Runs `f` adaptively with throughput reporting (`bytes_per_op` -> MB/s) and prints each measurement to stdout.
 pub func measureBytes(name: in str, bytes_per_op: u64, f: inout func()) {
     let qname = qualifyBenchName(name);
-    var r = runnerFromEnv();
+    var r = Runner.fromEnv();
     r.withBytesPerOp(bytes_per_op);
     let count = envBenchCount();
     for _ in 0usize..count {
@@ -567,7 +567,7 @@ pub func measureBytes(name: in str, bytes_per_op: u64, f: inout func()) {
 // printing each measurement to stdout.
 pub func measureTracked(name: in str, f: inout func(in Allocator)) {
     let qname = qualifyBenchName(name);
-    let r = runnerFromEnv();
+    let r = Runner.fromEnv();
     let count = envBenchCount();
     for _ in 0usize..count {
         let res = r.runTracked(qname, f);
@@ -579,7 +579,7 @@ pub func measureTracked(name: in str, f: inout func(in Allocator)) {
 // printing each measurement to stdout.
 pub func measureTrackedBytes(name: in str, bytes_per_op: u64, f: inout func(in Allocator)) {
     let qname = qualifyBenchName(name);
-    var r = runnerFromEnv();
+    var r = Runner.fromEnv();
     r.withBytesPerOp(bytes_per_op);
     let count = envBenchCount();
     for _ in 0usize..count {

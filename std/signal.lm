@@ -37,7 +37,7 @@ func drop(self: inout Listener) {
 }
 
 // Registers a handler for signal `sig` and returns a `Listener` that receives delivered signals.
-pub func listen(sig: i32) -> Result!(Listener, String) {
+pub func Listener.listen(sig: i32) -> Result!(Listener, String) {
     var rfd = -1;
     var wfd = -1;
     if unsafe(lm_rt_sig_listen(sig, rfd, wfd)) != 0 {

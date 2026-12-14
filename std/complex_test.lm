@@ -5,8 +5,8 @@ import std.testing.assert;
 
 @test
 func testComplex64ArithmeticAndConjugate() {
-    let a = new64(3.0, 4.0);
-    let b = new64(1.0, -2.0);
+    let a = Complex64.new(3.0, 4.0);
+    let b = Complex64.new(1.0, -2.0);
     assert.approxEq(a.re, 3.0, 1e-15, "a.re");
     assert.approxEq(a.im, 4.0, 1e-15, "a.im");
 
@@ -38,7 +38,7 @@ func testComplex64ArithmeticAndConjugate() {
     assert.approxEq(norm_sq.im, 0.0, 1e-12, "z*conj(z) im");
 
     // Division by zero yields non-finite components (NaN/Inf)
-    let zero = new64(0.0, 0.0);
+    let zero = Complex64.new(0.0, 0.0);
     let dz = a.div(zero);
     assert.isTrue(math.isInf(dz.re) || math.isNaN(dz.re), "div64 by zero non-finite re");
     let zz = zero.div(zero);
@@ -47,44 +47,44 @@ func testComplex64ArithmeticAndConjugate() {
 
 @test
 func testComplex64PolarAbsArgAndExp() {
-    let z = new64(3.0, 4.0);
+    let z = Complex64.new(3.0, 4.0);
     assert.approxEq(z.abs(), 5.0, 1e-12, "abs64 3-4-5");
-    assert.approxEq(new64(0.0, 0.0).abs(), 0.0, 1e-15, "abs64 0");
+    assert.approxEq(Complex64.new(0.0, 0.0).abs(), 0.0, 1e-15, "abs64 0");
 
     // arg across axes and quadrants
-    assert.approxEq(new64(1.0, 0.0).arg(), 0.0, 1e-12, "arg +x");
-    assert.approxEq(new64(0.0, 1.0).arg(), math.PI * 0.5, 1e-12, "arg +y");
-    assert.approxEq(new64(-1.0, 0.0).arg(), math.PI, 1e-12, "arg -x");
-    assert.approxEq(new64(0.0, -1.0).arg(), -math.PI * 0.5, 1e-12, "arg -y");
-    assert.approxEq(new64(1.0, 1.0).arg(), math.PI * 0.25, 1e-12, "arg Q1");
-    assert.approxEq(new64(-1.0, -1.0).arg(), -math.PI * 0.75, 1e-12, "arg Q3");
+    assert.approxEq(Complex64.new(1.0, 0.0).arg(), 0.0, 1e-12, "arg +x");
+    assert.approxEq(Complex64.new(0.0, 1.0).arg(), math.PI * 0.5, 1e-12, "arg +y");
+    assert.approxEq(Complex64.new(-1.0, 0.0).arg(), math.PI, 1e-12, "arg -x");
+    assert.approxEq(Complex64.new(0.0, -1.0).arg(), -math.PI * 0.5, 1e-12, "arg -y");
+    assert.approxEq(Complex64.new(1.0, 1.0).arg(), math.PI * 0.25, 1e-12, "arg Q1");
+    assert.approxEq(Complex64.new(-1.0, -1.0).arg(), -math.PI * 0.75, 1e-12, "arg Q3");
 
-    // fromPolar round-trip
-    let p = fromPolar(5.0, math.PI / 3.0);
-    assert.approxEq(p.abs(), 5.0, 1e-12, "fromPolar abs");
-    assert.approxEq(p.arg(), math.PI / 3.0, 1e-12, "fromPolar arg");
-    assert.approxEq(p.re, 2.5, 1e-12, "fromPolar re");
-    assert.approxEq(p.im, 5.0 * math.sqrtF64(3.0) * 0.5, 1e-12, "fromPolar im");
+    // Complex64.fromPolar round-trip
+    let p = Complex64.fromPolar(5.0, math.PI / 3.0);
+    assert.approxEq(p.abs(), 5.0, 1e-12, "Complex64.fromPolar abs");
+    assert.approxEq(p.arg(), math.PI / 3.0, 1e-12, "Complex64.fromPolar arg");
+    assert.approxEq(p.re, 2.5, 1e-12, "Complex64.fromPolar re");
+    assert.approxEq(p.im, 5.0 * math.sqrtF64(3.0) * 0.5, 1e-12, "Complex64.fromPolar im");
 
-    let p0 = fromPolar(0.0, 1.23);
-    assert.approxEq(p0.re, 0.0, 1e-15, "fromPolar r=0 re");
-    assert.approxEq(p0.im, 0.0, 1e-15, "fromPolar r=0 im");
+    let p0 = Complex64.fromPolar(0.0, 1.23);
+    assert.approxEq(p0.re, 0.0, 1e-15, "Complex64.fromPolar r=0 re");
+    assert.approxEq(p0.im, 0.0, 1e-15, "Complex64.fromPolar r=0 im");
 
     // exp: Euler's identity e^(i*pi) = -1, e^0 = 1, e^(a+b) = e^a * e^b
-    let e0 = new64(0.0, 0.0).exp();
+    let e0 = Complex64.new(0.0, 0.0).exp();
     assert.approxEq(e0.re, 1.0, 1e-12, "exp(0) re");
     assert.approxEq(e0.im, 0.0, 1e-12, "exp(0) im");
 
-    let euler = new64(0.0, math.PI).exp();
+    let euler = Complex64.new(0.0, math.PI).exp();
     assert.approxEq(euler.re, -1.0, 1e-12, "exp(i*pi) re");
     assert.approxEq(euler.im, 0.0, 1e-12, "exp(i*pi) im");
 
-    let ei2 = new64(0.0, math.PI * 0.5).exp();
+    let ei2 = Complex64.new(0.0, math.PI * 0.5).exp();
     assert.approxEq(ei2.re, 0.0, 1e-12, "exp(i*pi/2) re");
     assert.approxEq(ei2.im, 1.0, 1e-12, "exp(i*pi/2) im");
 
-    let u = new64(0.5, 0.7);
-    let v = new64(-0.3, 1.1);
+    let u = Complex64.new(0.5, 0.7);
+    let v = Complex64.new(-0.3, 1.1);
     let lhs = u.add(v).exp();
     let rhs = u.exp().mul(v.exp());
     assert.approxEq(lhs.re, rhs.re, 1e-12, "exp(u+v) == exp(u)*exp(v) re");
@@ -93,8 +93,8 @@ func testComplex64PolarAbsArgAndExp() {
 
 @test
 func testComplex32AllOperations() {
-    let a = new32(3.0f32, 4.0f32);
-    let b = new32(1.0f32, -2.0f32);
+    let a = Complex32.new(3.0f32, 4.0f32);
+    let b = Complex32.new(1.0f32, -2.0f32);
     assert.approxEq(cast!(f64)(a.re), 3.0, 1e-6, "c32 re");
     assert.approxEq(cast!(f64)(a.im), 4.0, 1e-6, "c32 im");
 
@@ -119,7 +119,7 @@ func testComplex32AllOperations() {
     assert.approxEq(cast!(f64)(c.im), -4.0, 1e-6, "conj32 im");
 
     assert.approxEq(cast!(f64)(a.abs()), 5.0, 1e-5, "abs32 3-4-5");
-    assert.approxEq(cast!(f64)(new32(0.0f32, 1.0f32).arg()), math.PI * 0.5, 1e-5, "arg32 +i");
-    assert.approxEq(cast!(f64)(new32(-1.0f32, 0.0f32).arg()), math.PI, 1e-5, "arg32 -1");
-    assert.approxEq(cast!(f64)(new32(0.0f32, -1.0f32).arg()), -math.PI * 0.5, 1e-5, "arg32 -i");
+    assert.approxEq(cast!(f64)(Complex32.new(0.0f32, 1.0f32).arg()), math.PI * 0.5, 1e-5, "arg32 +i");
+    assert.approxEq(cast!(f64)(Complex32.new(-1.0f32, 0.0f32).arg()), math.PI, 1e-5, "arg32 -1");
+    assert.approxEq(cast!(f64)(Complex32.new(0.0f32, -1.0f32).arg()), -math.PI * 0.5, 1e-5, "arg32 -i");
 }

@@ -12,7 +12,7 @@ func main() {
     let n: i64 = 500000i64;
     var total_len: u64 = 0u64;
 
-    let t0 = time.now();
+    let t0 = time.Instant.now();
     for i in 0i64..n {
         match fmt.bprintf(buf, "id=%d val=%u tag=%s", i, cast!(u64)(i * 7i64 + 3i64), "ok") {
             Ok(wlen) => {
