@@ -137,13 +137,11 @@ static inline void lm_det_yield(void) {
 typedef struct {
     bool locked;
     int owner;
-    bool initialized;
 } lm_mutex_base;
 
 static inline void lm_mutex_init(lm_mutex_base *m) {
     m->locked = false;
     m->owner = -1;
-    m->initialized = true;
 }
 
 static inline void lm_mutex_lock_raw(lm_mutex_base *m) {
@@ -178,7 +176,6 @@ static inline void lm_mutex_unlock_raw(lm_mutex_base *m) {
 }
 
 static inline void lm_mutex_destroy(lm_mutex_base *m) {
-    m->initialized = false;
     m->locked = false;
     m->owner = -1;
 }
@@ -186,7 +183,7 @@ static inline void lm_mutex_destroy(lm_mutex_base *m) {
 /* Built-in Channel (deterministic MPMC queue) */
 typedef struct lm_chan_node {
     struct lm_chan_node *next;
-    uint8_t data[];
+    _Alignas(max_align_t) uint8_t data[];
 } lm_chan_node;
 
 typedef void (*lm_drop_fn)(void *);

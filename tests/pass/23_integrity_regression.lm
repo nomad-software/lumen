@@ -1,0 +1,214 @@
+// EXPECT_STDOUT: ok
+import std.alloc;
+import std.io;
+
+// 1. Narrow-width const wrapping, bitnot, and shift evaluation
+const U8_WRAP_ADD: u8 = 250u8 +% 10u8;
+const U8_WRAP_SUB: u8 = 5u8 -% 10u8;
+const U8_WRAP_MUL: u8 = 20u8 *% 20u8;
+const U8_NOT: u8 = ~0u8;
+const U8_SHL: u8 = 255u8 << 1u8;
+const I8_WRAP_ADD: i8 = 127i8 +% 1i8;
+const I8_NOT: i8 = ~0i8;
+const I8_SHL: i8 = 1i8 << 7i8;
+
+// 2. Concrete generic enum & struct type aliases
+struct Boxed!(T) {
+    pub inner: T,
+}
+
+type IntOpt = Option!(i32);
+type IntBox = Boxed!(i64);
+
+// 3. Helper for `?` leak tests with Drop values and Arena allocators
+func failStr() -> Result!(String, i32) {
+    return Err(7);
+}
+
+func failStrRef() -> Result!(str, i32) {
+    return Err(8);
+}
+
+func failI32() -> Result!(i32, i32) {
+    return Err(9);
+}
+
+func tryOptionMethods() -> Result!(void, i32) {
+    let o1: Option!(String) = Some(String.from("owned-opt-1"));
+    let _ = o1.unwrapOr(failStr()?);
+    return Ok(());
+}
+
+func tryOptionOrPanic() -> Result!(void, i32) {
+    let o2: Option!(String) = Some(String.from("owned-opt-2"));
+    let _ = o2.orPanic(failStrRef()?);
+    return Ok(());
+}
+
+func tryResultMethods() -> Result!(void, i32) {
+    let r1: Result!(String, String) = Ok(String.from("owned-res-1"));
+    let _ = r1.unwrapOr(failStr()?);
+    return Ok(());
+}
+
+func tryResultOrPanic() -> Result!(void, i32) {
+    let r2: Result!(String, String) = Ok(String.from("owned-res-2"));
+    let _ = r2.orPanic(failStrRef()?);
+    return Ok(());
+}
+
+func tryArenaAllocators(a: inout alloc.Arena) -> Result!(void, i32) {
+    let _ = String.fromIn(a.allocator(), failStrRef()?);
+    return Ok(());
+}
+
+func tryArenaAllocNewIn(a: inout alloc.Arena) -> Result!(void, i32) {
+    let _ = Alloc.newIn(a.allocator(), failI32()?);
+    return Ok(());
+}
+
+// 4. Custom Iterable iterated inside closure & spawn capturing outer `let` by `in`
+struct Seq3 : Iterable!(i32) {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+func each(self: in Seq3, f: inout func(in i32) -> bool) {
+    if !f(self.a) { return; }
+    if !f(self.b) { return; }
+    let _ = f(self.c);
+}
+
+func callClosure(f: inout func()) {
+    f();
+}
+
+// 5. Left-to-right eval order helper
+func bumpUsize(x: inout usize) -> usize {
+    let old = x;
+    x += 1usize;
+    return old;
+}
+
+func bumpI32(x: inout i32) -> i32 {
+    let old = x;
+    x += 1;
+    return old;
+}
+
+// 6. Channel payload with alignment >= 8 and Drop
+struct Msg16 {
+    a: u64,
+    b: u64,
+    label: String,
+}
+
+func main() -> i32 {
+    // Verify narrow-width const evaluation
+    if U8_WRAP_ADD != 4u8 { return 1; }
+    if U8_WRAP_SUB != 251u8 { return 2; }
+    if U8_WRAP_MUL != 144u8 { return 3; }
+    if U8_NOT != 255u8 { return 4; }
+    if U8_SHL != 254u8 { return 5; }
+    if I8_WRAP_ADD != -128i8 { return 6; }
+    if I8_NOT != -1i8 { return 7; }
+    if I8_SHL != -128i8 { return 8; }
+
+    // Verify concrete generic aliases preserve type arguments
+    let o_some = IntOpt.Some(42);
+    let o_none = IntOpt.None;
+    let v_some: Option!(i32) = o_some;
+    let v_none: Option!(i32) = o_none;
+    if v_some.unwrapOr(0) != 42 { return 9; }
+    if v_none.unwrapOr(99) != 99 { return 10; }
+    let bx = IntBox { inner: 123i64 };
+    let bx_check: Boxed!(i64) = bx;
+    if bx_check.inner != 123i64 { return 11; }
+
+    // Verify `?` cleanup drops Option/Result/Allocator temps cleanly (no LSan leak, Arena.reset succeeds)
+    if tryOptionMethods().isOk() { return 12; }
+    if tryOptionOrPanic().isOk() { return 13; }
+    if tryResultMethods().isOk() { return 14; }
+    if tryResultOrPanic().isOk() { return 15; }
+    var arena = alloc.Arena.new();
+    if tryArenaAllocators(arena).isOk() { return 16; }
+    arena.reset();
+    if tryArenaAllocNewIn(arena).isOk() { return 17; }
+    arena.reset();
+
+    // Verify TY_NEVER in array repeat and range for-loop compiles cleanly
+    if false {
+        let _ = [panic("never"); 4];
+        for i in panic("never")..10 {
+            let _ = i;
+        }
+        for i in 0..panic("never") {
+            let _ = i;
+        }
+    }
+
+    // Verify Iterable for-loop inside closure and spawn capturing `let` by `in`
+    let outer_mul = 10;
+    let seq = Seq3 { a: 1, b: 2, c: 3 };
+    var cl_sum = 0;
+    callClosure(func() {
+        for x in seq {
+            cl_sum += x * outer_mul;
+        }
+    });
+    if cl_sum != 60 { return 18; }
+
+    let sp_sum = Atomic.new(0);
+    scope {
+        spawn {
+            var acc = 0;
+            for x in seq {
+                acc += x * outer_mul;
+            }
+            let _ = sp_sum.fetchAdd(acc);
+        }
+    }
+    if sp_sum.load() != 60 { return 19; }
+
+    // Verify left-to-right evaluation order for List.swap, List.replace, Atomic.compareExchange & Atomic.swap
+    var xs = List.new!(i32)();
+    xs.push(10);
+    xs.push(20);
+    xs.push(30);
+    var idx: usize = 0usize;
+    xs.swap(idx, bumpUsize(idx) + 1usize);
+    // idx evaluated first as 0, then bumpUsize(idx) returns 0 -> swaps 0 and 1
+    if xs[0usize] != 20 || xs[1usize] != 10 { return 20; }
+
+    var ridx: usize = 1usize;
+    let prev = xs.replace(ridx, cast!(i32)(bumpUsize(ridx)) * 100);
+    // ridx evaluated first as 1, bumpUsize returns 1 -> replaces index 1 with 100
+    if prev != 10 || xs[1usize] != 100 { return 21; }
+
+    let atom = Atomic.new(5);
+    var exp_v = 5;
+    let ok_cas = atom.compareExchange(exp_v, bumpI32(exp_v) + 10);
+    // exp_v evaluated first as 5, bumpI32 returns 5 -> CAS(5, 15) succeeds
+    if !ok_cas || atom.load() != 15 { return 22; }
+    let old_swap = atom.swap(99);
+    if old_swap != 15 || atom.load() != 99 { return 23; }
+
+    // Verify pointer equality compiles cleanly
+    var target: i32 = 7;
+    let p_mut: *inout i32 = unsafe(__addrOfMut!(i32)(target));
+    let p_const: *const i32 = unsafe(__addrOf!(i32)(target));
+    if !(unsafe(cast!(*const i32)(p_mut)) == p_const) { return 24; }
+
+    // Verify float literal ordering comparison
+    if !(1.0 < 2.0) || !(2.0 >= 2.0) { return 25; }
+
+    // Verify channel queued Drop element alignment & destruction
+    let (tx, rx) = channel!(Msg16)();
+    let _ = tx.send(Msg16 { a: 1u64, b: 2u64, label: String.from("queued") });
+    dispose(tx);
+    dispose(rx);
+
+    io.printf("ok\n");
+    return 0;
+}

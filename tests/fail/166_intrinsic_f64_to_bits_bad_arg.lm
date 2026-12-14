@@ -1,0 +1,5 @@
+// EXPECT_ERROR: __f64ToBits expects 'f64'
+func main() -> i32 {
+    let _ = __f64ToBits("abc");
+    return 0;
+}

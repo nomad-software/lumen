@@ -8,7 +8,7 @@ Pure-Lua Neovim support for the **Lumen** programming language (`*.lm`), includi
 - **Syntax highlighting** ([syntax/lumen.lua](syntax/lumen.lua)) — Covers all 31 Lumen keywords, primitive and prelude types (`Option`, `Result`, `List`, `String`, `Alloc`, `Rc`, `Arena`, `Atomic`, `Mutex`, `Send`, `Iterable`, etc.), `@attributes`, wrapping operators (`+%`, `-%`, `*%`), `c"..."` C strings, escape sequences, compile-time `printf` format specifiers (`%d`, `%u`, `%x`, `%f`, `%s`, `%c`, `%b`, `%p`, `%v`, `%%`), numeric suffixes (`i8`–`usize`, `f32`/`f64`), and `//` comments.
 - **Canonical buffer settings** ([ftplugin/lumen.lua](ftplugin/lumen.lua)) — 4-space indentation (matching `lumen fmt`), `// %s` comments, `formatprg` (`gq`), and `makeprg`/`errorformat` for `:make` + quickfix (`:copen`).
 - **Smart indentation** ([indent/lumen.lua](indent/lumen.lua), [lua/lumen/indent.lua](lua/lumen/indent.lua)) — Brace/bracket/paren-aware 4-space indentation that ignores delimiters inside comments and string literals.
-- **Built-in LSP integration** ([lua/lumen/lsp.lua](lua/lumen/lsp.lua)) — Connects Neovim's native LSP client to `lumen lsp` (diagnostics, hover, go-to-definition, document symbols, formatting) with zero external dependencies.
+- **Built-in LSP integration** ([lua/lumen/lsp.lua](lua/lumen/lsp.lua)) — Connects Neovim's native LSP client to `lumen lsp` (diagnostics, hover, completion, signature help, go-to-definition, references, implementation, rename, document symbols, formatting) with zero external dependencies.
 - **Toolchain commands** ([lua/lumen/init.lua](lua/lumen/init.lua)) — `:LumenFmt`, `:LumenRun`, `:LumenBuild`, `:LumenTest`, `:LumenTestDet`, and `:LumenDoc`.
 
 ## Requirements

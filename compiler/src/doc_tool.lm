@@ -1,20 +1,22 @@
 // Documentation generator (`lumen doc`) reusing the shared trivia-preserving frontend.
 
 import common.{
-    Span, StrId, StrPool, DiagList, SliceRange,
+    StrPool, SliceRange,
     strPoolNew, diagListNew, strEq, strClone, strPushTo
 };
 import token.{Comment};
 import lexer.{lexFileWithComments};
 import ast.{
-    AstStore, AstMod, Decl, FieldDecl, VariantDecl, FnSig, Param, GenericParam, TypeExpr,
+    AstStore, AstMod,
     astStoreNew,
-    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    MODE_IN, MODE_INOUT, MODE_OWN,
+    EXPR_INT, EXPR_IDENT,
     TYEXPR_PATH, TYEXPR_ARRAY, TYEXPR_SLICE, TYEXPR_PTR, TYEXPR_FUNC, TYEXPR_TUPLE,
     DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN
 };
 import parser.{parseModule};
 import std.io;
+import std.fmt;
 import std.fs;
 import std.path;
 import std.strings;
@@ -154,7 +156,20 @@ pub func formatTypeExpr(ast: in AstStore, pool: in StrPool, te_id: i32) -> Strin
             out.push(')');
         }
     } else if te.kind == TYEXPR_ARRAY {
-        out.pushStr("[_]");
+        out.push('[');
+        if te.len_expr >= 0 && cast!(usize)(te.len_expr) < ast.exprs.len() {
+            let le = ast.exprs[cast!(usize)(te.len_expr)];
+            if le.kind == EXPR_INT {
+                out.pushStr(fmt.sprintf("%u", le.int_val));
+            } else if le.kind == EXPR_IDENT {
+                strPushTo(pool, le.text_id, out);
+            } else {
+                out.push('_');
+            }
+        } else {
+            out.push('_');
+        }
+        out.push(']');
         out.pushStr(formatTypeExpr(ast, pool, te.child));
     } else if te.kind == TYEXPR_SLICE {
         out.push('[');
@@ -251,6 +266,14 @@ pub func formatDeclHeader(ast: in AstStore, pool: in StrPool, decl_id: i32) -> S
         out.pushStr("struct ");
         strPushTo(pool, d.name_id, out);
         out.pushStr(formatGenerics(ast, pool, d.generics));
+        if d.list2.count > 0 {
+            out.pushStr(": ");
+            for i in 0..d.list2.count {
+                if i > 0 { out.pushStr(", "); }
+                let iface_te = ast.ints[cast!(usize)(d.list2.start + i)];
+                out.pushStr(formatTypeExpr(ast, pool, iface_te));
+            }
+        }
     } else if d.kind == DECL_ENUM {
         if d.is_pub { out.pushStr("pub "); }
         out.pushStr("enum ");
@@ -284,6 +307,11 @@ pub func formatDeclHeader(ast: in AstStore, pool: in StrPool, decl_id: i32) -> S
         out.pushStr(formatTypeExpr(ast, pool, d.a));
         out.pushStr(" for ");
         out.pushStr(formatTypeExpr(ast, pool, d.b));
+    } else if d.kind == DECL_EXTERN {
+        if d.is_pub { out.pushStr("pub "); }
+        out.pushStr("extern \"");
+        strPushTo(pool, d.abi_id, out);
+        out.push('"');
     }
     return out;
 }
@@ -488,10 +516,8 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
                 let owner_name = strClone(pool, sig.owner_type_name);
                 match findDocType(doc_mod.types, owner_name) {
                     Some(idx) => {
-                        let ms = String.from(fn_sig);
-                        let md = String.from(d_doc);
                         doc_mod.types.with(idx, func(dt: inout DocType) {
-                            dt.methods.push(DocMember { sig: String.from(ms), doc: String.from(md) });
+                            dt.methods.push(DocMember { sig: String.from(fn_sig), doc: String.from(d_doc) });
                         });
                         attached = true;
                     }
@@ -503,10 +529,8 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
                     let recv_name = baseTypeNameOfExpr(ast, pool, p0.type_expr);
                     match findDocType(doc_mod.types, recv_name) {
                         Some(idx) => {
-                            let ms = String.from(fn_sig);
-                            let md = String.from(d_doc);
                             doc_mod.types.with(idx, func(dt: inout DocType) {
-                                dt.methods.push(DocMember { sig: String.from(ms), doc: String.from(md) });
+                                dt.methods.push(DocMember { sig: String.from(fn_sig), doc: String.from(d_doc) });
                             });
                             attached = true;
                         }
@@ -648,9 +672,15 @@ func renderInlineMd(s: in str) -> String {
     for i in 0usize..parts.len() {
         let esc = html.escape(parts[i]);
         if in_code {
-            out.pushStr("<code>");
-            out.pushStr(esc);
-            out.pushStr("</code>");
+            if i + 1usize < parts.len() {
+                out.pushStr("<code>");
+                out.pushStr(esc);
+                out.pushStr("</code>");
+            } else {
+                // Unclosed backtick: emit literally
+                out.push('`');
+                out.pushStr(esc);
+            }
             in_code = false;
         } else {
             out.pushStr(esc);
@@ -841,11 +871,42 @@ func sortStrs(xs: inout List!(String)) {
     }
 }
 
+func shouldSkipDocDir(name: in str) -> bool {
+    return strEq(name, ".git") || strEq(name, ".lumen") || strEq(name, "build");
+}
+
+func collectDocFilesDir(dir: in str, out: inout List!(String)) {
+    match fs.readDir(dir) {
+        Err(_) => {}
+        Ok(entries) => {
+            for i in 0usize..entries.len() {
+                let name = String.from(entries[i]);
+                let full = path.join(dir, name);
+                if fs.isDir(full) {
+                    if !shouldSkipDocDir(name) {
+                        collectDocFilesDir(full, out);
+                    }
+                } else if fs.isFile(full) && strings.endsWith(full, ".lm") && !strings.endsWith(full, "_test.lm") {
+                    out.push(full);
+                }
+            }
+        }
+    }
+}
+
 func deriveModName(root: in str, file_path: in str) -> String {
     if fs.isFile(root) {
         return path.fileStem(file_path);
     }
     var rel = path.relativeTo(file_path, root);
+    if strEq(rel, "mod.lm") {
+        let norm_root = path.normalize(root);
+        let base = path.fileName(norm_root);
+        if base.len() > 0usize && !strEq(base, ".") && !strEq(base, "..") {
+            return base;
+        }
+        return String.from("mod");
+    }
     if strings.endsWith(rel, "/mod.lm") {
         rel = sliceStr(rel.bytes(), 0usize, rel.len() - 7usize);
     } else if strings.endsWith(rel, ".lm") {
@@ -875,20 +936,7 @@ pub func runDocCommand(target_path: in str, out_dir: in str, fmt_mode: in str, i
     if fs.isFile(target) {
         files.push(String.from(target));
     } else {
-        match fs.walkDir(target) {
-            Ok(entries) => {
-                for i in 0usize..entries.len() {
-                    let p = String.from(entries[i]);
-                    if fs.isFile(p) && strings.endsWith(p, ".lm") && !strings.endsWith(p, "_test.lm") {
-                        files.push(p);
-                    }
-                }
-            }
-            Err(_) => {
-                io.eprintf("error: failed to walk directory '%s'\n", target);
-                return 1;
-            }
-        }
+        collectDocFilesDir(target, files);
     }
     sortStrs(files);
 
@@ -947,10 +995,18 @@ pub func runDocCommand(target_path: in str, out_dir: in str, fmt_mode: in str, i
 
     idx_html.pushStr("</ul>\n</body>\n</html>\n");
     if want_md {
-        let _ = fs.writeFile(path.join(out_dir, "index.md"), idx_md);
+        let idx_md_p = path.join(out_dir, "index.md");
+        if fs.writeFile(idx_md_p, idx_md).isErr() {
+            io.eprintf("error: cannot write '%s'\n", idx_md_p);
+            return 1;
+        }
     }
     if want_html {
-        let _ = fs.writeFile(path.join(out_dir, "index.html"), idx_html);
+        let idx_html_p = path.join(out_dir, "index.html");
+        if fs.writeFile(idx_html_p, idx_html).isErr() {
+            io.eprintf("error: cannot write '%s'\n", idx_html_p);
+            return 1;
+        }
     }
     io.printf("Generated docs for %u module(s) in %s\n", cast!(u64)(generated), out_dir);
     return 0;

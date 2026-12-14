@@ -338,6 +338,11 @@ send(proc, {"jsonrpc": "2.0", "method": "exit", "params": None})
 rc = proc.wait(timeout=5)
 assert rc == 0, f"expected lsp exit 0, got {rc}"
 PY
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: lumen lsp core integration test failed (exit $rc)"
+    exit 1
+fi
 
 # -------------------------------------------------------------------------
 # 4. Test `--module <name>=<dir>` and `lumen.toml` manifest (`build`, `run`, `test`, `lsp`)
@@ -494,6 +499,11 @@ recv(proc)
 send(proc, {"jsonrpc": "2.0", "method": "exit", "params": None})
 assert proc.wait(timeout=5) == 0
 PY
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: lumen lsp manifest/module integration test failed (exit $rc)"
+    exit 1
+fi
 
 # -------------------------------------------------------------------------
 # 5. Test `lumen bench`: discovery, sibling private access, skip, filter,
@@ -610,3 +620,166 @@ fi
 echo "$panic_out" | grep -q "FAIL panic_bench_test::benchA_Panics" || { echo "FAIL: missing FAIL line: $panic_out"; exit 1; }
 echo "$panic_out" | grep -q "BENCH panic_bench_test::benchB_Ok/ok" || { echo "FAIL: subsequent benchmark did not run: $panic_out"; exit 1; }
 echo "$panic_out" | grep -q "=== Lumen Benchmark Suite: 1 ran, 1 failed, 0 skipped ===" || { echo "FAIL: wrong failure summary: $panic_out"; exit 1; }
+
+# -------------------------------------------------------------------------
+# 6. Regression tests for fmt spacing, doc root mod.lm / array lengths /
+#    unclosed backticks, CLI flag validation, and LSP URI / completion / rename
+# -------------------------------------------------------------------------
+FMT_REG_IN='func f(a: in[i32], b: inout[u8]) -> i32 {
+    var ps: [4]*const u8 = [cast!(*const u8)(0usize); 4];
+    let _ = ps;
+    let _ = b;
+    if a.len() > 0usize {
+        return a[0usize] * 2;
+    } else {
+        return 0;
+    }
+}
+'
+FMT_REG_OUT=$(printf "%s" "$FMT_REG_IN" | "$LUMEN" fmt) || { echo "FAIL: lumen fmt spacing regression"; exit 1; }
+echo "$FMT_REG_OUT" | grep -Fq "func f(a: in [i32], b: inout [u8])" || { echo "FAIL: fmt broke in/inout slice spacing: $FMT_REG_OUT"; exit 1; }
+echo "$FMT_REG_OUT" | grep -Fq "[4]*const u8" || { echo "FAIL: fmt broke [4]*const u8 spacing: $FMT_REG_OUT"; exit 1; }
+echo "$FMT_REG_OUT" | grep -Fq "return a[0usize] * 2;" || { echo "FAIL: fmt broke a[0] * 2 spacing: $FMT_REG_OUT"; exit 1; }
+echo "$FMT_REG_OUT" | grep -Fq "} else {" || { echo "FAIL: fmt broke } else { spacing: $FMT_REG_OUT"; exit 1; }
+
+# Reject conflicting fmt flags `-w --check`
+if "$LUMEN" fmt -w --check "$TMPDIR_TOOL" >/dev/null 2>&1; then
+    echo "FAIL: lumen fmt -w --check should fail"
+    exit 1
+fi
+
+# Doc directory mode with root mod.lm, fixed array length, struct conformance, and unclosed backtick
+DOC_MOD_DIR="$TMPDIR_TOOL/mywidget"
+DOC_MOD_OUT="$TMPDIR_TOOL/mywidget_docs"
+mkdir -p "$DOC_MOD_DIR"
+cat > "$DOC_MOD_DIR/mod.lm" <<'EOF'
+// Widget module with unclosed `backtick in docs.
+
+pub interface Drawable {
+    func draw(self: in Self);
+}
+
+// A fixed-buffer widget.
+pub struct Widget : Drawable {
+    pub buf: [16]u8,
+}
+
+pub func draw(self: in Widget) {}
+EOF
+"$LUMEN" doc "$DOC_MOD_DIR" -o "$DOC_MOD_OUT" --format all >/dev/null || { echo "FAIL: lumen doc dir mod.lm"; exit 1; }
+[ -f "$DOC_MOD_OUT/mywidget.md" ] || { echo "FAIL: root mod.lm should derive module name 'mywidget'"; exit 1; }
+[ -f "$DOC_MOD_OUT/mywidget.html" ] || { echo "FAIL: missing mywidget.html"; exit 1; }
+grep -Fq "[16]u8" "$DOC_MOD_OUT/mywidget.md" || { echo "FAIL: doc erased array length [16]u8"; exit 1; }
+grep -Fq "pub struct Widget: Drawable" "$DOC_MOD_OUT/mywidget.md" || { echo "FAIL: doc omitted struct conformance"; exit 1; }
+if grep -Fq "<code>backtick in docs.</code>" "$DOC_MOD_OUT/mywidget.html"; then
+    echo "FAIL: unclosed backtick should not wrap trailing text in <code>"
+    exit 1
+fi
+
+# CLI validation: missing flag values, unknown lsp flags, --emit-c-only without --emit-c, run -- args
+missing_o=$("$LUMEN" build "$DOC_MOD_DIR/mod.lm" -o 2>&1)
+[ $? -ne 0 ] && echo "$missing_o" | grep -Fq "missing value for '-o'" || { echo "FAIL: expected missing value for -o, got: $missing_o"; exit 1; }
+
+if "$LUMEN" lsp --bogus-flag >/dev/null 2>&1; then
+    echo "FAIL: lumen lsp --bogus-flag should fail"
+    exit 1
+fi
+
+if "$LUMEN" build "$DOC_MOD_DIR/mod.lm" --emit-c-only >/dev/null 2>&1; then
+    echo "FAIL: --emit-c-only without --emit-c should fail"
+    exit 1
+fi
+
+cat > "$TMPDIR_TOOL/echo_args.lm" <<'EOF'
+import std.io;
+import std.os;
+
+func main() -> i32 {
+    let args = os.args();
+    if args.len() != 3usize { return 1; }
+    io.printf("%s:%s\n", args[1usize], args[2usize]);
+    return 0;
+}
+EOF
+args_out=$("$LUMEN" run "$TMPDIR_TOOL/echo_args.lm" -- hello world) || { echo "FAIL: lumen run -- args"; exit 1; }
+[ "$args_out" = "hello:world" ] || { echo "FAIL: expected hello:world, got '$args_out'"; exit 1; }
+
+# LSP regression: `+` in file:// URI path, completion keyword list, and struct field rename
+PLUS_DIR="$TMPDIR_TOOL/c++proj"
+mkdir -p "$PLUS_DIR"
+cat > "$PLUS_DIR/main.lm" <<'EOF'
+struct Item {
+    pub count: i32,
+}
+
+func main() -> i32 {
+    let it = Item { count: 7 };
+    return it.count;
+}
+EOF
+
+python3 - "$LUMEN" "$PLUS_DIR/main.lm" <<'PY'
+import json, subprocess, sys
+
+lumen_bin, src_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r") as f:
+    src = f.read()
+uri = "file://" + src_path
+
+def send(proc, obj):
+    body = json.dumps(obj).encode("utf-8")
+    proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    proc.stdin.flush()
+
+def recv(proc):
+    clen = None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("EOF from lumen lsp")
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        if k.lower() == "content-length":
+            clen = int(v.strip())
+    return json.loads(proc.stdout.read(clen).decode("utf-8"))
+
+proc = subprocess.Popen([lumen_bin, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}})
+r1 = recv(proc)
+assert "result" in r1
+
+send(proc, {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "lumen", "version": 1, "text": src}}})
+d1 = recv(proc)
+assert d1["params"]["diagnostics"] == [], f"expected no diagnostics for c++proj path, got {d1}"
+
+# Completion: `copy` must not appear, `export` must appear
+send(proc, {"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}}})
+r2 = recv(proc)
+labels = {item["label"] for item in r2["result"]["items"]}
+assert "copy" not in labels, "removed non-keyword 'copy' still in completions"
+assert "export" in labels, "'export' keyword missing from completions"
+
+# Rename struct field `count` at line 6 (`return it.count;`, col 15)
+send(proc, {"jsonrpc": "2.0", "id": 3, "method": "textDocument/rename",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 15}, "newName": "total"}})
+r3 = recv(proc)
+assert r3["result"] is not None, f"expected struct field rename WorkspaceEdit, got {r3}"
+changes = r3["result"]["changes"]
+edits = changes[uri]
+assert len(edits) == 3, f"expected 3 field rename edits (decl, lit, access), got {edits}"
+assert all(e["newText"] == "total" for e in edits)
+
+send(proc, {"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": None})
+recv(proc)
+send(proc, {"jsonrpc": "2.0", "method": "exit", "params": None})
+assert proc.wait(timeout=5) == 0
+PY
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: lumen lsp regression test (URI +, completion, field rename) failed (exit $rc)"
+    exit 1
+fi

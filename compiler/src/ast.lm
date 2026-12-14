@@ -141,7 +141,6 @@ pub struct AttrArg {
     pub has_val: bool,
     pub val_kind: i32,
     pub val_str: StrId,
-    pub val_int: u64,
     pub span: Span,
 }
 
@@ -251,7 +250,6 @@ pub struct Expr {
     pub b: i32,              // rhs / index / count / body_stmt / ufcs_recv / ret_ty
     pub list1: SliceRange,   // elems / args / segs / params / arms
     pub list2: SliceRange,   // targs / field_inits / arg_modes / captures
-    pub extra_id: i32,       // closure_id
     pub extra_ty: i32,       // closure ret_ty
 }
 
@@ -304,7 +302,6 @@ pub struct Decl {
     pub is_flag: bool,        // is_export_c (FUNC) / is_unsafe (IMPL)
     pub name_id: StrId,
     pub abi_id: StrId,
-    pub owner_mod: i32,       // ModId
     pub sym_id: i32,          // SymId
     pub attrs: SliceRange,    // Attr indices
     pub generics: SliceRange, // GenericParam indices
@@ -389,7 +386,7 @@ pub func exprZero(kind: i32, sp: Span) -> Expr {
         call_kind: CALL_NORMAL, builtin_name: 0, variant_idx: -1, field_idx: -1,
         is_lvalue: false, is_mut_place: false,
         op: 0, suffix: 0, flag: false, int_val: 0u64, float_val: 0.0, char_val: 0u32,
-        text_id: 0, a: -1, b: -1, list1: emptyRange(), list2: emptyRange(), extra_id: 0, extra_ty: -1,
+        text_id: 0, a: -1, b: -1, list1: emptyRange(), list2: emptyRange(), extra_ty: -1,
     };
 }
 
@@ -419,7 +416,7 @@ pub func texprZero(kind: i32, sp: Span) -> TypeExpr {
 pub func declZero(kind: i32, sp: Span) -> Decl {
     return Decl {
         kind: kind, span: sp, is_pub: false, layout_c: false, is_flag: false,
-        name_id: 0, abi_id: 0, owner_mod: -1, sym_id: -1,
+        name_id: 0, abi_id: 0, sym_id: -1,
         attrs: emptyRange(), generics: emptyRange(), list1: emptyRange(), list2: emptyRange(),
         a: -1, b: -1,
     };

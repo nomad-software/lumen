@@ -1,0 +1,7 @@
+// EXPECT_ERROR: enum variant payload type mismatch
+type IntOpt = Option!(i32);
+
+func main() -> i32 {
+    let _ = IntOpt.Some("wrong");
+    return 0;
+}

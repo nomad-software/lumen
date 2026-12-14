@@ -1,24 +1,19 @@
 // Canonical source formatter (`lumen fmt`) sharing the trivia-preserving lexer & parser.
 
 import common.{
-    Span, StrPool, DiagList, strPoolNew, diagListNew, diagPrintAll, strEq, strClone, strIs
+    Span, StrPool, DiagList, strPoolNew, diagListNew, strEq, strClone
 };
 import token.{
     Token, Comment,
-    TOK_EOF, TOK_ERROR, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
-    TOK_KW_FUNC, TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_INTERFACE, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST,
-    TOK_KW_LET, TOK_KW_VAR, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
-    TOK_KW_FOR, TOK_KW_IN, TOK_KW_BREAK, TOK_KW_CONTINUE, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
-    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_EXTERN, TOK_KW_EXPORT, TOK_KW_TRUE, TOK_KW_FALSE,
-    TOK_KW_SELF, TOK_KW_SELF_TY,
+    TOK_EOF, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
+    TOK_KW_FUNC, TOK_KW_IMPL, TOK_KW_CONST, TOK_KW_IMPORT, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
+    TOK_KW_IN, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
+    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_SELF, TOK_KW_SELF_TY,
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMI,
     TOK_COLON, TOK_DOT, TOK_DOTDOT, TOK_AT, TOK_ARROW, TOK_FAT_ARROW, TOK_QUESTION,
-    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_PLUS_PCT, TOK_MINUS_PCT, TOK_STAR_PCT,
-    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE, TOK_SHL, TOK_SHR, TOK_BANG, TOK_ANDAND, TOK_OROR,
-    TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
-    TOK_EQ, TOK_PLUS_EQ, TOK_MINUS_EQ, TOK_STAR_EQ, TOK_SLASH_EQ, TOK_PERCENT_EQ,
-    TOK_PLUS_PCT_EQ, TOK_MINUS_PCT_EQ, TOK_STAR_PCT_EQ,
-    TOK_AMP_EQ, TOK_PIPE_EQ, TOK_CARET_EQ, TOK_SHL_EQ, TOK_SHR_EQ
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_STAR_PCT,
+    TOK_AMP, TOK_TILDE, TOK_BANG, TOK_OROR,
+    TOK_EQEQ, TOK_GE, TOK_EQ, TOK_SHR_EQ
 };
 import lexer.{lexFileWithComments};
 import ast.{astStoreNew};
@@ -218,7 +213,7 @@ func emitImportGroup(out: inout String, grp: in List!(FmtImport)) {
     }
 }
 
-func needsSpaceBetween(prev: Token, cur: Token, prev_prev_kind: i32,
+func needsSpaceBetween(prev: Token, cur: Token,
                        prev_was_unary: bool, cur_is_unary: bool,
                        next_kind: i32) -> bool {
     let pk = prev.kind;
@@ -253,13 +248,12 @@ func needsSpaceBetween(prev: Token, cur: Token, prev_prev_kind: i32,
         if pk == TOK_IDENT || pk == TOK_RPAREN || pk == TOK_RBRACKET || pk == TOK_KW_SELF {
             return false;
         }
+        if isWordLike(pk) { return true; }
     }
 
     // Type array/slice `[N]T` or `[T]`: no space between `]` and element type
-    if pk == TOK_RBRACKET && (isWordLike(ck) || ck == TOK_STAR || ck == TOK_LBRACKET || ck == TOK_LPAREN) {
+    if pk == TOK_RBRACKET && (isWordLike(ck) || (ck == TOK_STAR && cur_is_unary) || ck == TOK_LBRACKET || ck == TOK_LPAREN) {
         if ck == TOK_KW_IN || ck == TOK_KW_ELSE { return true; }
-        // Keep space if `]` ends an index expr followed by keyword? Wait: `xs[0] == 1` has `==`, handled below.
-        // `[u8]` followed by `)` is handled above; `[4]u8` has `u8` (TOK_IDENT) right after `]`.
         return false;
     }
 
@@ -290,6 +284,9 @@ func needsSpaceBetween(prev: Token, cur: Token, prev_prev_kind: i32,
     }
     if ck == TOK_RBRACE { return true; }
 
+    // Closing brace followed by word-like token (e.g., `} else {`)
+    if pk == TOK_RBRACE && isWordLike(ck) { return true; }
+
     // Binary & assignment operators: space on both sides (when not unary!)
     if !cur_is_unary && isBinaryOp(ck) { return true; }
     if isBinaryOp(pk) && !prev_was_unary { return true; }
@@ -305,7 +302,6 @@ func needsSpaceBetween(prev: Token, cur: Token, prev_prev_kind: i32,
     // Word after `)` (e.g., `if (a) b`, `cast!(u8)(x)` handled above)
     if pk == TOK_RPAREN && isWordLike(ck) { return true; }
 
-    let _ = prev_prev_kind;
     return false;
 }
 
@@ -422,7 +418,6 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
     var paren_depth: i32 = 0;
     var at_line_start = true;
     var prev_tok = Token { kind: -1, span: Span { file_id: 0, offset: 0, len: 0, line: 0, col: 0 }, text_id: 0, int_val: 0u64, float_val: 0.0, char_val: 0u32, suffix: 0, int_overflow: false };
-    var prev_prev_kind: i32 = -1;
     var prev_was_unary = false;
     var last_emitted_line: i32 = last_imp_line;
 
@@ -452,12 +447,7 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
                         out.push('\n');
                     }
                 }
-                var c_ind = indent;
-                if !is_eof && tok.kind == TOK_RBRACE && c_ind > 0 {
-                    // Comment right before '}' stays at body indent (indent), unless it's at file level
-                    c_ind = indent;
-                }
-                pushIndent(out, c_ind);
+                pushIndent(out, indent);
                 out.pushStr(strClone(pool, cm.text_id));
                 out.push('\n');
                 at_line_start = true;
@@ -499,9 +489,6 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
                 if tok.span.line > prev_tok.span.line + 1 {
                     need_blank_line = true;
                 }
-            } else if prev_tok.kind == TOK_SEMI && paren_depth == 0 && tok.kind != TOK_RBRACE {
-                // Keep single-line `{ return x; }` compact if original was single-line; otherwise keep same-line
-                need_newline = false;
             }
         }
 
@@ -538,6 +525,9 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
         if tok.kind == TOK_MINUS || tok.kind == TOK_BANG || tok.kind == TOK_TILDE || tok.kind == TOK_STAR {
             if tok.kind == TOK_BANG && next_kind == TOK_LPAREN {
                 cur_is_unary = false;
+            } else if tok.kind == TOK_STAR && prev_tok.kind == TOK_RBRACKET &&
+                      (next_kind == TOK_KW_CONST || next_kind == TOK_KW_INOUT) {
+                cur_is_unary = true;
             } else if isUnaryContext(prev_tok.kind) {
                 cur_is_unary = true;
             }
@@ -545,7 +535,7 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
 
         // Emit horizontal spacing between tokens on the same line
         if !at_line_start && prev_tok.kind >= 0 {
-            if needsSpaceBetween(prev_tok, tok, prev_prev_kind, prev_was_unary, cur_is_unary, next_kind) {
+            if needsSpaceBetween(prev_tok, tok, prev_was_unary, cur_is_unary, next_kind) {
                 out.push(' ');
             }
         }
@@ -558,7 +548,6 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
         if tok.kind == TOK_LBRACE { indent += 1; }
         if tok.kind == TOK_LPAREN || tok.kind == TOK_LBRACKET { paren_depth += 1; }
 
-        prev_prev_kind = prev_tok.kind;
         prev_tok = tok;
         prev_was_unary = cur_is_unary;
         ti += 1usize;
@@ -582,6 +571,29 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
 // CLI entry point for `lumen fmt [-w | --check] [path...]`
 // =========================================================================
 
+func shouldSkipFmtDir(name: in str) -> bool {
+    return strEq(name, ".git") || strEq(name, ".lumen") || strEq(name, "build");
+}
+
+func collectLmFilesDir(dir: in str, out: inout List!(String)) {
+    match fs.readDir(dir) {
+        Err(_) => {}
+        Ok(entries) => {
+            for i in 0usize..entries.len() {
+                let name = String.from(entries[i]);
+                let full = path.join(dir, name);
+                if fs.isDir(full) {
+                    if !shouldSkipFmtDir(name) {
+                        collectLmFilesDir(full, out);
+                    }
+                } else if fs.isFile(full) && strings.endsWith(full, ".lm") {
+                    out.push(full);
+                }
+            }
+        }
+    }
+}
+
 func collectLmFiles(target: in str, out: inout List!(String)) {
     if fs.isFile(target) {
         if strings.endsWith(target, ".lm") {
@@ -590,17 +602,7 @@ func collectLmFiles(target: in str, out: inout List!(String)) {
         return;
     }
     if fs.isDir(target) {
-        match fs.walkDir(target) {
-            Ok(entries) => {
-                for i in 0usize..entries.len() {
-                    let p = String.from(entries[i]);
-                    if fs.isFile(p) && strings.endsWith(p, ".lm") {
-                        out.push(p);
-                    }
-                }
-            }
-            Err(_) => {}
-        }
+        collectLmFilesDir(target, out);
     }
 }
 

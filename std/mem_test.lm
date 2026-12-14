@@ -33,12 +33,33 @@ func testSizeOfAndAlignOf() {
     assert.eqUsize(ps % pa, 0usize, "size is multiple of align");
 }
 
+struct DropProbe {
+    drops: *inout i32,
+}
+
+func drop(self: inout DropProbe) {
+    unsafe {
+        let cur = __ptrRead!(i32)(self.drops);
+        __ptrWrite!(i32)(self.drops, cur + 1);
+    }
+}
+
 @test
 func testForgetReplaceAndSwap() {
-    // forget on primitive and heap-owning move type
+    // forget on primitive, custom Drop type (verifying drop is suppressed), and empty String
     forget!(i64)(123i64);
-    let leaked = String.from("intentionally leaked");
-    forget!(String)(leaked);
+    var drop_count: i32 = 0;
+    let p_cnt = unsafe(__addrOfMut!(i32)(drop_count));
+    {
+        let normal = DropProbe { drops: p_cnt };
+        let _ = normal;
+    }
+    assert.eqI64(cast!(i64)(drop_count), 1i64, "normal drop increments counter");
+    let forgotten = DropProbe { drops: p_cnt };
+    forget!(DropProbe)(forgotten);
+    assert.eqI64(cast!(i64)(drop_count), 1i64, "forget suppresses drop");
+    let empty_s = String.new();
+    forget!(String)(empty_s);
 
     // replace on primitive
     var n: i64 = 10i64;

@@ -1,7 +1,6 @@
 // Core compiler data structures: Span, StrPool (interner), SourceMgr, DiagList.
 
 import std.io;
-import std.fmt;
 import std.fs;
 
 pub func strEq(a: in str, b: in str) -> bool {
@@ -89,7 +88,7 @@ pub func storeRawStr(pool: inout StrPool, s: own String) -> StrId {
 }
 
 pub func strPushTo(pool: in StrPool, id: StrId, dst: inout String) {
-    if id < 0 {
+    if id < 0 || cast!(usize)(id) >= pool.items.len() {
         return;
     }
     pool.items.withRef(cast!(usize)(id), func(s: in String) {
@@ -104,7 +103,7 @@ pub func strClone(pool: in StrPool, id: StrId) -> String {
 }
 
 pub func strIs(pool: in StrPool, id: StrId, lit: in str) -> bool {
-    if id < 0 {
+    if id < 0 || cast!(usize)(id) >= pool.items.len() {
         return false;
     }
     var eq = false;
@@ -116,15 +115,18 @@ pub func strIs(pool: in StrPool, id: StrId, lit: in str) -> bool {
     return eq;
 }
 
-pub func strLen(pool: in StrPool, id: StrId) -> usize {
-    if id < 0 {
-        return 0usize;
+pub func writeAllToFile(f: inout fs.File, data: in [u8]) -> bool {
+    var pos: usize = 0usize;
+    while pos < data.len() {
+        match fs.write(f, data[pos..data.len()]) {
+            Ok(n) => {
+                if n == 0usize { return false; }
+                pos += n;
+            }
+            Err(_) => { return false; }
+        }
     }
-    var n: usize = 0usize;
-    pool.items.withRef(cast!(usize)(id), func(s: in String) {
-        n = s.len();
-    });
-    return n;
+    return true;
 }
 
 // =========================================================================

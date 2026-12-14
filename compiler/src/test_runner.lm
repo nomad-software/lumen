@@ -1,8 +1,8 @@
 // Built-in test discovery, compilation, isolated execution, and deterministic runner (`lumen test`).
 
-import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strClone, strEq};
+import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strClone, strEq, writeAllToFile};
 import ast.{astStoreNew};
-import module.{ModMapping, Manifest, manifestEmpty, manifestLoad, modGraphNew, modGraphLoadTest, modGraphApplyMappings, isTestFilePath};
+import module.{ModMapping, manifestEmpty, manifestLoad, modGraphNew, modGraphLoadTest, modGraphApplyMappings, isTestFilePath};
 import types.{tyCtxNew};
 import sema.{semaNew, semaCheck};
 import borrow.{borrowCheck};
@@ -16,7 +16,7 @@ import std.os;
 import std.cmp;
 import std.cmp.{isGreater};
 import std.mem;
-import std.parse;
+import std.strings;
 import std.process;
 import std.process.{arg, env, run, output, success};
 import std.runtime;
@@ -70,24 +70,6 @@ struct TestOutcome {
     signal: i32,
     stderr_text: String,
     stdout_text: String,
-}
-
-func containsBytes(hay: in [u8], needle: in [u8]) -> bool {
-    if needle.len() == 0usize { return true; }
-    if needle.len() > hay.len() { return false; }
-    let lim = hay.len() - needle.len() + 1usize;
-    for i in 0usize..lim {
-        var ok = true;
-        for j in 0usize..needle.len() {
-            if hay[i + j] != needle[j] { ok = false; break; }
-        }
-        if ok { return true; }
-    }
-    return false;
-}
-
-func strContains(hay: in str, needle: in str) -> bool {
-    return containsBytes(hay.bytes(), needle.bytes());
 }
 
 func sortStrings(xs: inout List!(String)) {
@@ -284,20 +266,6 @@ func runJobsParallel(jobs: in List!(TestJob), max_workers: usize) -> List!(TestO
     return out;
 }
 
-func writeAllToTestFile(f: inout fs.File, data: in [u8]) -> bool {
-    var pos: usize = 0usize;
-    while pos < data.len() {
-        match fs.write(f, data[pos..data.len()]) {
-            Ok(n) => {
-                if n == 0usize { return false; }
-                pos += n;
-            }
-            Err(_) => { return false; }
-        }
-    }
-    return true;
-}
-
 pub func runTestCommand(opts: in TestCliOpts) -> i32 {
     var test_files = List.new!(String)();
     if fs.isFile(opts.target_path) {
@@ -386,7 +354,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             let te = sema.tests[ti];
             let tname = strClone(pool, te.name_id);
             let qname = fmt.sprintf("%s::%s", stem, tname);
-            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+            if opts.filter.len() > 0usize && !strings.contains(qname, opts.filter) {
                 continue;
             }
             if te.skip_reason >= 0 {
@@ -417,7 +385,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
         match fs.TempFile.create("/tmp/lumen_test_c_") {
             Ok(tf_c) => {
                 var t = tf_c;
-                if !writeAllToTestFile(t.file, c_out.bytes()) {
+                if !writeAllToFile(t.file, c_out.bytes()) {
                     io.eprintf("error: failed to write generated C11 file '%s'\n", t.path_str);
                     compile_errors += 1usize;
                     continue;
@@ -534,7 +502,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             let te = sema.tests[ti];
             let tname = strClone(pool, te.name_id);
             let qname = fmt.sprintf("%s::%s", stem, tname);
-            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+            if opts.filter.len() > 0usize && !strings.contains(qname, opts.filter) {
                 continue;
             }
             if te.skip_reason >= 0 { continue; }
@@ -701,7 +669,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             let be = sema.benchmarks[bi];
             let bname = strClone(pool, be.name_id);
             let qname = fmt.sprintf("%s::%s", stem, bname);
-            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+            if opts.filter.len() > 0usize && !strings.contains(qname, opts.filter) {
                 continue;
             }
             if be.skip_reason >= 0 {
@@ -734,7 +702,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
         match fs.TempFile.create("/tmp/lumen_bench_c_") {
             Ok(tf_c) => {
                 var t = tf_c;
-                if !writeAllToTestFile(t.file, c_out.bytes()) {
+                if !writeAllToFile(t.file, c_out.bytes()) {
                     io.eprintf("error: failed to write generated C11 file '%s'\n", t.path_str);
                     compile_errors += 1usize;
                     continue;
@@ -846,7 +814,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             let be = sema.benchmarks[bi];
             let bname = strClone(pool, be.name_id);
             let qname = fmt.sprintf("%s::%s", stem, bname);
-            if opts.filter.len() > 0usize && !strContains(qname, opts.filter) {
+            if opts.filter.len() > 0usize && !strings.contains(qname, opts.filter) {
                 continue;
             }
             if be.skip_reason >= 0 { continue; }

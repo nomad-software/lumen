@@ -88,6 +88,10 @@ func extractPlacePath(tc: in TypeCtx, ast: in AstStore, pool: in StrPool, eid: i
                 rev[rlen] = -1;
                 rlen += 1usize;
             } else {
+                for k in 0usize..(MAX_PLACE_DEPTH - 1usize) {
+                    rev[k] = rev[k + 1usize];
+                }
+                rev[MAX_PLACE_DEPTH - 1usize] = -1;
                 overflow = true;
             }
             cur = e.b;
@@ -186,7 +190,6 @@ struct VarState {
     sym: SymId,
     moved: bool,
     is_borrowed_in_loop: bool,
-    decl_loop_depth: i32,
 }
 
 struct MatchBorrow {
@@ -219,7 +222,6 @@ func registerVar(bc: inout BorrowCtx, sym: SymId) {
     if idx >= 0 {
         var vs = bc.vars[cast!(usize)(idx)];
         vs.moved = false;
-        vs.decl_loop_depth = bc.loop_depth;
         bc.vars[cast!(usize)(idx)] = vs;
         return;
     }
@@ -227,7 +229,6 @@ func registerVar(bc: inout BorrowCtx, sym: SymId) {
         sym: sym,
         moved: false,
         is_borrowed_in_loop: false,
-        decl_loop_depth: bc.loop_depth,
     });
 }
 
@@ -484,7 +485,7 @@ func exprTouchesPlaceMutOrMove(tc: inout TypeCtx, ast: in AstStore, pool: in Str
                     let cap = ast.captures[cast!(usize)(arg.list2.start + c)];
                     var cp = placePathZero();
                     cp.root = cap.var_sym;
-                    if cap.mode == MODE_INOUT && placesOverlap(cp, target) { return true; }
+                    if (cap.mode == MODE_INOUT || cap.mode == MODE_OWN) && placesOverlap(cp, target) { return true; }
                 }
             }
             if exprTouchesPlaceMutOrMove(tc, ast, pool, arg_id, target) { return true; }
@@ -533,6 +534,11 @@ func exprTouchesPlaceMutOrMove(tc: inout TypeCtx, ast: in AstStore, pool: in Str
         if exprTouchesPlaceMutOrMove(tc, ast, pool, e.a, target) { return true; }
         for i in 0..e.list1.count {
             let arm = ast.match_expr_arms[cast!(usize)(e.list1.start + i)];
+            let bx = ast.exprs[cast!(usize)(arm.body_expr)];
+            var bp = placePathZero();
+            if !typeIsCopy(tc, bx.resolved_ty) && extractPlacePath(tc, ast, pool, arm.body_expr, bp) && placesOverlap(bp, target) {
+                return true;
+            }
             if exprTouchesPlaceMutOrMove(tc, ast, pool, arm.body_expr, target) { return true; }
         }
         return false;
@@ -1029,8 +1035,11 @@ func borrowExpr(bc: inout BorrowCtx, tc: inout TypeCtx, ast: inout AstStore,
             var rp = placePathZero();
             if extractPlacePath(tc, ast, pool, e.b, rp) {
                 let rty = ast.exprs[cast!(usize)(e.b)].resolved_ty;
-                let rk = tc.types[cast!(usize)(rty)].kind;
-                let rv = placeHasIndexOrSlice(rp) || rk == TY_SLICE || rk == TY_STR;
+                var rv = placeHasIndexOrSlice(rp);
+                if rty >= 0 {
+                    let rk = tc.types[cast!(usize)(rty)].kind;
+                    if rk == TY_SLICE || rk == TY_STR { rv = true; }
+                }
                 var eff_rm = recv_mode;
                 if eff_rm == MODE_OWN && typeIsCopy(tc, rty) { eff_rm = MODE_COPY; }
                 accs.push(Access { place: rp, mode: eff_rm, span: ast.exprs[cast!(usize)(e.b)].span, slot: -1, is_subexpr: false, is_view: rv });

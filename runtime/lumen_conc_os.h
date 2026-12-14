@@ -46,7 +46,7 @@ static inline void lm_mutex_destroy(lm_mutex_base *m) {
 /* Built-in Channel (unbounded synchronized MPMC queue) */
 typedef struct lm_chan_node {
     struct lm_chan_node *next;
-    uint8_t data[];
+    _Alignas(max_align_t) uint8_t data[];
 } lm_chan_node;
 
 typedef void (*lm_drop_fn)(void *);

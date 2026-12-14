@@ -4,11 +4,11 @@
 import common.{StrId, StrPool, SliceRange, emptyRange, intern, strIs, strClone};
 import ast.{
     AstStore,
-    MODE_IN, MODE_INOUT, MODE_OWN,
+    MODE_IN, MODE_INOUT,
     PAT_VARIANT, PAT_TUPLE, PAT_STRUCT,
     EXPR_STRING, EXPR_IDENT, EXPR_TUPLE, EXPR_ARRAY_LIT, EXPR_ARRAY_REPEAT, EXPR_STRUCT_LIT,
     EXPR_CLOSURE, EXPR_UNSAFE, EXPR_MATCH, EXPR_UNARY, EXPR_BINARY, EXPR_RANGE,
-    EXPR_FIELD, EXPR_INDEX, EXPR_SLICE, EXPR_CALL, EXPR_TRY,
+    EXPR_FIELD, EXPR_INDEX, EXPR_SLICE, EXPR_CALL, EXPR_GENERIC_INST, EXPR_TRY,
     STMT_BLOCK, STMT_LET, STMT_EXPR, STMT_ASSIGN, STMT_RETURN, STMT_IF, STMT_MATCH,
     STMT_WHILE, STMT_FOR, STMT_SCOPE, STMT_SPAWN, STMT_UNSAFE,
     DECL_FUNC, DECL_EXTERN,
@@ -32,16 +32,13 @@ pub struct IrFunc {
     pub targs: SliceRange,       // TypeIds in prog.ints
     pub c_name: StrId,
     pub is_export_c: bool,
-    pub is_main: bool,
 
     pub param_modes: SliceRange, // i32 in prog.ints
     pub param_types: SliceRange, // TypeIds in prog.ints
-    pub param_names: SliceRange, // StrIds in prog.ints
     pub ret_ty: TypeId,
 }
 
 pub struct IrClosure {
-    pub id: i32,
     pub ast_expr: i32,
     pub parent_fn: i32,          // IrFunc id
     pub c_env_name: StrId,
@@ -55,7 +52,6 @@ pub struct IrClosure {
 }
 
 pub struct IrSpawn {
-    pub id: i32,
     pub ast_stmt: i32,
     pub parent_fn: i32,          // IrFunc id
     pub c_env_name: StrId,
@@ -289,36 +285,29 @@ pub func irFindOrAddFunc(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         targs: tr,
         c_name: cname,
         is_export_c: si.is_export_c,
-        is_main: (sym_id == s.main_sym),
         param_modes: emptyRange(),
         param_types: emptyRange(),
-        param_names: emptyRange(),
         ret_ty: tc.ty_void,
     });
 
     var pmodes = List.new!(i32)();
     var ptypes = List.new!(TypeId)();
-    var pnames = List.new!(StrId)();
     for i in 0..si.param_types.count {
         let pm = tc.ints[cast!(usize)(si.param_modes.start + i)];
         let raw_pt = tc.ints[cast!(usize)(si.param_types.start + i)];
-        let pn = tc.ints[cast!(usize)(si.param_names.start + i)];
         let pt = irSubstInFn(prog, tc, fid, raw_pt);
         irRegisterType(prog, s, tc, ast, pool, pt);
         pmodes.push(pm);
         ptypes.push(pt);
-        pnames.push(pn);
     }
     let ret_ty = irSubstInFn(prog, tc, fid, si.ret_ty);
     irRegisterType(prog, s, tc, ast, pool, ret_ty);
 
     let pmr = irPushInts(prog, pmodes);
     let ptr = irPushInts(prog, ptypes);
-    let pnr = irPushInts(prog, pnames);
     var fu = prog.funcs[cast!(usize)(fid)];
     fu.param_modes = pmr;
     fu.param_types = ptr;
-    fu.param_names = pnr;
     fu.ret_ty = ret_ty;
     prog.funcs[cast!(usize)(fid)] = fu;
     return fid;
@@ -481,7 +470,6 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         let ctr = irPushInts(prog, ctypes);
         let cmr = irPushInts(prog, cmodes);
         prog.closures.push(IrClosure {
-            id: cid,
             ast_expr: eid,
             parent_fn: fn_id,
             c_env_name: env_name,
@@ -494,6 +482,10 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
             cap_modes: cmr,
         });
         scanStmt(prog, s, tc, ast, pool, fn_id, e.b);
+        return;
+    }
+    if e.kind == EXPR_GENERIC_INST {
+        scanExpr(prog, s, tc, ast, pool, fn_id, e.a);
         return;
     }
     if e.kind == EXPR_CALL {
@@ -719,7 +711,6 @@ func scanStmt(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         let ctr = irPushInts(prog, ctypes);
         let cmr = irPushInts(prog, cmodes);
         prog.spawns.push(IrSpawn {
-            id: sp_id,
             ast_stmt: sid,
             parent_fn: fn_id,
             c_env_name: env_name,
@@ -735,6 +726,7 @@ func scanStmt(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
 pub func irBuild(prog: inout IrProgram, mg: in ModGraph, s: in Sema, tc: inout TypeCtx,
                  ast: in AstStore, pool: inout StrPool) -> bool {
     let emp = List.new!(TypeId)();
+    irCollectExterns(prog, mg, s, tc, ast, pool);
     for mi in 0usize..mg.order.len() {
         let mid = mg.order[mi];
         let m = ast.mods[cast!(usize)(mid)];
@@ -742,27 +734,7 @@ pub func irBuild(prog: inout IrProgram, mg: in ModGraph, s: in Sema, tc: inout T
         for di in 0..m.decls.count {
             let did = ast.ints[cast!(usize)(m.decls.start + di)];
             let d = ast.decls[cast!(usize)(did)];
-            if d.kind == DECL_EXTERN {
-                for i in 0..d.list2.count {
-                    let es = ast.ints[cast!(usize)(d.list2.start + i)];
-                    let esi = tc.syms[cast!(usize)(es)];
-                    var dup = false;
-                    for ei in 0usize..prog.extern_fns.len() {
-                        if tc.syms[cast!(usize)(prog.extern_fns[ei])].name_id == esi.name_id {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if !dup {
-                        prog.extern_fns.push(es);
-                    }
-                    for p in 0..esi.param_types.count {
-                        let pt = tc.ints[cast!(usize)(esi.param_types.start + p)];
-                        irRegisterType(prog, s, tc, ast, pool, pt);
-                    }
-                    irRegisterType(prog, s, tc, ast, pool, esi.ret_ty);
-                }
-            } else if d.kind == DECL_FUNC && d.sym_id >= 0 && tc.syms[cast!(usize)(d.sym_id)].is_export_c {
+            if d.kind == DECL_FUNC && d.sym_id >= 0 && tc.syms[cast!(usize)(d.sym_id)].is_export_c {
                 let _ = irFindOrAddFunc(prog, s, tc, ast, pool, d.sym_id, emp);
             }
         }
@@ -773,18 +745,7 @@ pub func irBuild(prog: inout IrProgram, mg: in ModGraph, s: in Sema, tc: inout T
         prog.main_fn = mf;
     }
 
-    var idx: usize = 0usize;
-    while idx < prog.funcs.len() {
-        let f = prog.funcs[idx];
-        let fsi = tc.syms[cast!(usize)(f.sym)];
-        if fsi.decl_id >= 0 {
-            let d = ast.decls[cast!(usize)(fsi.decl_id)];
-            if d.kind == DECL_FUNC {
-                scanStmt(prog, s, tc, ast, pool, f.id, d.b);
-            }
-        }
-        idx += 1usize;
-    }
+    irScanReachable(prog, s, tc, ast, pool);
     return true;
 }
 

@@ -246,7 +246,12 @@ lumen lsp [--std-dir <dir>] [--module <name>=<dir>]
 |---|---|
 | Diagnostics | Real-time syntax, type, move, exclusivity, and `Send` errors published on `didOpen`/`didChange`/`didSave` (cleared on `didClose`) |
 | Hover | Resolved type signature, parameter modes, interface bounds, and `//` doc comment |
+| Completion | Local symbols, module exports, dot-member methods/fields, built-ins, and keywords |
+| Signature help | Active parameter and full signature for calls and methods |
 | Go to definition | Jump to declarations, struct fields, imports, and UFCS method targets |
+| References | Find references to symbols and struct fields across open files and workspace |
+| Implementation | Jump from an interface to its conforming `impl` declarations |
+| Rename | Rename symbols and struct fields across declarations and references |
 | Document formatting | Delegates directly to `lumen fmt` |
 | Document symbols | Outline of types, functions, interfaces, and constants in the current file |
 

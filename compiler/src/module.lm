@@ -1,8 +1,8 @@
 // Module graph loader: file/dir resolution, recursive imports, circular import detection.
 
-import common.{Span, StrId, StrPool, SourceMgr, DiagList, SliceRange, emptyRange, spanZero, intern, strPushTo, strClone, strEq, srcMgrLoad, diagError};
+import common.{Span, StrId, StrPool, SourceMgr, DiagList, SliceRange, emptyRange, spanZero, intern, strPushTo, strEq, srcMgrLoad, diagError};
 import ast.{AstStore, AstMod, ImportDecl, pushIntList};
-import lexer.{lexFile, lexFileWithComments};
+import lexer.{lexFileWithComments};
 import parser.{parseModule};
 import std.encoding.toml;
 import std.encoding.toml.{getArray, getStr, keysWithPrefix};
@@ -18,8 +18,6 @@ pub struct ModMapping {
 }
 
 pub struct Manifest {
-    pub found: bool,
-    pub dir: String,
     pub modules: List!(ModMapping),
     pub cc: String,
     pub cflags: List!(String),
@@ -29,8 +27,6 @@ pub struct Manifest {
 
 pub func manifestEmpty() -> Manifest {
     return Manifest {
-        found: false,
-        dir: String.new(),
         modules: List.new!(ModMapping)(),
         cc: String.new(),
         cflags: List.new!(String)(),
@@ -111,8 +107,6 @@ pub func manifestLoad(start_path: in str) -> Result!(Manifest, String) {
     }
 
     var mf = manifestEmpty();
-    mf.found = true;
-    mf.dir = String.from(mdir);
 
     match doc.getStr("build.cc") {
         Some(v) => { mf.cc = v; }
@@ -227,17 +221,8 @@ func joinModName(ast: in AstStore, pool: in StrPool, segs: SliceRange) -> String
     return out;
 }
 
-func endsWithBytes(bs: in [u8], suf: in [u8]) -> bool {
-    if bs.len() < suf.len() { return false; }
-    let off = bs.len() - suf.len();
-    for i in 0usize..suf.len() {
-        if bs[off + i] != suf[i] { return false; }
-    }
-    return true;
-}
-
 pub func isTestFilePath(path: in str) -> bool {
-    return endsWithBytes(path.bytes(), "_test.lm".bytes());
+    return strings.endsWith(path, "_test.lm");
 }
 
 func resolveModFile(root_dir: in str, std_dir: in str, mod_maps: in List!(ModMapping),
@@ -442,18 +427,25 @@ func parseOneFileMod(file_path: in str, mod_name: in str, ast: inout AstStore,
     return mid;
 }
 
+func pathMatchesRelSuffix(norm: in str, rel: in str) -> bool {
+    if strEq(norm, rel) { return true; }
+    var slash_rel = String.from("/");
+    slash_rel.pushStr(rel);
+    return strings.endsWith(norm, slash_rel);
+}
+
 func detectBuiltinStdSibling(sibling_file: in str) -> String {
     let norm = path.normalize(sibling_file);
-    if endsWithBytes(norm.bytes(), "std/fmt/mod.lm".bytes()) || strEq(norm, "fmt/mod.lm") {
+    if pathMatchesRelSuffix(norm, "std/fmt/mod.lm") || strEq(norm, "fmt/mod.lm") {
         return String.from("std.fmt");
     }
-    if endsWithBytes(norm.bytes(), "std/alloc.lm".bytes()) || strEq(norm, "alloc.lm") {
+    if pathMatchesRelSuffix(norm, "std/alloc.lm") || strEq(norm, "alloc.lm") {
         return String.from("std.alloc");
     }
-    if endsWithBytes(norm.bytes(), "std/sync.lm".bytes()) || strEq(norm, "sync.lm") {
+    if pathMatchesRelSuffix(norm, "std/sync.lm") || strEq(norm, "sync.lm") {
         return String.from("std.sync");
     }
-    if endsWithBytes(norm.bytes(), "std/utf8.lm".bytes()) || strEq(norm, "utf8.lm") {
+    if pathMatchesRelSuffix(norm, "std/utf8.lm") || strEq(norm, "utf8.lm") {
         return String.from("std.utf8");
     }
     return String.new();
@@ -512,12 +504,6 @@ pub func modGraphLoadTest(mg: inout ModGraph, test_file: in str, sibling_file: i
             decls: decl_range,
             comments: tmod.comments,
         });
-        for i in 0usize..all_decls.len() {
-            let did = all_decls[i];
-            var du = ast.decls[cast!(usize)(did)];
-            du.owner_mod = merged_id;
-            ast.decls[cast!(usize)(did)] = du;
-        }
         root_mid = merged_id;
     }
 

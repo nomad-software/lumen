@@ -1,6 +1,6 @@
 // Type system, symbol table definitions, type interning, properties, substitution, and mangling.
 
-import common.{Span, StrId, StrPool, SliceRange, emptyRange, spanZero, strPushTo};
+import common.{Span, StrId, StrPool, SliceRange, emptyRange, strPushTo};
 import ast.{AstStore, MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN};
 import std.fmt;
 
@@ -73,8 +73,6 @@ pub const SYM_ENUM: i32 = 5;
 pub const SYM_INTERFACE: i32 = 6;
 pub const SYM_TYPE_ALIAS: i32 = 7;
 pub const SYM_CONST: i32 = 8;
-pub const SYM_MODULE: i32 = 9;
-pub const SYM_TYPE_PARAM: i32 = 10;
 
 pub type TypeId = i32;
 pub type SymId = i32;
@@ -159,14 +157,11 @@ pub struct SymInfo {
 
     // For structs
     pub fields: SliceRange,       // indices into tc.fields
-    pub fields_resolved: bool,
     pub layout_c: bool,
     pub drop_fn: SymId,
-    pub has_unsafe_send: bool,
 
     // For enums
     pub variants: SliceRange,     // indices into tc.variants
-    pub variants_resolved: bool,
 
     // For interfaces
     pub iface_methods: SliceRange, // SymIds in tc.ints
@@ -199,12 +194,9 @@ pub func symInfoNew(kind: i32, id: SymId, name_id: StrId, mod_id: i32, decl_id: 
         extern_abi: -1,
         owner_type_sym: -1,
         fields: emptyRange(),
-        fields_resolved: false,
         layout_c: false,
         drop_fn: -1,
-        has_unsafe_send: false,
         variants: emptyRange(),
-        variants_resolved: false,
         iface_methods: emptyRange(),
     };
 }
@@ -497,6 +489,7 @@ pub func tyFunc(tc: inout TypeCtx, modes: in List!(i32), params: in List!(TypeId
     var ret_id = ret;
     if ret_id < 0 { ret_id = tc.ty_void; }
     let count = cast!(i32)(params.len());
+    if modes.len() != params.len() { return tc.ty_error; }
     for i in 0usize..tc.types.len() {
         let t = tc.types[i];
         if t.kind == TY_FUNC && t.items.count == count &&
@@ -600,16 +593,6 @@ pub func typeIsNumeric(tc: in TypeCtx, tid: TypeId) -> bool {
     return typeIsInt(tc, tid) || typeIsFloat(tc, tid);
 }
 
-pub func typeIntBits(tc: in TypeCtx, tid: TypeId) -> i32 {
-    if tid < 0 { return 0; }
-    let k = tc.types[cast!(usize)(tid)].kind;
-    if k == TY_I8 || k == TY_U8 { return 8; }
-    if k == TY_I16 || k == TY_U16 { return 16; }
-    if k == TY_I32 || k == TY_U32 || k == TY_INT_LIT { return 32; }
-    if k == TY_I64 || k == TY_U64 || k == TY_ISIZE || k == TY_USIZE { return 64; }
-    return 0;
-}
-
 pub func typeIsAtomicElem(tc: in TypeCtx, tid: TypeId) -> bool {
     if tid < 0 { return false; }
     let k = tc.types[cast!(usize)(tid)].kind;
@@ -617,7 +600,7 @@ pub func typeIsAtomicElem(tc: in TypeCtx, tid: TypeId) -> bool {
 }
 
 pub func typeSubst(tc: inout TypeCtx, tid: TypeId, from: in List!(TypeId), to: in List!(TypeId)) -> TypeId {
-    if tid < 0 || from.len() == 0usize { return tid; }
+    if tid < 0 || from.len() == 0usize || from.len() != to.len() { return tid; }
     for i in 0usize..from.len() {
         if typeEq(tc, tid, from[i]) { return to[i]; }
     }
@@ -935,14 +918,7 @@ func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
             let bid = sym.builtin_id;
             if bid == BTY_STRING || bid == BTY_ALLOCATOR || bid == BTY_ARENA { return true; }
             if bid == BTY_RC { return false; }
-            if bid == BTY_ATOMIC {
-                if t.items.count == 1 {
-                    let ta0 = tc.ints[cast!(usize)(t.items.start)];
-                    return typeIsSendRec(tc, ta0, depth + 1);
-                }
-                return false;
-            }
-            if bid == BTY_ALLOC || bid == BTY_LIST || bid == BTY_MUTEX ||
+            if bid == BTY_ATOMIC || bid == BTY_ALLOC || bid == BTY_LIST || bid == BTY_MUTEX ||
                bid == BTY_SENDER || bid == BTY_RECEIVER ||
                bid == BTY_ALLOC_ERROR || bid == BTY_SEND_ERROR {
                 if t.items.count == 1 {
@@ -996,36 +972,6 @@ pub func typeHasDrop(tc: inout TypeCtx, tid: TypeId) -> bool {
     return !typeIsCopy(tc, tid);
 }
 
-pub func typeIsZst(tc: inout TypeCtx, tid: TypeId) -> bool {
-    if tid < 0 { return true; }
-    let t = tc.types[cast!(usize)(tid)];
-    if t.kind == TY_VOID || t.kind == TY_NEVER { return true; }
-    if t.kind == TY_ARRAY {
-        return t.arr_len == 0u64 || typeIsZst(tc, t.elem);
-    }
-    if t.kind == TY_TUPLE {
-        for i in 0..t.items.count {
-            let e = tc.ints[cast!(usize)(t.items.start + i)];
-            if !typeIsZst(tc, e) { return false; }
-        }
-        return true;
-    }
-    if t.kind == TY_STRUCT {
-        if t.sym < 0 { return false; }
-        let sym = tc.syms[cast!(usize)(t.sym)];
-        if sym.is_builtin { return false; }
-        for i in 0..sym.fields.count {
-            var ft = tc.fields[cast!(usize)(sym.fields.start + i)].ty;
-            if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
-                ft = typeSubstRange(tc, ft, sym.type_params, t.items);
-            }
-            if !typeIsZst(tc, ft) { return false; }
-        }
-        return true;
-    }
-    return false;
-}
-
 pub func typeIsSecondClass(tc: in TypeCtx, tid: TypeId) -> bool {
     if tid < 0 { return false; }
     let t = tc.types[cast!(usize)(tid)];
@@ -1041,8 +987,8 @@ pub func typeIsSecondClass(tc: in TypeCtx, tid: TypeId) -> bool {
     return false;
 }
 
-pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
-    if tid < 0 { return false; }
+func typeIsCAbiSafeParamRec(tc: in TypeCtx, tid: TypeId, depth: i32) -> bool {
+    if tid < 0 || depth > 64 { return false; }
     let t = tc.types[cast!(usize)(tid)];
     if t.kind == TY_BOOL ||
        (t.kind >= TY_I8 && t.kind <= TY_F64) ||
@@ -1054,11 +1000,11 @@ pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
     }
     if t.kind == TY_FUNC {
         if t.is_closure { return false; }
-        if !typeIsCAbiSafe(tc, t.elem) { return false; }
+        if !typeIsCAbiSafeRec(tc, t.elem, depth + 1) { return false; }
         for i in 0..t.items.count {
             let pm = tc.ints[cast!(usize)(t.modes.start + i)];
             if pm == MODE_IN || pm == MODE_INOUT { return false; }
-            if !typeIsCAbiSafeParam(tc, tc.ints[cast!(usize)(t.items.start + i)]) { return false; }
+            if !typeIsCAbiSafeParamRec(tc, tc.ints[cast!(usize)(t.items.start + i)], depth + 1) { return false; }
         }
         return true;
     }
@@ -1067,7 +1013,7 @@ pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
         let sym = tc.syms[cast!(usize)(t.sym)];
         if sym.is_builtin || !sym.layout_c || sym.type_params.count > 0 { return false; }
         for i in 0..sym.fields.count {
-            if !typeIsCAbiSafeParam(tc, tc.fields[cast!(usize)(sym.fields.start + i)].ty) {
+            if !typeIsCAbiSafeParamRec(tc, tc.fields[cast!(usize)(sym.fields.start + i)].ty, depth + 1) {
                 return false;
             }
         }
@@ -1076,10 +1022,18 @@ pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
     return false;
 }
 
-pub func typeIsCAbiSafe(tc: in TypeCtx, tid: TypeId) -> bool {
-    if tid < 0 { return false; }
+func typeIsCAbiSafeRec(tc: in TypeCtx, tid: TypeId, depth: i32) -> bool {
+    if tid < 0 || depth > 64 { return false; }
     if tc.types[cast!(usize)(tid)].kind == TY_VOID { return true; }
-    return typeIsCAbiSafeParam(tc, tid);
+    return typeIsCAbiSafeParamRec(tc, tid, depth);
+}
+
+pub func typeIsCAbiSafeParam(tc: in TypeCtx, tid: TypeId) -> bool {
+    return typeIsCAbiSafeParamRec(tc, tid, 0);
+}
+
+pub func typeIsCAbiSafe(tc: in TypeCtx, tid: TypeId) -> bool {
+    return typeIsCAbiSafeRec(tc, tid, 0);
 }
 
 pub func typeContainsGeneric(tc: in TypeCtx, tid: TypeId) -> bool {
@@ -1218,10 +1172,6 @@ func mangleIdentBytes(bs: in [u8], out: inout String) {
             out.push('_');
         }
     }
-}
-
-pub func mangleIdentStr(s: in str, out: inout String) {
-    mangleIdentBytes(s.bytes(), out);
 }
 
 pub func mangleIdentId(pool: in StrPool, sid: StrId, out: inout String) {

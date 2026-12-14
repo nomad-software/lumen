@@ -1,0 +1,15 @@
+// EXPECT_ERROR: mismatch
+struct Boxed!(T) {
+    inner: T,
+}
+
+func Boxed.new!(T)(v: own T) -> Boxed!(T) {
+    return Boxed!(T) { inner: v };
+}
+
+type IntBox = Boxed!(i64);
+
+func main() -> i32 {
+    let _: Boxed!(str) = IntBox.new("wrong");
+    return 0;
+}

@@ -11,7 +11,7 @@ import token.{
     SUF_U8, SUF_U16, SUF_U32, SUF_U64, SUF_USIZE, SUF_F32, SUF_F64
 };
 import ast.{
-    AstStore, Pat, Expr, Stmt, Decl, ClosureCapture,
+    AstStore, ClosureCapture,
     pushIntList, patZero,
     MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
     TYEXPR_PATH, TYEXPR_ARRAY, TYEXPR_SLICE, TYEXPR_PTR, TYEXPR_FUNC, TYEXPR_TUPLE,
@@ -24,7 +24,7 @@ import ast.{
     BOP_ADD, BOP_SUB, BOP_MUL, BOP_DIV, BOP_REM, BOP_WRAP_ADD, BOP_WRAP_SUB, BOP_WRAP_MUL,
     BOP_SHL, BOP_SHR, BOP_BITAND, BOP_BITXOR, BOP_BITOR,
     BOP_EQ, BOP_NEQ, BOP_LT, BOP_LE, BOP_GT, BOP_GE, BOP_AND, BOP_OR,
-    AOP_ASSIGN, AOP_ADD, AOP_SUB, AOP_MUL, AOP_DIV, AOP_REM,
+    AOP_ASSIGN, AOP_REM,
     AOP_WRAP_ADD, AOP_WRAP_SUB, AOP_WRAP_MUL, AOP_BITAND, AOP_BITOR, AOP_BITXOR, AOP_SHL, AOP_SHR,
     STMT_BLOCK, STMT_LET, STMT_EXPR, STMT_ASSIGN, STMT_RETURN, STMT_BREAK, STMT_CONTINUE,
     STMT_IF, STMT_MATCH, STMT_WHILE, STMT_FOR, STMT_SCOPE, STMT_SPAWN, STMT_UNSAFE,
@@ -66,9 +66,7 @@ pub struct Conformance {
     pub iface_sym: SymId,
     pub iface_targs: SliceRange, // TypeIds in tc.ints
     pub target_ty: TypeId,
-    pub target_sym: SymId,       // -1 if non-nominal
     pub impl_tparams: SliceRange, // TypeIds (TY_PARAM) in tc.ints
-    pub owner_mod: i32,
     pub bound_methods: SliceRange, // SymIds in tc.ints
     pub span: Span,
 }
@@ -78,14 +76,12 @@ pub struct TestEntry {
     pub name_id: StrId,
     pub should_panic: bool,
     pub skip_reason: StrId,
-    pub span: Span,
 }
 
 pub struct BenchEntry {
     pub sym: SymId,
     pub name_id: StrId,
     pub skip_reason: StrId,
-    pub span: Span,
 }
 
 pub struct TypeFnEntry {
@@ -95,7 +91,6 @@ pub struct TypeFnEntry {
 }
 
 pub struct Sema {
-    pub next_closure_id: i32,
     pub next_spawn_id: i32,
     pub confs_ready: bool,
 
@@ -141,12 +136,10 @@ struct LocalEntry {
 
 struct FnCheckCtx {
     mod_id: i32,
-    fn_sym: SymId,
     ret_ty: TypeId,
     generic_params: SliceRange, // TypeIds in tc.ints
     loop_depth: i32,
     unsafe_depth: i32,
-    scope_depth: i32,
     spawn_depth: i32,
     closure_depth: i32,
     active_closure: i32,        // ExprId or -1
@@ -208,7 +201,7 @@ pub func semaFindTypeFnChain(s: in Sema, tc: in TypeCtx, start_sym: SymId, name_
 }
 
 func aliasExpectedForFn(tc: in TypeCtx, orig_sym: SymId, fn_sym: SymId, outer_expected: TypeId) -> TypeId {
-    if outer_expected >= 0 || orig_sym < 0 || fn_sym < 0 { return outer_expected; }
+    if orig_sym < 0 || fn_sym < 0 { return outer_expected; }
     let osi = tc.syms[cast!(usize)(orig_sym)];
     if osi.kind != SYM_TYPE_ALIAS || osi.ty < 0 || typeContainsGeneric(tc, osi.ty) { return outer_expected; }
     let at = tc.types[cast!(usize)(osi.ty)];
@@ -331,15 +324,12 @@ func makeBuiltinType(tc: inout TypeCtx, pool: inout StrPool, kind: i32, name: in
     si.builtin_id = bid;
     si.type_params = tp_range;
     si.ty = ty_id;
-    if kind == SYM_STRUCT { si.fields_resolved = true; }
-    if kind == SYM_ENUM { si.variants_resolved = true; }
     tc.syms[cast!(usize)(sym)] = si;
     return sym;
 }
 
 pub func semaNew(tc: inout TypeCtx, pool: inout StrPool) -> Sema {
     var s = Sema {
-        next_closure_id: 0,
         next_spawn_id: 0,
         confs_ready: false,
         scope_entries: List.new!(ModScopeEntry)(),
@@ -728,6 +718,34 @@ func constBitWidth(tc: in TypeCtx, tid: TypeId) -> u64 {
     return 64u64;
 }
 
+func constIsSignedMin(tc: in TypeCtx, tid: TypeId, v: i64) -> bool {
+    let i64_min = -9223372036854775807i64 - 1i64;
+    if tid < 0 { return v == i64_min; }
+    let k = tc.types[cast!(usize)(tid)].kind;
+    if k == TY_I8 { return v == -128i64; }
+    if k == TY_I16 { return v == -32768i64; }
+    if k == TY_I32 { return v == -2147483648i64; }
+    return v == i64_min;
+}
+
+func constMaskToType(tc: in TypeCtx, out: inout ConstVal, tid: TypeId) {
+    if tid < 0 || tc.types[cast!(usize)(tid)].kind == TY_INT_LIT { return; }
+    let bw = constBitWidth(tc, tid);
+    if bw >= 64u64 { return; }
+    let mask = (1u64 << bw) - 1u64;
+    let v = out.uval & mask;
+    if typeIsUnsigned(tc, tid) {
+        out.uval = v;
+        out.ival = cast!(i64)(v);
+    } else {
+        let sign_bit = 1u64 << (bw - 1u64);
+        var sv = v;
+        if (v & sign_bit) != 0u64 { sv = v | ~mask; }
+        out.ival = cast!(i64)(sv);
+        out.uval = cast!(u64)(out.ival);
+    }
+}
+
 func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout StrPool,
                    diags: inout DiagList, mod_id: i32, eid: i32, out: inout ConstVal) -> bool {
     out = constValZero();
@@ -839,8 +857,7 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
                 diagError(diags, pool, e.span, "unary '-' requires a signed numeric type in constant expression");
                 return false;
             }
-            let i64_min = -9223372036854775807i64 - 1i64;
-            if v.ival == i64_min {
+            if constIsSignedMin(tc, v.ty, v.ival) {
                 diagError(diags, pool, e.span, "integer negation overflow in constant expression");
                 return false;
             }
@@ -856,6 +873,7 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
         if e.op == UOP_BITNOT && !v.is_float && !v.is_bool && !v.is_char && !v.is_str && !v.is_cstr {
             out.uval = ~v.uval;
             out.ival = cast!(i64)(out.uval);
+            constMaskToType(tc, out, v.ty);
             return true;
         }
         diagError(diags, pool, e.span, "invalid unary operator in constant expression");
@@ -945,9 +963,9 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
         let ua = l.uval;
         let ub = r.uval;
         let i64_min = -9223372036854775807i64 - 1i64;
-        if e.op == BOP_WRAP_ADD { out.uval = ua +% ub; out.ival = cast!(i64)(out.uval); return true; }
-        if e.op == BOP_WRAP_SUB { out.uval = ua -% ub; out.ival = cast!(i64)(out.uval); return true; }
-        if e.op == BOP_WRAP_MUL { out.uval = ua *% ub; out.ival = cast!(i64)(out.uval); return true; }
+        if e.op == BOP_WRAP_ADD { out.uval = ua +% ub; out.ival = cast!(i64)(out.uval); constMaskToType(tc, out, res_ty); return true; }
+        if e.op == BOP_WRAP_SUB { out.uval = ua -% ub; out.ival = cast!(i64)(out.uval); constMaskToType(tc, out, res_ty); return true; }
+        if e.op == BOP_WRAP_MUL { out.uval = ua *% ub; out.ival = cast!(i64)(out.uval); constMaskToType(tc, out, res_ty); return true; }
         if e.op == BOP_ADD {
             if is_u {
                 if ub > 18446744073709551615u64 - ua {
@@ -1019,7 +1037,7 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
                 out.uval = ua / ub; out.ival = cast!(i64)(out.uval);
             } else {
                 if b == 0i64 { diagError(diags, pool, e.span, "division by zero in constant expression"); return false; }
-                if a == i64_min && b == -1i64 { diagError(diags, pool, e.span, "signed division overflow in constant expression"); return false; }
+                if constIsSignedMin(tc, res_ty, a) && b == -1i64 { diagError(diags, pool, e.span, "signed division overflow in constant expression"); return false; }
                 out.ival = a / b; out.uval = cast!(u64)(out.ival);
             }
             return true;
@@ -1030,7 +1048,7 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
                 out.uval = ua % ub; out.ival = cast!(i64)(out.uval);
             } else {
                 if b == 0i64 { diagError(diags, pool, e.span, "remainder by zero in constant expression"); return false; }
-                if a == i64_min && b == -1i64 { diagError(diags, pool, e.span, "signed remainder overflow in constant expression"); return false; }
+                if constIsSignedMin(tc, res_ty, a) && b == -1i64 { diagError(diags, pool, e.span, "signed remainder overflow in constant expression"); return false; }
                 out.ival = a % b; out.uval = cast!(u64)(out.ival);
             }
             return true;
@@ -1044,6 +1062,7 @@ func evalConstExpr(s: in Sema, tc: inout TypeCtx, ast: in AstStore, pool: inout 
             if e.op == BOP_SHL {
                 out.uval = ua << ub;
                 out.ival = cast!(i64)(out.uval);
+                constMaskToType(tc, out, res_ty);
             } else if is_u {
                 out.uval = ua >> ub;
                 out.ival = cast!(i64)(out.uval);
@@ -1933,29 +1952,42 @@ func checkPattern(s: in Sema, ctx: inout FnCheckCtx, tc: inout TypeCtx, ast: ino
         let vname = ast.ints[cast!(usize)(p.segs.start + p.segs.count - 1)];
         if p.segs.count >= 2 {
             let ename = ast.ints[cast!(usize)(p.segs.start + p.segs.count - 2)];
-            var match_ok = (ename == esym.name_id);
-            if !match_ok {
-                // Allow type alias to this enum
-                let asym = modScopeFindNonFn(s, tc, ctx.mod_id, ename, false);
-                if asym >= 0 && tc.syms[cast!(usize)(asym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(asym)].ty >= 0 {
-                    let at = tc.types[cast!(usize)(tc.syms[cast!(usize)(asym)].ty)];
-                    if at.kind == TY_ENUM && at.sym == et.sym { match_ok = true; }
-                }
-            }
-            if !match_ok {
-                diagError(diags, pool, p.span, "variant pattern enum does not match scrutinee enum");
-                return;
-            }
             if p.segs.count >= 3 {
                 let mname = ast.ints[cast!(usize)(p.segs.start)];
                 let tmod = modScopeFindModAlias(s, ctx.mod_id, mname);
-                if tmod < 0 || tmod != esym.mod_id {
+                if tmod < 0 {
                     diagError(diags, pool, p.span, "variant pattern module does not match scrutinee enum");
                     return;
                 }
-            }
-            if !esym.is_pub && !esym.is_builtin && esym.mod_id != ctx.mod_id {
-                diagError(diags, pool, p.span, "enum is private");
+                var orig_es: SymId = -1;
+                if ast.mods[cast!(usize)(tmod)].is_builtin_ns {
+                    orig_es = lookupVirtualModSym(s, pool, ast.mods[cast!(usize)(tmod)].name_id, ename);
+                } else {
+                    orig_es = modScopeFindNonFn(s, tc, tmod, ename, true);
+                }
+                let unwrapped_es = unwrapNominalTypeSym(tc, orig_es);
+                if orig_es < 0 || unwrapped_es != et.sym {
+                    diagError(diags, pool, p.span, "variant pattern module does not match scrutinee enum");
+                    return;
+                }
+                if !tc.syms[cast!(usize)(orig_es)].is_pub && !tc.syms[cast!(usize)(orig_es)].is_builtin && tmod != ctx.mod_id {
+                    diagError(diags, pool, p.span, "enum is private");
+                }
+            } else {
+                var match_ok = (ename == esym.name_id);
+                if !match_ok {
+                    // Allow type alias to this enum
+                    var asym = modScopeFindNonFn(s, tc, ctx.mod_id, ename, false);
+                    if asym < 0 { asym = lookupPreludeTypeSym(s, pool, ename); }
+                    if unwrapNominalTypeSym(tc, asym) == et.sym { match_ok = true; }
+                }
+                if !match_ok {
+                    diagError(diags, pool, p.span, "variant pattern enum does not match scrutinee enum");
+                    return;
+                }
+                if !esym.is_pub && !esym.is_builtin && esym.mod_id != ctx.mod_id {
+                    diagError(diags, pool, p.span, "enum is private");
+                }
             }
         }
         var found: i32 = -1;
@@ -2010,23 +2042,31 @@ func checkPattern(s: in Sema, ctx: inout FnCheckCtx, tc: inout TypeCtx, ast: ino
         }
         let ssym = tc.syms[cast!(usize)(et.sym)];
         let sname = ast.ints[cast!(usize)(p.segs.start + p.segs.count - 1)];
-        var sname_ok = (sname == ssym.name_id);
-        if !sname_ok && p.segs.count == 1 {
-            let asym = modScopeFindNonFn(s, tc, ctx.mod_id, sname, false);
-            if asym >= 0 && tc.syms[cast!(usize)(asym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(asym)].ty >= 0 {
-                let at = tc.types[cast!(usize)(tc.syms[cast!(usize)(asym)].ty)];
-                if at.kind == TY_STRUCT && at.sym == et.sym { sname_ok = true; }
-            }
-        }
-        if !sname_ok {
-            diagError(diags, pool, p.span, "struct pattern name does not match scrutinee struct");
-            return;
-        }
         if p.segs.count >= 2 {
             let mname = ast.ints[cast!(usize)(p.segs.start)];
             let tmod = modScopeFindModAlias(s, ctx.mod_id, mname);
-            if tmod < 0 || tmod != ssym.mod_id {
+            if tmod < 0 {
                 diagError(diags, pool, p.span, "struct pattern module does not match scrutinee struct");
+                return;
+            }
+            var orig_ss: SymId = -1;
+            if ast.mods[cast!(usize)(tmod)].is_builtin_ns {
+                orig_ss = lookupVirtualModSym(s, pool, ast.mods[cast!(usize)(tmod)].name_id, sname);
+            } else {
+                orig_ss = modScopeFindNonFn(s, tc, tmod, sname, true);
+            }
+            if orig_ss < 0 || unwrapNominalTypeSym(tc, orig_ss) != et.sym {
+                diagError(diags, pool, p.span, "struct pattern module does not match scrutinee struct");
+                return;
+            }
+        } else {
+            var sname_ok = (sname == ssym.name_id);
+            if !sname_ok {
+                let asym = modScopeFindNonFn(s, tc, ctx.mod_id, sname, false);
+                if unwrapNominalTypeSym(tc, asym) == et.sym { sname_ok = true; }
+            }
+            if !sname_ok {
+                diagError(diags, pool, p.span, "struct pattern name does not match scrutinee struct");
                 return;
             }
         }
@@ -2540,7 +2580,7 @@ func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inou
         var at = ast.exprs[cast!(usize)(ae_id)].resolved_ty;
         let ae = ast.exprs[cast!(usize)(ae_id)];
 
-        if ae.kind == EXPR_INT && (typeIsSigned(tc, pt) || typeIsUnsigned(tc, pt)) {
+        if ae.kind == EXPR_INT && ae.suffix == SUF_NONE && (typeIsSigned(tc, pt) || typeIsUnsigned(tc, pt)) {
             if ae.flag || !checkIntLitRange(tc, ae.int_val, false, pt) {
                 diagError(diags, pool, ae.span, "integer literal out of range");
             }
@@ -2549,7 +2589,8 @@ func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inou
             ast.exprs[cast!(usize)(ae_id)] = ae2;
             at = pt;
         } else if ae.kind == EXPR_UNARY && ae.op == UOP_NEG && ae.a >= 0 &&
-                  ast.exprs[cast!(usize)(ae.a)].kind == EXPR_INT && typeIsSigned(tc, pt) {
+                  ast.exprs[cast!(usize)(ae.a)].kind == EXPR_INT &&
+                  ast.exprs[cast!(usize)(ae.a)].suffix == SUF_NONE && typeIsSigned(tc, pt) {
             let op_e = ast.exprs[cast!(usize)(ae.a)];
             if op_e.flag || !checkIntLitRange(tc, op_e.int_val, true, pt) {
                 diagError(diags, pool, ae.span, "negated integer literal out of range");
@@ -2557,7 +2598,7 @@ func checkFnCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inou
             var ou = ast.exprs[cast!(usize)(ae.a)]; ou.resolved_ty = pt; ast.exprs[cast!(usize)(ae.a)] = ou;
             var ae2 = ast.exprs[cast!(usize)(ae_id)]; ae2.resolved_ty = pt; ast.exprs[cast!(usize)(ae_id)] = ae2;
             at = pt;
-        } else if ae.kind == EXPR_FLOAT && (tc.types[cast!(usize)(pt)].kind == TY_F32 || tc.types[cast!(usize)(pt)].kind == TY_F64) {
+        } else if ae.kind == EXPR_FLOAT && ae.suffix == SUF_NONE && (tc.types[cast!(usize)(pt)].kind == TY_F32 || tc.types[cast!(usize)(pt)].kind == TY_F64) {
             var ae2 = ast.exprs[cast!(usize)(ae_id)];
             ae2.resolved_ty = pt;
             ast.exprs[cast!(usize)(ae_id)] = ae2;
@@ -3447,12 +3488,22 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
         return -1;
     }
     if bty_id == BTY_LIST {
-        var elem: TypeId = -1;
-        if et_cnt == 1 { elem = explicit_targs[0usize]; }
-        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                tc.types[cast!(usize)(expected)].sym == s.sym_list {
-            elem = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        var exp_el: TypeId = -1;
+        if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+           tc.types[cast!(usize)(expected)].sym == s.sym_list {
+            exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
         }
+        var elem: TypeId = -1;
+        if et_cnt > 1 {
+            diagError(diags, pool, call.span, "List static constructor expects at most 1 type argument");
+            return tc.ty_error;
+        }
+        if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+            diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+            return tc.ty_error;
+        }
+        if et_cnt == 1 { elem = explicit_targs[0usize]; }
+        else { elem = exp_el; }
         if elem < 0 {
             diagError(diags, pool, call.span, "List static constructor requires an explicit type argument");
             return tc.ty_error;
@@ -3491,12 +3542,21 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
     }
     if bty_id == BTY_ALLOC {
         if strIs(pool, mname, "new") && argc == 1 {
-            var exp: TypeId = -1;
-            if et_cnt == 1 { exp = explicit_targs[0usize]; }
-            else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                    tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
-                exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+            var exp_el: TypeId = -1;
+            if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+               tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
+                exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
             }
+            if et_cnt > 1 {
+                diagError(diags, pool, call.span, "Alloc.new expects at most 1 type argument");
+                return tc.ty_error;
+            }
+            if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+                diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+                return tc.ty_error;
+            }
+            var exp: TypeId = exp_el;
+            if et_cnt == 1 { exp = explicit_targs[0usize]; }
             let a0 = ast.ints[cast!(usize)(call.list1.start)];
             let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
             var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
@@ -3520,12 +3580,21 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
             if !typesCompatible(s, tc, at0, t_alloc, MODE_OWN) {
                 diagError(diags, pool, ast.exprs[cast!(usize)(ca0)].span, "Alloc.newIn expects 'Allocator'");
             }
-            var exp: TypeId = -1;
-            if et_cnt == 1 { exp = explicit_targs[0usize]; }
-            else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                    tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
-                exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+            var exp_el: TypeId = -1;
+            if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+               tc.types[cast!(usize)(expected)].sym == s.sym_alloc {
+                exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
             }
+            if et_cnt > 1 {
+                diagError(diags, pool, call.span, "Alloc.newIn expects at most 1 type argument");
+                return tc.ty_error;
+            }
+            if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+                diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+                return tc.ty_error;
+            }
+            var exp: TypeId = exp_el;
+            if et_cnt == 1 { exp = explicit_targs[0usize]; }
             let a1 = ast.ints[cast!(usize)(call.list1.start + 1)];
             let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, exp));
             var a1u = ast.exprs[cast!(usize)(a1)]; a1u.resolved_ty = vt; ast.exprs[cast!(usize)(a1)] = a1u;
@@ -3547,12 +3616,21 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
         return -1;
     }
     if bty_id == BTY_RC && strIs(pool, mname, "new") && argc == 1 {
-        var exp: TypeId = -1;
-        if et_cnt == 1 { exp = explicit_targs[0usize]; }
-        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                tc.types[cast!(usize)(expected)].sym == s.sym_rc {
-            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        var exp_el: TypeId = -1;
+        if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+           tc.types[cast!(usize)(expected)].sym == s.sym_rc {
+            exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
         }
+        if et_cnt > 1 {
+            diagError(diags, pool, call.span, "Rc.new expects at most 1 type argument");
+            return tc.ty_error;
+        }
+        if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+            diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+            return tc.ty_error;
+        }
+        var exp: TypeId = exp_el;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
         let a0 = ast.ints[cast!(usize)(call.list1.start)];
         let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
         var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
@@ -3591,12 +3669,21 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
         return -1;
     }
     if bty_id == BTY_ATOMIC && strIs(pool, mname, "new") && argc == 1 {
-        var exp: TypeId = -1;
-        if et_cnt == 1 { exp = explicit_targs[0usize]; }
-        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                tc.types[cast!(usize)(expected)].sym == s.sym_atomic {
-            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        var exp_el: TypeId = -1;
+        if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+           tc.types[cast!(usize)(expected)].sym == s.sym_atomic {
+            exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
         }
+        if et_cnt > 1 {
+            diagError(diags, pool, call.span, "Atomic.new expects at most 1 type argument");
+            return tc.ty_error;
+        }
+        if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+            diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+            return tc.ty_error;
+        }
+        var exp: TypeId = exp_el;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
         let a0 = ast.ints[cast!(usize)(call.list1.start)];
         let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
         var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
@@ -3612,12 +3699,21 @@ func checkBuiltinStaticCall(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGrap
         return tyStruct(tc, s.sym_atomic, aa);
     }
     if bty_id == BTY_MUTEX && strIs(pool, mname, "new") && argc == 1 {
-        var exp: TypeId = -1;
-        if et_cnt == 1 { exp = explicit_targs[0usize]; }
-        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                tc.types[cast!(usize)(expected)].sym == s.sym_mutex {
-            exp = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
+        var exp_el: TypeId = -1;
+        if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
+           tc.types[cast!(usize)(expected)].sym == s.sym_mutex {
+            exp_el = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start)];
         }
+        if et_cnt > 1 {
+            diagError(diags, pool, call.span, "Mutex.new expects at most 1 type argument");
+            return tc.ty_error;
+        }
+        if strict_exp && et_cnt == 1 && exp_el >= 0 && !typeEq(tc, explicit_targs[0usize], exp_el) {
+            diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+            return tc.ty_error;
+        }
+        var exp: TypeId = exp_el;
+        if et_cnt == 1 { exp = explicit_targs[0usize]; }
         let a0 = ast.ints[cast!(usize)(call.list1.start)];
         let vt = typeResolveDefault(tc, checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, exp));
         var a0u = ast.exprs[cast!(usize)(a0)]; a0u.resolved_ty = vt; ast.exprs[cast!(usize)(a0)] = a0u;
@@ -3853,12 +3949,29 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
             let a1 = ast.ints[cast!(usize)(call.list1.start + 1)];
             let a2 = ast.ints[cast!(usize)(call.list1.start + 2)];
             let t0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, -1);
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, -1);
+            let t1 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, -1);
             let t_usize = tc.ty_usize;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a2, t_usize);
-            let pti = tc.types[cast!(usize)(t0)];
+            let t2 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a2, t_usize);
+            let pti0 = tc.types[cast!(usize)(t0)];
+            let pti1 = tc.types[cast!(usize)(t1)];
             var elem = tc.ty_u8;
-            if pti.kind == TY_PTR { elem = pti.elem; }
+            if pti0.kind == TY_PTR {
+                elem = pti0.elem;
+            } else if pti0.kind != TY_ERROR {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__ptrCopy source must be a raw pointer");
+            }
+            if pti1.kind == TY_PTR {
+                if !pti1.is_mut {
+                    diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "__ptrCopy destination must be a '*inout T' pointer");
+                } else if pti0.kind == TY_PTR && !typeEq(tc, pti1.elem, pti0.elem) {
+                    diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "__ptrCopy source and destination element types must match");
+                }
+            } else if pti1.kind != TY_ERROR {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "__ptrCopy destination must be a '*inout T' pointer");
+            }
+            if !typesCompatible(s, tc, t2, t_usize, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a2)].span, "__ptrCopy count expects 'usize'");
+            }
             if strIs(pool, name, "__ptrCopy") { setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__ptrCopy", -1); }
             else { setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__ptrCopyNonOverlapping", -1); }
             setCallInferred1(tc, ast, call_id, elem);
@@ -3875,9 +3988,15 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
             var elem = tc.ty_u8;
             if sti.kind == TY_SLICE || sti.kind == TY_ARRAY { elem = sti.elem; }
             else if sti.kind == TY_STRUCT && sti.sym == s.sym_list && sti.items.count == 1 { elem = tc.ints[cast!(usize)(sti.items.start)]; }
-            else if sti.kind == TY_STR || (sti.kind == TY_STRUCT && sti.sym == s.sym_string) { elem = tc.ty_u8; }
+            else if !is_m && (sti.kind == TY_STR || (sti.kind == TY_STRUCT && sti.sym == s.sym_string)) { elem = tc.ty_u8; }
+            else if is_m && (sti.kind == TY_STRUCT && sti.sym == s.sym_string) { elem = tc.ty_u8; }
             else { diagError(diags, pool, call.span, "__slicePtr expects slice, array, List, str, or String"); }
             if is_m {
+                var is_mut = false;
+                if !exprIsPlace(tc, ast, a0, is_mut) || !is_mut {
+                    diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__sliceMutPtr requires a mutable place");
+                }
+                checkCapturePlace(ctx, tc, ast, pool, diags, a0, MODE_INOUT);
                 setCallArgMode1(ast, call_id, MODE_INOUT);
                 setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__sliceMutPtr", -1);
             } else {
@@ -3895,9 +4014,16 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
             let a1 = ast.ints[cast!(usize)(call.list1.start + 1)];
             let t_u8 = tc.ty_u8;
             let p_u8 = tyPtr(tc, t_u8, false);
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, p_u8);
+            let t0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, p_u8);
+            let pti0 = tc.types[cast!(usize)(t0)];
+            if pti0.kind != TY_ERROR && (pti0.kind != TY_PTR || !typeEq(tc, pti0.elem, t_u8)) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__strFromRaw expects '*const u8'");
+            }
             let t_usize = tc.ty_usize;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, t_usize);
+            let t1 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a1, t_usize);
+            if !typesCompatible(s, tc, t1, t_usize, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a1)].span, "__strFromRaw length expects 'usize'");
+            }
             setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__strFromRaw", -1);
             return tc.ty_str;
         }
@@ -3905,28 +4031,40 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
         if strIs(pool, name, "__f64ToBits") && argc == 1 {
             let a0 = ast.ints[cast!(usize)(call.list1.start)];
             let t_f64 = tc.ty_f64;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_f64);
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_f64);
+            if !typesCompatible(s, tc, at0, t_f64, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__f64ToBits expects 'f64'");
+            }
             setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__f64ToBits", -1);
             return tc.ty_u64;
         }
         if strIs(pool, name, "__f64FromBits") && argc == 1 {
             let a0 = ast.ints[cast!(usize)(call.list1.start)];
             let t_u64 = tc.ty_u64;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_u64);
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_u64);
+            if !typesCompatible(s, tc, at0, t_u64, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__f64FromBits expects 'u64'");
+            }
             setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__f64FromBits", -1);
             return tc.ty_f64;
         }
         if strIs(pool, name, "__f32ToBits") && argc == 1 {
             let a0 = ast.ints[cast!(usize)(call.list1.start)];
             let t_f32 = tc.ty_f32;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_f32);
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_f32);
+            if !typesCompatible(s, tc, at0, t_f32, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__f32ToBits expects 'f32'");
+            }
             setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__f32ToBits", -1);
             return tc.ty_u32;
         }
         if strIs(pool, name, "__f32FromBits") && argc == 1 {
             let a0 = ast.ints[cast!(usize)(call.list1.start)];
             let t_u32 = tc.ty_u32;
-            let _ = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_u32);
+            let at0 = checkExpr(s, ctx, mg, tc, ast, pool, diags, a0, t_u32);
+            if !typesCompatible(s, tc, at0, t_u32, MODE_COPY) {
+                diagError(diags, pool, ast.exprs[cast!(usize)(a0)].span, "__f32FromBits expects 'u32'");
+            }
             setBuiltinCall(ast, pool, call_id, CALL_BUILTIN_STATIC, "__f32FromBits", -1);
             return tc.ty_f32;
         }
@@ -4163,11 +4301,17 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
             }
 
             // 2c. Enum-qualified variant constructor: MyEnum.Variant(args)
-            var esym = modScopeFindNonFn(s, tc, ctx.mod_id, tname, false);
-            if esym < 0 { esym = lookupPreludeTypeSym(s, pool, tname); }
-            if esym >= 0 && tc.syms[cast!(usize)(esym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(esym)].ty >= 0 {
-                let at = tc.types[cast!(usize)(tc.syms[cast!(usize)(esym)].ty)];
-                if at.kind == TY_ENUM && at.sym >= 0 { esym = at.sym; }
+            var orig_esym = modScopeFindNonFn(s, tc, ctx.mod_id, tname, false);
+            if orig_esym < 0 { orig_esym = lookupPreludeTypeSym(s, pool, tname); }
+            var esym = orig_esym;
+            var alias_enum_ty: TypeId = -1;
+            if orig_esym >= 0 && tc.syms[cast!(usize)(orig_esym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_esym)].ty >= 0 {
+                let aty = tc.syms[cast!(usize)(orig_esym)].ty;
+                let at = tc.types[cast!(usize)(aty)];
+                if at.kind == TY_ENUM && at.sym >= 0 {
+                    esym = at.sym;
+                    if !typeContainsGeneric(tc, aty) { alias_enum_ty = aty; }
+                }
             }
             if esym >= 0 && tc.syms[cast!(usize)(esym)].kind == SYM_ENUM {
                 let esi = tc.syms[cast!(usize)(esym)];
@@ -4186,13 +4330,22 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                         diagError(diags, pool, call.span, "enum type argument count mismatch");
                         return tc.ty_error;
                     }
+                    var eff_exp = expected;
+                    if alias_enum_ty >= 0 { eff_exp = alias_enum_ty; }
                     var inferred = List.new!(TypeId)();
                     for i in 0..tpc {
                         var v: TypeId = -1;
-                        if i < et_cnt { v = explicit_targs[cast!(usize)(i)]; }
-                        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
-                                tc.types[cast!(usize)(expected)].sym == esym {
-                            v = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start + i)];
+                        if alias_enum_ty >= 0 && i < tc.types[cast!(usize)(alias_enum_ty)].items.count {
+                            let av = tc.ints[cast!(usize)(tc.types[cast!(usize)(alias_enum_ty)].items.start + i)];
+                            if i < et_cnt && !typeEq(tc, explicit_targs[cast!(usize)(i)], av) {
+                                diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+                                return tc.ty_error;
+                            }
+                            v = av;
+                        } else if i < et_cnt { v = explicit_targs[cast!(usize)(i)]; }
+                        else if eff_exp >= 0 && tc.types[cast!(usize)(eff_exp)].kind == TY_ENUM &&
+                                tc.types[cast!(usize)(eff_exp)].sym == esym {
+                            v = tc.ints[cast!(usize)(tc.types[cast!(usize)(eff_exp)].items.start + i)];
                         }
                         inferred.push(v);
                     }
@@ -4222,8 +4375,10 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                         checkCapturePlace(ctx, tc, ast, pool, diags, ai, MODE_OWN);
                     }
                     for i in 0..tpc {
-                        if inferred[cast!(usize)(i)] < 0 { inferred[cast!(usize)(i)] = tc.ty_error; }
-                        else {
+                        if inferred[cast!(usize)(i)] < 0 {
+                            diagError(diags, pool, call.span, "cannot infer enum type argument");
+                            inferred[cast!(usize)(i)] = tc.ty_error;
+                        } else {
                             inferred[cast!(usize)(i)] = typeResolveDefault(tc, inferred[cast!(usize)(i)]);
                             if typeIsSecondClass(tc, inferred[cast!(usize)(i)]) {
                                 diagError(diags, pool, call.span, "second-class type cannot be used as an enum type argument");
@@ -4318,10 +4473,22 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
             if mod_e.kind == EXPR_IDENT && scopeLookupIdx(ctx, mod_e.text_id) < 0 {
                 let tmod = modScopeFindModAlias(s, ctx.mod_id, mod_e.text_id);
                 if tmod >= 0 {
-                    let orig_sym = modScopeFindNonFn(s, tc, tmod, lhs.text_id, true);
+                    var orig_sym: SymId = -1;
+                    if ast.mods[cast!(usize)(tmod)].is_builtin_ns {
+                        orig_sym = lookupVirtualModSym(s, pool, ast.mods[cast!(usize)(tmod)].name_id, lhs.text_id);
+                    } else {
+                        orig_sym = modScopeFindNonFn(s, tc, tmod, lhs.text_id, true);
+                    }
                     let esym = unwrapNominalTypeSym(tc, orig_sym);
+                    var alias_enum_ty2: TypeId = -1;
+                    if orig_sym >= 0 && tc.syms[cast!(usize)(orig_sym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_sym)].ty >= 0 {
+                        let aty = tc.syms[cast!(usize)(orig_sym)].ty;
+                        if tc.types[cast!(usize)(aty)].kind == TY_ENUM && tc.types[cast!(usize)(aty)].sym == esym && !typeContainsGeneric(tc, aty) {
+                            alias_enum_ty2 = aty;
+                        }
+                    }
                     if esym >= 0 && tc.syms[cast!(usize)(esym)].kind == SYM_ENUM {
-                        if !tc.syms[cast!(usize)(orig_sym)].is_pub && tmod != ctx.mod_id {
+                        if !tc.syms[cast!(usize)(orig_sym)].is_pub && !tc.syms[cast!(usize)(orig_sym)].is_builtin && tmod != ctx.mod_id {
                             diagError(diags, pool, call.span, "imported enum is private");
                         }
                         let esi = tc.syms[cast!(usize)(esym)];
@@ -4336,13 +4503,26 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                                 return tc.ty_error;
                             }
                             let tpc = esi.type_params.count;
+                            if et_cnt > 0 && et_cnt != tpc {
+                                diagError(diags, pool, call.span, "enum type argument count mismatch");
+                                return tc.ty_error;
+                            }
+                            var eff_exp = expected;
+                            if alias_enum_ty2 >= 0 { eff_exp = alias_enum_ty2; }
                             var inferred = List.new!(TypeId)();
                             for i in 0..tpc {
                                 var v: TypeId = -1;
-                                if i < et_cnt { v = explicit_targs[cast!(usize)(i)]; }
-                                else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
-                                        tc.types[cast!(usize)(expected)].sym == esym {
-                                    v = tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start + i)];
+                                if alias_enum_ty2 >= 0 && i < tc.types[cast!(usize)(alias_enum_ty2)].items.count {
+                                    let av = tc.ints[cast!(usize)(tc.types[cast!(usize)(alias_enum_ty2)].items.start + i)];
+                                    if i < et_cnt && !typeEq(tc, explicit_targs[cast!(usize)(i)], av) {
+                                        diagError(diags, pool, call.span, "explicit type argument conflicts with concrete type alias");
+                                        return tc.ty_error;
+                                    }
+                                    v = av;
+                                } else if i < et_cnt { v = explicit_targs[cast!(usize)(i)]; }
+                                else if eff_exp >= 0 && tc.types[cast!(usize)(eff_exp)].kind == TY_ENUM &&
+                                        tc.types[cast!(usize)(eff_exp)].sym == esym {
+                                    v = tc.ints[cast!(usize)(tc.types[cast!(usize)(eff_exp)].items.start + i)];
                                 }
                                 inferred.push(v);
                             }
@@ -4372,8 +4552,10 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                                 checkCapturePlace(ctx, tc, ast, pool, diags, ai, MODE_OWN);
                             }
                             for i in 0..tpc {
-                                if inferred[cast!(usize)(i)] < 0 { inferred[cast!(usize)(i)] = tc.ty_error; }
-                                else {
+                                if inferred[cast!(usize)(i)] < 0 {
+                                    diagError(diags, pool, call.span, "cannot infer enum type argument");
+                                    inferred[cast!(usize)(i)] = tc.ty_error;
+                                } else {
                                     inferred[cast!(usize)(i)] = typeResolveDefault(tc, inferred[cast!(usize)(i)]);
                                     if typeIsSecondClass(tc, inferred[cast!(usize)(i)]) {
                                         diagError(diags, pool, call.span, "second-class type cannot be used as an enum type argument");
@@ -4829,10 +5011,17 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                         return tc.ty_error;
                     }
                     let tpc = esi.type_params.count;
+                    if et_cnt > 0 && et_cnt != tpc {
+                        diagError(diags, pool, call.span, "enum type argument count mismatch");
+                        return tc.ty_error;
+                    }
                     var inf = List.new!(TypeId)();
                     for j in 0..tpc {
                         if j < et_cnt { inf.push(explicit_targs[cast!(usize)(j)]); }
-                        else { inf.push(-1); }
+                        else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
+                                tc.types[cast!(usize)(expected)].sym == se.sym {
+                            inf.push(tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start + j)]);
+                        } else { inf.push(-1); }
                     }
                     var from_tp = List.new!(TypeId)();
                     for j in 0..tpc { from_tp.push(tc.ints[cast!(usize)(esi.type_params.start + j)]); }
@@ -4860,8 +5049,10 @@ func checkCallExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: in
                         checkCapturePlace(ctx, tc, ast, pool, diags, aj, MODE_OWN);
                     }
                     for j in 0..tpc {
-                        if inf[cast!(usize)(j)] < 0 { inf[cast!(usize)(j)] = tc.ty_error; }
-                        else {
+                        if inf[cast!(usize)(j)] < 0 {
+                            diagError(diags, pool, call.span, "cannot infer enum type argument");
+                            inf[cast!(usize)(j)] = tc.ty_error;
+                        } else {
                             inf[cast!(usize)(j)] = typeResolveDefault(tc, inf[cast!(usize)(j)]);
                             if typeIsSecondClass(tc, inf[cast!(usize)(j)]) {
                                 diagError(diags, pool, call.span, "second-class type cannot be used as an enum type argument");
@@ -5031,16 +5222,21 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                     if fsi.kind == SYM_EXTERN_FUNC {
                         diagError(diags, pool, e.span, "cannot take address of extern function directly");
                     }
-                    var eu = ast.exprs[cast!(usize)(eid)];
-                    eu.resolved_sym = fn_sym;
-                    ast.exprs[cast!(usize)(eid)] = eu;
-                    var pm = List.new!(i32)();
-                    var pt = List.new!(TypeId)();
-                    for k in 0..fsi.param_types.count {
-                        pm.push(tc.ints[cast!(usize)(fsi.param_modes.start + k)]);
-                        pt.push(tc.ints[cast!(usize)(fsi.param_types.start + k)]);
+                    if fsi.type_params.count > 0 {
+                        diagError(diags, pool, e.span, "cannot use generic function as a function pointer value");
+                        res = tc.ty_error;
+                    } else {
+                        var eu = ast.exprs[cast!(usize)(eid)];
+                        eu.resolved_sym = fn_sym;
+                        ast.exprs[cast!(usize)(eid)] = eu;
+                        var pm = List.new!(i32)();
+                        var pt = List.new!(TypeId)();
+                        for k in 0..fsi.param_types.count {
+                            pm.push(tc.ints[cast!(usize)(fsi.param_modes.start + k)]);
+                            pt.push(tc.ints[cast!(usize)(fsi.param_types.start + k)]);
+                        }
+                        res = tyFunc(tc, pm, pt, fsi.ret_ty, false, MODE_COPY);
                     }
-                    res = tyFunc(tc, pm, pt, fsi.ret_ty, false, MODE_COPY);
                     found = true;
                 }
             }
@@ -5160,22 +5356,28 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             res = tyArray(tc, vt, cv.uval);
         }
     } else if e.kind == EXPR_STRUCT_LIT {
-        var ssym_id: SymId = -1;
+        var orig_ssym: SymId = -1;
         if e.list1.count == 1 {
-            ssym_id = modScopeFindNonFn(s, tc, ctx.mod_id, ast.ints[cast!(usize)(e.list1.start)], false);
+            orig_ssym = modScopeFindNonFn(s, tc, ctx.mod_id, ast.ints[cast!(usize)(e.list1.start)], false);
         } else if e.list1.count == 2 {
             let tm = modScopeFindModAlias(s, ctx.mod_id, ast.ints[cast!(usize)(e.list1.start)]);
             if tm >= 0 {
-                ssym_id = modScopeFindNonFn(s, tc, tm, ast.ints[cast!(usize)(e.list1.start + 1)], true);
-                if ssym_id >= 0 && !tc.syms[cast!(usize)(ssym_id)].is_pub && tm != ctx.mod_id {
+                orig_ssym = modScopeFindNonFn(s, tc, tm, ast.ints[cast!(usize)(e.list1.start + 1)], true);
+                if orig_ssym >= 0 && !tc.syms[cast!(usize)(orig_ssym)].is_pub && tm != ctx.mod_id {
                     diagError(diags, pool, e.span, "struct is private");
-                    ssym_id = -2;
+                    orig_ssym = -2;
                 }
             }
         }
-        if ssym_id >= 0 && tc.syms[cast!(usize)(ssym_id)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(ssym_id)].ty >= 0 {
-            let at = tc.types[cast!(usize)(tc.syms[cast!(usize)(ssym_id)].ty)];
-            if at.kind == TY_STRUCT && at.sym >= 0 { ssym_id = at.sym; }
+        var ssym_id = orig_ssym;
+        var alias_struct_ty: TypeId = -1;
+        if orig_ssym >= 0 && tc.syms[cast!(usize)(orig_ssym)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_ssym)].ty >= 0 {
+            let aty = tc.syms[cast!(usize)(orig_ssym)].ty;
+            let at = tc.types[cast!(usize)(aty)];
+            if at.kind == TY_STRUCT && at.sym >= 0 {
+                ssym_id = at.sym;
+                if !typeContainsGeneric(tc, aty) { alias_struct_ty = aty; }
+            }
         }
         if ssym_id == -2 {
             res = tc.ty_error;
@@ -5207,14 +5409,24 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                 } else {
                     for i in 0..tpc {
                         let te_id = ast.ints[cast!(usize)(e.inferred_targs.start + i)];
-                        targs.push(resolveTypeExpr(s, mg, tc, ast, pool, diags, ctx.mod_id, te_id, ctx_tps, false));
+                        let resolved_ta = resolveTypeExpr(s, mg, tc, ast, pool, diags, ctx.mod_id, te_id, ctx_tps, false);
+                        if alias_struct_ty >= 0 && i < tc.types[cast!(usize)(alias_struct_ty)].items.count {
+                            let av = tc.ints[cast!(usize)(tc.types[cast!(usize)(alias_struct_ty)].items.start + i)];
+                            if !typeEq(tc, resolved_ta, av) {
+                                diagError(diags, pool, e.span, "explicit type argument conflicts with concrete type alias");
+                                ok_ta = false;
+                            }
+                        }
+                        targs.push(resolved_ta);
                     }
                 }
             } else {
+                var eff_exp = expected;
+                if alias_struct_ty >= 0 { eff_exp = alias_struct_ty; }
                 for i in 0..tpc {
-                    if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_STRUCT &&
-                       tc.types[cast!(usize)(expected)].sym == ssym_id {
-                        targs.push(tc.ints[cast!(usize)(tc.types[cast!(usize)(expected)].items.start + i)]);
+                    if eff_exp >= 0 && tc.types[cast!(usize)(eff_exp)].kind == TY_STRUCT &&
+                       tc.types[cast!(usize)(eff_exp)].sym == ssym_id {
+                        targs.push(tc.ints[cast!(usize)(tc.types[cast!(usize)(eff_exp)].items.start + i)]);
                     } else {
                         targs.push(-1);
                     }
@@ -5304,8 +5516,6 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             }
         }
     } else if e.kind == EXPR_CLOSURE {
-        s.next_closure_id += 1;
-        let cid = s.next_closure_id;
         var ctx_tps = List.new!(TypeId)();
         for k in 0..ctx.generic_params.count { ctx_tps.push(tc.ints[cast!(usize)(ctx.generic_params.start + k)]); }
 
@@ -5347,7 +5557,6 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             checkNotStandaloneIface(tc, pool, diags, e.span, ret_ty);
         }
         var eu = ast.exprs[cast!(usize)(eid)];
-        eu.extra_id = cid;
         eu.extra_ty = ret_ty;
         ast.exprs[cast!(usize)(eid)] = eu;
 
@@ -5638,6 +5847,10 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                         common = tc.ty_i32;
                         propagateLiteralType(tc, ast, pool, diags, e.a, common);
                         propagateLiteralType(tc, ast, pool, diags, e.b, common);
+                    } else if ck == TY_FLOAT_LIT {
+                        common = tc.ty_f64;
+                        propagateLiteralType(tc, ast, pool, diags, e.a, common);
+                        propagateLiteralType(tc, ast, pool, diags, e.b, common);
                     }
                     res = tc.ty_bool;
                 } else if op == BOP_REM || op == BOP_WRAP_ADD || op == BOP_WRAP_SUB || op == BOP_WRAP_MUL ||
@@ -5656,11 +5869,13 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             exp_el = tc.types[cast!(usize)(expected)].elem;
         }
         let st = checkExpr(s, ctx, mg, tc, ast, pool, diags, e.a, exp_el);
+        let sk = tc.types[cast!(usize)(st)].kind;
         var exp_r = st;
-        if tc.types[cast!(usize)(st)].kind == TY_INT_LIT { exp_r = exp_el; }
+        if sk == TY_INT_LIT || sk == TY_NEVER { exp_r = exp_el; }
         let et = checkExpr(s, ctx, mg, tc, ast, pool, diags, e.b, exp_r);
+        let ek = tc.types[cast!(usize)(et)].kind;
         var elem = st;
-        if tc.types[cast!(usize)(st)].kind == TY_INT_LIT && tc.types[cast!(usize)(et)].kind != TY_INT_LIT {
+        if sk == TY_NEVER || (sk == TY_INT_LIT && ek != TY_INT_LIT && ek != TY_NEVER) {
             elem = et;
         }
         elem = typeResolveDefault(tc, elem);
@@ -5673,8 +5888,12 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
         } else {
             propagateLiteralType(tc, ast, pool, diags, e.a, elem);
             propagateLiteralType(tc, ast, pool, diags, e.b, elem);
-            var su = ast.exprs[cast!(usize)(e.a)]; su.resolved_ty = elem; ast.exprs[cast!(usize)(e.a)] = su;
-            var eu = ast.exprs[cast!(usize)(e.b)]; eu.resolved_ty = elem; ast.exprs[cast!(usize)(e.b)] = eu;
+            if sk != TY_NEVER {
+                var su = ast.exprs[cast!(usize)(e.a)]; su.resolved_ty = elem; ast.exprs[cast!(usize)(e.a)] = su;
+            }
+            if ek != TY_NEVER {
+                var eu = ast.exprs[cast!(usize)(e.b)]; eu.resolved_ty = elem; ast.exprs[cast!(usize)(e.b)] = eu;
+            }
             res = tyRange(tc, elem);
         }
     } else if e.kind == EXPR_FIELD {
@@ -5695,11 +5914,17 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                 }
             }
             if !resolved_static {
-                var es = modScopeFindNonFn(s, tc, ctx.mod_id, lhs_name, false);
-                if es < 0 { es = lookupPreludeTypeSym(s, pool, lhs_name); }
-                if es >= 0 && tc.syms[cast!(usize)(es)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(es)].ty >= 0 {
-                    let at = tc.types[cast!(usize)(tc.syms[cast!(usize)(es)].ty)];
-                    if at.kind == TY_ENUM && at.sym >= 0 { es = at.sym; }
+                var orig_es = modScopeFindNonFn(s, tc, ctx.mod_id, lhs_name, false);
+                if orig_es < 0 { orig_es = lookupPreludeTypeSym(s, pool, lhs_name); }
+                var es = orig_es;
+                var alias_enum_ty: TypeId = -1;
+                if orig_es >= 0 && tc.syms[cast!(usize)(orig_es)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_es)].ty >= 0 {
+                    let aty = tc.syms[cast!(usize)(orig_es)].ty;
+                    let at = tc.types[cast!(usize)(aty)];
+                    if at.kind == TY_ENUM && at.sym >= 0 {
+                        es = at.sym;
+                        if !typeContainsGeneric(tc, aty) { alias_enum_ty = aty; }
+                    }
                 }
                 if es >= 0 && tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
                     let esi = tc.syms[cast!(usize)(es)];
@@ -5713,7 +5938,9 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                             eu.resolved_sym = es;
                             eu.variant_idx = i;
                             ast.exprs[cast!(usize)(eid)] = eu;
-                            if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
+                            if alias_enum_ty >= 0 {
+                                res = alias_enum_ty;
+                            } else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
                                tc.types[cast!(usize)(expected)].sym == es {
                                 res = expected;
                             } else if esi.type_params.count == 0 {
@@ -5771,10 +5998,22 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             if mod_e.kind == EXPR_IDENT && scopeLookupIdx(ctx, mod_e.text_id) < 0 {
                 let tm = modScopeFindModAlias(s, ctx.mod_id, mod_e.text_id);
                 if tm >= 0 {
-                    let orig_es = modScopeFindNonFn(s, tc, tm, base_e.text_id, true);
+                    var orig_es: SymId = -1;
+                    if ast.mods[cast!(usize)(tm)].is_builtin_ns {
+                        orig_es = lookupVirtualModSym(s, pool, ast.mods[cast!(usize)(tm)].name_id, base_e.text_id);
+                    } else {
+                        orig_es = modScopeFindNonFn(s, tc, tm, base_e.text_id, true);
+                    }
                     let es = unwrapNominalTypeSym(tc, orig_es);
+                    var alias_enum_ty2: TypeId = -1;
+                    if orig_es >= 0 && tc.syms[cast!(usize)(orig_es)].kind == SYM_TYPE_ALIAS && tc.syms[cast!(usize)(orig_es)].ty >= 0 {
+                        let aty = tc.syms[cast!(usize)(orig_es)].ty;
+                        if tc.types[cast!(usize)(aty)].kind == TY_ENUM && tc.types[cast!(usize)(aty)].sym == es && !typeContainsGeneric(tc, aty) {
+                            alias_enum_ty2 = aty;
+                        }
+                    }
                     if es >= 0 && tc.syms[cast!(usize)(es)].kind == SYM_ENUM {
-                        if !tc.syms[cast!(usize)(orig_es)].is_pub && tm != ctx.mod_id {
+                        if !tc.syms[cast!(usize)(orig_es)].is_pub && !tc.syms[cast!(usize)(orig_es)].is_builtin && tm != ctx.mod_id {
                             diagError(diags, pool, e.span, "imported enum is private");
                         }
                         let esi = tc.syms[cast!(usize)(es)];
@@ -5788,7 +6027,9 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                                 eu.resolved_sym = es;
                                 eu.variant_idx = i;
                                 ast.exprs[cast!(usize)(eid)] = eu;
-                                if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
+                                if alias_enum_ty2 >= 0 {
+                                    res = alias_enum_ty2;
+                                } else if expected >= 0 && tc.types[cast!(usize)(expected)].kind == TY_ENUM &&
                                    tc.types[cast!(usize)(expected)].sym == es {
                                     res = expected;
                                 } else if esi.type_params.count == 0 {
@@ -5958,10 +6199,14 @@ func checkExpr(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
             diagError(diags, pool, e.span, "'?' operator requires a Result!(T, E) expression");
             res = tc.ty_error;
         } else {
-            let rti = tc.types[cast!(usize)(ctx.ret_ty)];
-            if ctx.ret_ty < 0 || rti.kind != TY_ENUM || rti.sym != s.sym_result ||
-               !typeEq(tc, tc.ints[cast!(usize)(rti.items.start + 1)], tc.ints[cast!(usize)(iti.items.start + 1)]) {
+            if ctx.ret_ty < 0 {
                 diagError(diags, pool, e.span, "'?' requires enclosing function to return a Result with matching error type");
+            } else {
+                let rti = tc.types[cast!(usize)(ctx.ret_ty)];
+                if rti.kind != TY_ENUM || rti.sym != s.sym_result ||
+                   !typeEq(tc, tc.ints[cast!(usize)(rti.items.start + 1)], tc.ints[cast!(usize)(iti.items.start + 1)]) {
+                    diagError(diags, pool, e.span, "'?' requires enclosing function to return a Result with matching error type");
+                }
             }
             res = tc.ints[cast!(usize)(iti.items.start)];
         }
@@ -6303,7 +6548,6 @@ func checkStmt(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
     }
     if st.kind == STMT_SCOPE {
         let saved_loop = ctx.loop_depth;
-        ctx.scope_depth += 1;
         let blk = ast.stmts[cast!(usize)(st.a)];
         scopePush(ctx);
         for i in 0..blk.list1.count {
@@ -6315,19 +6559,16 @@ func checkStmt(s: inout Sema, ctx: inout FnCheckCtx, mg: in ModGraph, tc: inout 
                 chu.d = s.next_spawn_id;
                 ast.stmts[cast!(usize)(child_id)] = chu;
                 let prev_loop = ctx.loop_depth;
-                let prev_cl = ctx.closure_depth;
                 ctx.loop_depth = 0;
                 ctx.spawn_depth += 1;
                 let _ = checkStmt(s, ctx, mg, tc, ast, pool, diags, child.a);
                 ctx.spawn_depth -= 1;
                 ctx.loop_depth = prev_loop;
-                ctx.closure_depth = prev_cl;
             } else {
                 let _ = checkStmt(s, ctx, mg, tc, ast, pool, diags, child_id);
             }
         }
         scopePop(ctx);
-        ctx.scope_depth -= 1;
         ctx.loop_depth = saved_loop;
         return true;
     }
@@ -6633,9 +6874,6 @@ func registerConformance(s: inout Sema, tc: inout TypeCtx, pool: inout StrPool, 
             target_ty: target_ty,
             impl_tparams: impl_tparams,
         });
-        var tsi = tc.syms[cast!(usize)(tsym_id)];
-        tsi.has_unsafe_send = true;
-        tc.syms[cast!(usize)(tsym_id)] = tsi;
         return;
     }
 
@@ -6738,9 +6976,7 @@ func registerConformance(s: inout Sema, tc: inout TypeCtx, pool: inout StrPool, 
         iface_sym: isym_id,
         iface_targs: iti.items,
         target_ty: target_ty,
-        target_sym: tsym_id,
         impl_tparams: impl_tparams,
-        owner_mod: mod_id,
         bound_methods: br,
         span: sp,
     });
@@ -7072,7 +7308,6 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 }
                 var si = tc.syms[cast!(usize)(d.sym_id)];
                 si.fields = SliceRange { start: fstart, count: d.list1.count };
-                si.fields_resolved = true;
                 tc.syms[cast!(usize)(d.sym_id)] = si;
             } else if d.kind == DECL_ENUM {
                 let vstart = cast!(i32)(tc.variants.len());
@@ -7098,7 +7333,6 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                 }
                 var si = tc.syms[cast!(usize)(d.sym_id)];
                 si.variants = SliceRange { start: vstart, count: d.list1.count };
-                si.variants_resolved = true;
                 tc.syms[cast!(usize)(d.sym_id)] = si;
             } else if d.kind == DECL_INTERFACE {
                 var ims = List.new!(SymId)();
@@ -7510,12 +7744,10 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
 
             var ctx = FnCheckCtx {
                 mod_id: mid,
-                fn_sym: d.sym_id,
                 ret_ty: fn_si.ret_ty,
                 generic_params: fn_si.type_params,
                 loop_depth: 0,
                 unsafe_depth: 0,
-                scope_depth: 0,
                 spawn_depth: 0,
                 closure_depth: 0,
                 active_closure: -1,
@@ -7605,7 +7837,6 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                         name_id: fsi.name_id,
                         should_panic: should_panic,
                         skip_reason: skip_reason,
-                        span: d.span,
                     });
                 }
             } else if has_bench {
@@ -7621,7 +7852,6 @@ pub func semaCheck(s: inout Sema, mg: in ModGraph, tc: inout TypeCtx, ast: inout
                         sym: d.sym_id,
                         name_id: fsi.name_id,
                         skip_reason: bench_skip_reason,
-                        span: d.span,
                     });
                 }
             }

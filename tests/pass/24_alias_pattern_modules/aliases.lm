@@ -1,0 +1,4 @@
+import types;
+
+pub type StatusAlias = types.Status;
+pub type PointAlias = types.Point;

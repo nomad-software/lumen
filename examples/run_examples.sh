@@ -6,6 +6,8 @@
 
 set -u
 
+trap 'rm -f /tmp/lumen_ex_out_$$.txt /tmp/lumen_ex_err_$$.txt /tmp/lumen_ex_test_$$.txt /tmp/lumen_ex_bench_$$.txt /tmp/lumen_ex_fmt_$$.txt' EXIT INT TERM
+
 LUMEN="${1:-./lumen}"
 SAN_MODE="${2:-}"
 PASS=0
@@ -13,7 +15,7 @@ FAIL=0
 
 EXTRA_FLAGS="--cflag -Wall --cflag -Wextra --cflag -Werror"
 if [ "$SAN_MODE" = "--san" ]; then
-    EXTRA_FLAGS="$EXTRA_FLAGS --cflag -fsanitize=address,undefined --cflag -fno-omit-frame-pointer"
+    EXTRA_FLAGS="$EXTRA_FLAGS --cflag -fsanitize=address,undefined --cflag -fno-sanitize-recover=all --cflag -fno-omit-frame-pointer"
 fi
 
 run_example() {

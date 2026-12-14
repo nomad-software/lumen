@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-The Lumen standard library lives under the `std` namespace (bundled under `std/`, 87 modules) and follows [spec.md](spec.md) and [grammar.ebnf](grammar.ebnf).
+The Lumen standard library lives under the `std` namespace (bundled under `std/`, 91 modules) and follows [spec.md](spec.md) and [grammar.ebnf](grammar.ebnf).
 
 ### 1.1 Design conventions
 

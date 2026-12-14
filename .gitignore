@@ -5,7 +5,6 @@ build-*/
 *.obj
 *.exe
 
-# Default output of `lumen build compiler/src/main.lm` / `lumen build compiler/`
-/compiler/src/main
+# Compiled compiler binaries
 /lumen
 /lumen-san

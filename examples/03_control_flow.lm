@@ -36,7 +36,7 @@ func main() -> i32 {
     let temp = 22;
     if temp >= 20 {
         io.printf("Weather (%dC): warm\n", temp);
-    }else {
+    } else {
         io.printf("Weather (%dC): cool\n", temp);
     }
 

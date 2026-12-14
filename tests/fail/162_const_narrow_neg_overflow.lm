@@ -1,0 +1,8 @@
+// EXPECT_ERROR: integer negation overflow
+const MIN_I8: i8 = -128i8;
+const BAD: i8 = -MIN_I8;
+
+func main() -> i32 {
+    let _ = BAD;
+    return 0;
+}

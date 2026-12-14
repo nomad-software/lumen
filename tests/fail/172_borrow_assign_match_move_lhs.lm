@@ -1,0 +1,15 @@
+// EXPECT_ERROR: cannot mutate or move
+struct Wrap {
+    s: String,
+}
+
+func main() -> i32 {
+    var w = Wrap { s: String.from("hello") };
+    let flag = true;
+    w.s = match flag {
+        true => w.s,
+        false => String.from("world"),
+    };
+    let _ = w;
+    return 0;
+}

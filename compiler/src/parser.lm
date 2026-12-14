@@ -1,8 +1,8 @@
 // Recursive-descent parser matching docs/grammar.ebnf.
 
-import common.{Span, StrPool, DiagList, SliceRange, emptyRange, intern, diagError, strIs};
+import common.{Span, StrPool, DiagList, SliceRange, emptyRange, spanZero, intern, diagError, strIs};
 import token.{
-    Token,
+    Token, tokenZero,
     TOK_EOF, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
     TOK_KW_FUNC, TOK_KW_STRUCT, TOK_KW_ENUM, TOK_KW_INTERFACE, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST,
     TOK_KW_LET, TOK_KW_VAR, TOK_KW_IMPORT, TOK_KW_PUB, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
@@ -19,7 +19,7 @@ import token.{
     TOK_AMP_EQ, TOK_PIPE_EQ, TOK_CARET_EQ, TOK_SHL_EQ, TOK_SHR_EQ
 };
 import ast.{
-    AstStore, AstMod, TypeExpr, Pat, Expr, Stmt, Decl, ImportDecl, Param, GenericParam,
+    AstStore, AstMod, Expr, Stmt, ImportDecl, Param, GenericParam,
     FieldDecl, VariantDecl, FieldInit, FieldPat, MatchExprArm, MatchStmtArm, Attr, AttrArg, FnSig,
     pushIntList, exprZero, stmtZero, patZero, texprZero, declZero,
     MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
@@ -46,12 +46,14 @@ struct ParseState {
 
 func curTok(toks: in List!(Token), ps: in ParseState) -> Token {
     if ps.pos < toks.len() { return toks[ps.pos]; }
+    if toks.len() == 0usize { return tokenZero(TOK_EOF, spanZero()); }
     return toks[toks.len() - 1usize];
 }
 
 func peekTok(toks: in List!(Token), ps: in ParseState, off: usize) -> Token {
     let idx = ps.pos + off;
     if idx < toks.len() { return toks[idx]; }
+    if toks.len() == 0usize { return tokenZero(TOK_EOF, spanZero()); }
     return toks[toks.len() - 1usize];
 }
 
@@ -934,7 +936,7 @@ func parseStmt(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     }
     if eatTok(toks, ps, TOK_KW_RETURN) {
         var val: i32 = -1;
-        if !atTok(toks, ps, TOK_SEMI) {
+        if !atTok(toks, ps, TOK_SEMI) && !atTok(toks, ps, TOK_RBRACE) && !atTok(toks, ps, TOK_EOF) {
             val = parseExpr(toks, ps, ast, pool, diags);
         }
         let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
@@ -1133,21 +1135,21 @@ func parseAttr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     if eatTok(toks, ps, TOK_LPAREN) {
         while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
             let asp = curTok(toks, ps).span;
-            var a = AttrArg { name_id: 0, has_val: false, val_kind: 0, val_str: 0, val_int: 0u64, span: asp };
+            var a = AttrArg { name_id: 0, has_val: false, val_kind: 0, val_str: 0, span: asp };
             if atTok(toks, ps, TOK_IDENT) {
                 let id = bumpTok(toks, ps);
                 a.name_id = id.text_id;
                 if eatTok(toks, ps, TOK_EQ) {
                     if isLitTok(curTok(toks, ps).kind) {
                         let v = bumpTok(toks, ps);
-                        a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id; a.val_int = v.int_val;
+                        a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id;
                     } else {
                         diagError(diags, pool, curTok(toks, ps).span, "expected literal in attribute argument");
                     }
                 }
             } else if isLitTok(curTok(toks, ps).kind) {
                 let v = bumpTok(toks, ps);
-                a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id; a.val_int = v.int_val;
+                a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id;
             } else {
                 diagError(diags, pool, asp, "expected attribute argument");
                 let _ = bumpTok(toks, ps);
@@ -1197,7 +1199,7 @@ func parseImport(toks: in List!(Token), ps: inout ParseState, ast: inout AstStor
 }
 
 func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
-               pool: inout StrPool, diags: inout DiagList, owner_mod: i32) -> i32 {
+               pool: inout StrPool, diags: inout DiagList) -> i32 {
     var attrs = List.new!(Attr)();
     while atTok(toks, ps, TOK_AT) {
         attrs.push(parseAttr(toks, ps, ast, pool, diags));
@@ -1237,7 +1239,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let sid = parseFnSig(toks, ps, ast, pool, diags, true);
         let body = parseBlock(toks, ps, ast, pool, diags);
         var d = declZero(DECL_FUNC, sp);
-        d.is_pub = is_pub; d.layout_c = layout_c; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.attrs = arange;
         d.name_id = ast.fn_sigs[cast!(usize)(sid)].name_id;
         d.a = sid; d.b = body;
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
@@ -1247,8 +1249,8 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let sid = parseFnSig(toks, ps, ast, pool, diags, true);
         let body = parseBlock(toks, ps, ast, pool, diags);
         var d = declZero(DECL_FUNC, sp);
-        d.is_pub = is_pub; d.layout_c = layout_c; d.is_flag = true; d.abi_id = abi.text_id;
-        d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.is_flag = true; d.abi_id = abi.text_id;
+        d.attrs = arange;
         d.name_id = ast.fn_sigs[cast!(usize)(sid)].name_id;
         d.a = sid; d.b = body;
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
@@ -1279,7 +1281,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let fcnt = cast!(i32)(flds.len());
         for i in 0usize..flds.len() { ast.fields.push(flds[i]); }
         var d = declZero(DECL_STRUCT, sp);
-        d.is_pub = is_pub; d.layout_c = layout_c; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.layout_c = layout_c; d.attrs = arange;
         d.name_id = n.text_id; d.generics = gens;
         d.list1 = SliceRange { start: fstart, count: fcnt };
         d.list2 = pushIntList(ast, ifaces);
@@ -1307,7 +1309,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let vcnt = cast!(i32)(vars.len());
         for i in 0usize..vars.len() { ast.variants.push(vars[i]); }
         var d = declZero(DECL_ENUM, sp);
-        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.attrs = arange;
         d.name_id = n.text_id; d.generics = gens;
         d.list1 = SliceRange { start: vstart, count: vcnt };
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
@@ -1325,7 +1327,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         }
         let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
         var d = declZero(DECL_INTERFACE, sp);
-        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.attrs = arange;
         d.name_id = n.text_id; d.generics = gens;
         d.list1 = pushIntList(ast, msigs);
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
@@ -1339,7 +1341,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let tgt_te = parseType(toks, ps, ast, pool, diags);
         let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
         var d = declZero(DECL_IMPL, sp);
-        d.is_pub = is_pub; d.is_flag = is_uns; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.is_flag = is_uns; d.attrs = arange;
         d.generics = gens; d.a = if_te; d.b = tgt_te;
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
     }
@@ -1350,7 +1352,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let tgt = parseType(toks, ps, ast, pool, diags);
         let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
         var d = declZero(DECL_TYPE_ALIAS, sp);
-        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.attrs = arange;
         d.name_id = n.text_id; d.generics = gens; d.a = tgt;
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
     }
@@ -1362,7 +1364,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         let init = parseExpr(toks, ps, ast, pool, diags);
         let _ = expectTok(toks, ps, TOK_SEMI, pool, diags);
         var d = declZero(DECL_CONST, sp);
-        d.is_pub = is_pub; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.attrs = arange;
         d.name_id = n.text_id; d.a = te; d.b = init;
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
     }
@@ -1378,7 +1380,7 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
         }
         let _ = expectTok(toks, ps, TOK_RBRACE, pool, diags);
         var d = declZero(DECL_EXTERN, sp);
-        d.is_pub = is_pub; d.abi_id = abi.text_id; d.owner_mod = owner_mod; d.attrs = arange;
+        d.is_pub = is_pub; d.abi_id = abi.text_id; d.attrs = arange;
         d.list1 = pushIntList(ast, sigs);
         let id = cast!(i32)(ast.decls.len()); ast.decls.push(d); return id;
     }
@@ -1407,7 +1409,7 @@ pub func parseModule(file_id: i32, mod_name: in str, toks: in List!(Token),
         if atTok(toks, ps, TOK_KW_IMPORT) {
             imps.push(parseImport(toks, ps, ast, pool, diags));
         } else {
-            let did = parseDecl(toks, ps, ast, pool, diags, mod_id);
+            let did = parseDecl(toks, ps, ast, pool, diags);
             if did >= 0 { decls.push(did); }
         }
     }

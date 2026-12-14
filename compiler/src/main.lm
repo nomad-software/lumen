@@ -1,8 +1,8 @@
-// Self-hosted Lumen bootstrap compiler CLI entry point (`build` and `run`).
+// Self-hosted Lumen compiler CLI entry point (`build`, `run`, `test`, `bench`, `fmt`, `doc`, `lsp`).
 
-import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strEq};
+import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strEq, writeAllToFile};
 import ast.{astStoreNew};
-import module.{ModMapping, Manifest, manifestEmpty, manifestLoad, parseModuleFlag, modGraphNew, modGraphLoad, modGraphApplyMappings};
+import module.{ModMapping, manifestEmpty, manifestLoad, parseModuleFlag, modGraphNew, modGraphLoad, modGraphApplyMappings};
 import types.{tyCtxNew};
 import sema.{semaNew, semaCheck};
 import borrow.{borrowCheck};
@@ -18,6 +18,7 @@ import std.fs;
 import std.path;
 import std.os;
 import std.parse;
+import std.strings;
 import std.process;
 import std.process.{arg, run};
 
@@ -93,36 +94,10 @@ func findStdDir(argv0: in str, override: in str) -> String {
     return String.from("std");
 }
 
-func startsWithBytes(bs: in [u8], pre: in [u8]) -> bool {
-    if bs.len() < pre.len() { return false; }
-    for i in 0usize..pre.len() {
-        if bs[i] != pre[i] { return false; }
-    }
-    return true;
-}
-
-func startsWith(s: in str, pre: in str) -> bool {
-    return startsWithBytes(s.bytes(), pre.bytes());
-}
-
 func cloneArg(args: in List!(String), idx: usize) -> String {
     var out = String.new();
     args.withRef(idx, func(s: in String) { out = s.clone(); });
     return out;
-}
-
-func writeAllToFile(f: inout fs.File, data: in [u8]) -> bool {
-    var pos: usize = 0usize;
-    while pos < data.len() {
-        match fs.write(f, data[pos..data.len()]) {
-            Ok(n) => {
-                if n == 0usize { return false; }
-                pos += n;
-            }
-            Err(_) => { return false; }
-        }
-    }
-    return true;
 }
 
 func main() -> i32 {
@@ -157,13 +132,17 @@ func main() -> i32 {
             let fa = cloneArg(cli_args, fi);
             if strEq(fa, "-w") { write_in_place = true; }
             else if strEq(fa, "--check") { check_only = true; }
-            else if startsWith(fa, "-") {
+            else if strings.startsWith(fa, "-") {
                 io.eprintf("error: unknown fmt flag '%s'\n", fa);
                 return 1;
             } else {
                 fmt_paths.push(fa);
             }
             fi += 1usize;
+        }
+        if write_in_place && check_only {
+            io.eprintf("error: cannot combine '-w' and '--check'\n");
+            return 1;
         }
         return runFmtCommand(fmt_paths, write_in_place, check_only);
     }
@@ -176,15 +155,23 @@ func main() -> i32 {
         var di: usize = 2usize;
         while di < argc {
             let da = cloneArg(cli_args, di);
-            if strEq(da, "-o") && di + 1usize < argc {
+            if strEq(da, "-o") {
+                if di + 1usize >= argc {
+                    io.eprintf("error: missing value for '-o'\n");
+                    return 1;
+                }
                 di += 1usize;
                 doc_out = cloneArg(cli_args, di);
-            } else if strEq(da, "--format") && di + 1usize < argc {
+            } else if strEq(da, "--format") {
+                if di + 1usize >= argc {
+                    io.eprintf("error: missing value for '--format'\n");
+                    return 1;
+                }
                 di += 1usize;
                 doc_fmt = cloneArg(cli_args, di);
             } else if strEq(da, "--private") {
                 include_priv = true;
-            } else if startsWith(da, "-") {
+            } else if strings.startsWith(da, "-") {
                 io.eprintf("error: unknown doc flag '%s'\n", da);
                 return 1;
             } else if doc_target.len() == 0usize {
@@ -204,10 +191,18 @@ func main() -> i32 {
         var li: usize = 2usize;
         while li < argc {
             let la = cloneArg(cli_args, li);
-            if strEq(la, "--std-dir") && li + 1usize < argc {
+            if strEq(la, "--std-dir") {
+                if li + 1usize >= argc {
+                    io.eprintf("error: missing value for '--std-dir'\n");
+                    return 1;
+                }
                 li += 1usize;
                 lsp_std = cloneArg(cli_args, li);
-            } else if strEq(la, "--module") && li + 1usize < argc {
+            } else if strEq(la, "--module") {
+                if li + 1usize >= argc {
+                    io.eprintf("error: missing value for '--module'\n");
+                    return 1;
+                }
                 li += 1usize;
                 let spec = cloneArg(cli_args, li);
                 var mn = String.new();
@@ -217,6 +212,12 @@ func main() -> i32 {
                     return 1;
                 }
                 lsp_mods.push(ModMapping { name: mn, dir: md });
+            } else if strings.startsWith(la, "-") {
+                io.eprintf("error: unknown lsp flag '%s'\n", la);
+                return 1;
+            } else {
+                io.eprintf("error: unexpected lsp argument '%s'\n", la);
+                return 1;
             }
             li += 1usize;
         }
@@ -261,7 +262,8 @@ func main() -> i32 {
             release = true;
         } else if strEq(a, "--debug") {
             bench_debug = true;
-        } else if strEq(a, "--benchtime") && i + 1usize < argc {
+        } else if strEq(a, "--benchtime") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--benchtime'\n"); return 1; }
             i += 1usize;
             let bt_str = cloneArg(cli_args, i);
             match parse.toU64(bt_str) {
@@ -277,7 +279,8 @@ func main() -> i32 {
                     return 1;
                 }
             }
-        } else if strEq(a, "--count") && i + 1usize < argc {
+        } else if strEq(a, "--count") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--count'\n"); return 1; }
             i += 1usize;
             let c_str = cloneArg(cli_args, i);
             match parse.toU64(c_str) {
@@ -293,7 +296,8 @@ func main() -> i32 {
                     return 1;
                 }
             }
-        } else if strEq(a, "--format") && i + 1usize < argc {
+        } else if strEq(a, "--format") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--format'\n"); return 1; }
             i += 1usize;
             bench_format = cloneArg(cli_args, i);
             if !strEq(bench_format, "default") && !strEq(bench_format, "go") {
@@ -304,10 +308,12 @@ func main() -> i32 {
             emit_c_only = true;
         } else if strEq(a, "--deterministic") {
             deterministic = true;
-        } else if strEq(a, "--filter") && i + 1usize < argc {
+        } else if strEq(a, "--filter") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--filter'\n"); return 1; }
             i += 1usize;
             filter_pat = cloneArg(cli_args, i);
-        } else if strEq(a, "--seed") && i + 1usize < argc {
+        } else if strEq(a, "--seed") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--seed'\n"); return 1; }
             i += 1usize;
             let s_str = cloneArg(cli_args, i);
             match parse.toU64(s_str) {
@@ -320,25 +326,32 @@ func main() -> i32 {
                     return 1;
                 }
             }
-        } else if strEq(a, "-o") && i + 1usize < argc {
+        } else if strEq(a, "-o") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '-o'\n"); return 1; }
             i += 1usize;
             out_path = cloneArg(cli_args, i);
-        } else if strEq(a, "--emit-c") && i + 1usize < argc {
+        } else if strEq(a, "--emit-c") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--emit-c'\n"); return 1; }
             i += 1usize;
             emit_c_path = cloneArg(cli_args, i);
-        } else if strEq(a, "--runtime-dir") && i + 1usize < argc {
+        } else if strEq(a, "--runtime-dir") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--runtime-dir'\n"); return 1; }
             i += 1usize;
             runtime_override = cloneArg(cli_args, i);
-        } else if strEq(a, "--std-dir") && i + 1usize < argc {
+        } else if strEq(a, "--std-dir") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--std-dir'\n"); return 1; }
             i += 1usize;
             std_override = cloneArg(cli_args, i);
-        } else if strEq(a, "--cc") && i + 1usize < argc {
+        } else if strEq(a, "--cc") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--cc'\n"); return 1; }
             i += 1usize;
             cc_override = cloneArg(cli_args, i);
-        } else if strEq(a, "--cflag") && i + 1usize < argc {
+        } else if strEq(a, "--cflag") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--cflag'\n"); return 1; }
             i += 1usize;
             cflags.push(cloneArg(cli_args, i));
-        } else if strEq(a, "--module") && i + 1usize < argc {
+        } else if strEq(a, "--module") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '--module'\n"); return 1; }
             i += 1usize;
             let spec = cloneArg(cli_args, i);
             var mn = String.new();
@@ -348,17 +361,19 @@ func main() -> i32 {
                 return 1;
             }
             mod_maps.push(ModMapping { name: mn, dir: md });
-        } else if strEq(a, "-l") && i + 1usize < argc {
+        } else if strEq(a, "-l") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '-l'\n"); return 1; }
             i += 1usize;
             libs.push(cloneArg(cli_args, i));
-        } else if startsWith(a, "-l") && a.len() > 2usize {
+        } else if strings.startsWith(a, "-l") && a.len() > 2usize {
             libs.push(String.from(a[2usize..a.len()]));
-        } else if strEq(a, "-L") && i + 1usize < argc {
+        } else if strEq(a, "-L") {
+            if i + 1usize >= argc { io.eprintf("error: missing value for '-L'\n"); return 1; }
             i += 1usize;
             libdirs.push(cloneArg(cli_args, i));
-        } else if startsWith(a, "-L") && a.len() > 2usize {
+        } else if strings.startsWith(a, "-L") && a.len() > 2usize {
             libdirs.push(String.from(a[2usize..a.len()]));
-        } else if startsWith(a, "-") {
+        } else if strings.startsWith(a, "-") {
             io.eprintf("error: unknown flag '%s'\n", a);
             return 1;
         } else if entry_path.len() == 0usize {
@@ -426,6 +441,10 @@ func main() -> i32 {
 
     if entry_path.len() == 0usize {
         io.eprintf("error: missing input path\n");
+        return 1;
+    }
+    if emit_c_only && emit_c_path.len() == 0usize {
+        io.eprintf("error: '--emit-c-only' requires '--emit-c <file>'\n");
         return 1;
     }
 
@@ -511,7 +530,6 @@ func main() -> i32 {
     }
 
     var bin_path = out_path;
-    var rm_bin = false;
     var bin_tmp: Option!(fs.TempFile) = None;
     if is_run && bin_path.len() == 0usize {
         match fs.TempFile.create("/tmp/lumen_bin_") {
@@ -520,7 +538,6 @@ func main() -> i32 {
                 let _ = fs.close(t.file);
                 bin_path = t.path_str.clone();
                 bin_tmp = Some(t);
-                rm_bin = true;
             }
             Err(_) => {
                 io.eprintf("error: failed to create temporary executable path\n");
@@ -528,7 +545,20 @@ func main() -> i32 {
             }
         }
     } else if bin_path.len() == 0usize {
-        bin_path = path.fileStem(entry_path);
+        var stem = path.fileStem(entry_path);
+        if stem.len() == 0usize || strEq(stem, ".") || strEq(stem, "..") {
+            match os.cwd() {
+                Ok(c) => {
+                    let resolved = path.normalize(path.join(c, entry_path));
+                    stem = path.fileStem(resolved);
+                }
+                Err(_) => {}
+            }
+        }
+        if stem.len() == 0usize || strEq(stem, ".") || strEq(stem, "..") {
+            stem = String.from("a.out");
+        }
+        bin_path = stem;
     }
 
     let rt_dir = findRuntimeDir(argv0, runtime_override);
@@ -569,7 +599,7 @@ func main() -> i32 {
     for k in 0usize..cflags.len() {
         cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
     }
-    if rm_c {
+    if rm_c || !strings.endsWith(c_file, ".c") {
         cc_cmd.arg("-x");
         cc_cmd.arg("c");
         cc_cmd.arg(c_file);
@@ -608,7 +638,12 @@ func main() -> i32 {
     var cc_rc = 1;
     match cc_cmd.run() {
         Ok(st) => { cc_rc = st.code; }
-        Err(_) => { cc_rc = 1; }
+        Err(msg) => {
+            io.eprintf("error: failed to invoke C compiler '%s': %s\n", cc, msg);
+            dispose(c_tmp);
+            dispose(bin_tmp);
+            return 1;
+        }
     }
     dispose(c_tmp);
 
@@ -626,9 +661,12 @@ func main() -> i32 {
         var rc = 1;
         match run_cmd.run() {
             Ok(st) => { rc = st.code; }
-            Err(_) => { rc = 1; }
+            Err(msg) => {
+                io.eprintf("error: failed to execute '%s': %s\n", bin_path, msg);
+                rc = 1;
+            }
         }
-        if rm_bin { dispose(bin_tmp); }
+        dispose(bin_tmp);
         return rc;
     }
 

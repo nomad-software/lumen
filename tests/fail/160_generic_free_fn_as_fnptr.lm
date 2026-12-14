@@ -1,0 +1,9 @@
+// EXPECT_ERROR: cannot use generic function as a function pointer value
+func id!(T)(x: T) -> T {
+    return x;
+}
+
+func main() -> i32 {
+    let _ = id;
+    return 0;
+}

@@ -1,0 +1,24 @@
+// EXPECT_STDOUT: ok
+import aliases;
+import std.io;
+
+func main() -> i32 {
+    let s1 = aliases.StatusAlias.Code(42);
+    let s2 = aliases.StatusAlias.Idle;
+    let v1 = match s1 {
+        aliases.StatusAlias.Code(n) => n,
+        aliases.StatusAlias.Idle => 0,
+    };
+    let v2 = match s2 {
+        aliases.StatusAlias.Code(n) => n,
+        aliases.StatusAlias.Idle => 7,
+    };
+    if v1 != 42 || v2 != 7 { return 1; }
+
+    let p = aliases.PointAlias { x: 10, y: 20 };
+    let aliases.PointAlias { x, y } = p;
+    if x + y != 30 { return 2; }
+
+    io.printf("ok\n");
+    return 0;
+}

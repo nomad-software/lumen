@@ -20,7 +20,7 @@ func applyTwice(x: i32, f: func(i32) -> i32) -> i32 {
 }
 
 // Accepts a read-only closure (`in func`), which may read outer locals.
-func countMatching(xs: in[i32], pred: in func(i32) -> bool) -> usize {
+func countMatching(xs: in [i32], pred: in func(i32) -> bool) -> usize {
     var n: usize = 0usize;
     for i in 0usize..xs.len() {
         if pred(xs[i]) {
@@ -31,7 +31,7 @@ func countMatching(xs: in[i32], pred: in func(i32) -> bool) -> usize {
 }
 
 // Accepts a mutating closure (`inout func`), which may update outer `var`s.
-func forEachMut(xs: inout[i32], f: inout func(inout i32)) {
+func forEachMut(xs: inout [i32], f: inout func(inout i32)) {
     for i in 0usize..xs.len() {
         f(xs[i]);
     }
@@ -69,7 +69,7 @@ func main() -> i32 {
 
     var left_sum = 0;
     var right_sum = 0;
-    nums.splitAt(2usize, func(left: inout[i32], right: inout[i32]) {
+    nums.splitAt(2usize, func(left: inout [i32], right: inout [i32]) {
             for x in left {
                 left_sum += x;
         }

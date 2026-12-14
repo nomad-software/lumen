@@ -1,6 +1,8 @@
 #!/bin/sh
 set -u
 
+trap 'rm -f /tmp/lumen_test_out_$$.txt /tmp/lumen_test_err_$$.txt /tmp/lumen_test_failbin_$$ /tmp/lumen_test_trapbin_$$ /tmp/lumen_utest_out_$$.txt /tmp/lumen_tooling_out_$$.txt' EXIT INT TERM
+
 LUMEN="${1:-./lumen}"
 SAN_MODE="${2:-}"
 PASS=0
@@ -77,7 +79,7 @@ run_fail_test() {
     fi
 
     if [ -n "$exp_err" ]; then
-        if ! grep -qi "$exp_err" "$err_file"; then
+        if ! grep -Fqi "$exp_err" "$err_file"; then
             echo "FAIL [$name]: error message did not contain '$exp_err'"
             cat "$err_file"
             FAIL=$((FAIL + 1))
@@ -182,7 +184,18 @@ run_lumen_test() {
 if [ -d tests/unit ]; then
     run_lumen_test "lumen test tests/unit" tests/unit
     run_lumen_test "lumen test --deterministic tests/unit" --deterministic --seed 42 tests/unit
-    run_lumen_test "lumen test --filter tests/unit" tests/unit --filter unitCircleArea
+    filter_out="/tmp/lumen_utest_out_$$.txt"
+    # shellcheck disable=SC2086
+    "$LUMEN" test tests/unit --filter unitCircleArea $EXTRA_FLAGS >"$filter_out" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ] || ! grep -Fq "unitCircleArea" "$filter_out" || ! grep -Fq "1 passed, 0 failed" "$filter_out"; then
+        echo "FAIL [lumen test --filter tests/unit]: exited $rc or unexpected filter output"
+        cat "$filter_out"
+        FAIL=$((FAIL + 1))
+    else
+        PASS=$((PASS + 1))
+    fi
+    rm -f "$filter_out"
 fi
 
 if [ -d std ]; then

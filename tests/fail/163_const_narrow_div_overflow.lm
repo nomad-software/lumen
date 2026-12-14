@@ -1,0 +1,7 @@
+// EXPECT_ERROR: signed division overflow
+const BAD: i8 = -128i8 / -1i8;
+
+func main() -> i32 {
+    let _ = BAD;
+    return 0;
+}

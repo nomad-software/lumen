@@ -1,0 +1,13 @@
+// EXPECT_ERROR: recursive
+@layout(C)
+struct Cycle {
+    next: Cycle,
+}
+
+export "C" func bad_export(c: Cycle) {
+    let _ = c;
+}
+
+func main() -> i32 {
+    return 0;
+}

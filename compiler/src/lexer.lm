@@ -248,11 +248,6 @@ pub func lexFileWithComments(file_id: i32, src: in str, pool: inout StrPool, dia
     return lexBytes(file_id, src, src.bytes(), pool, diags, out_comments);
 }
 
-pub func lexFile(file_id: i32, src: in str, pool: inout StrPool, diags: inout DiagList) -> List!(Token) {
-    var unused = List.new!(Comment)();
-    return lexBytes(file_id, src, src.bytes(), pool, diags, unused);
-}
-
 func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags: inout DiagList,
               out_comments: inout List!(Comment)) -> List!(Token) {
     var st = LexState { file_id: file_id, pos: 0usize, line: 1, col: 1 };
@@ -485,6 +480,11 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                 }
                 if edig == 0usize {
                     diagError(diags, pool, sp, "float exponent requires at least one digit");
+                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                    var err_tok = tokenZero(TOK_ERROR, sp);
+                    err_tok.span.len = cast!(i32)(st.pos - start);
+                    out.push(err_tok);
+                    continue;
                 }
             }
             var suf = SUF_NONE;

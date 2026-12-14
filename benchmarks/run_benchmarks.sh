@@ -33,11 +33,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --runs)     RUNS="$2"; shift 2 ;;
-        --cc)       CC_BIN="$2"; shift 2 ;;
+        --runs)     [[ $# -ge 2 ]] || { echo "error: missing value for '$1'" >&2; exit 1; }; RUNS="$2"; shift 2 ;;
+        --cc)       [[ $# -ge 2 ]] || { echo "error: missing value for '$1'" >&2; exit 1; }; CC_BIN="$2"; shift 2 ;;
         --o2)       OPT_FLAG=""; shift ;;
-        --lumen)    LUMEN_BIN="$2"; shift 2 ;;
-        --filter)   FILTER="$2"; shift 2 ;;
+        --lumen)    [[ $# -ge 2 ]] || { echo "error: missing value for '$1'" >&2; exit 1; }; LUMEN_BIN="$2"; shift 2 ;;
+        --filter)   [[ $# -ge 2 ]] || { echo "error: missing value for '$1'" >&2; exit 1; }; FILTER="$2"; shift 2 ;;
         --markdown) MARKDOWN=1; shift ;;
         -h|--help)  usage; exit 0 ;;
         *)          echo "error: unknown option '$1'" >&2; usage; exit 1 ;;

@@ -1,0 +1,6 @@
+// EXPECT_ERROR: __sliceMutPtr requires a mutable place
+func main() -> i32 {
+    let arr: [4]u8 = [0u8; 4];
+    let _ = unsafe(__sliceMutPtr(arr));
+    return 0;
+}

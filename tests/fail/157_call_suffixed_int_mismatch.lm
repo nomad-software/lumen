@@ -1,0 +1,8 @@
+// EXPECT_ERROR: argument type mismatch
+func takesI32(x: i32) -> i32 {
+    return x;
+}
+
+func main() -> i32 {
+    return takesI32(5u32);
+}

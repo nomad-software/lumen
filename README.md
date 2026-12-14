@@ -116,7 +116,7 @@ Running `make` (or `make build`) builds the self-hosted compiler from Lumen sour
 | `lumen bench [path] [options]` | Discover and run `@benchmark` functions in `*_test.lm` files serially with `-O2` optimization (`--filter`, `--benchtime`, `--count`, `--format default\|go`, `--debug`) |
 | `lumen fmt [-w \| --check] [path...]` | Format source files canonically while preserving `//` comments and sorting imports (reads stdin if no path is given) |
 | `lumen doc [path] [options]` | Extract `//` documentation into Markdown and static HTML (`-o <dir>`, `--format html\|markdown\|all`, `--private`) |
-| `lumen lsp [--std-dir <dir>] [--module <name>=<dir>]` | Run the JSON-RPC 2.0 Language Server over stdin/stdout (diagnostics, hover, go-to-definition, formatting, document symbols; auto-loads `lumen.toml`) |
+| `lumen lsp [--std-dir <dir>] [--module <name>=<dir>]` | Run the JSON-RPC 2.0 Language Server over stdin/stdout (diagnostics, hover, completion, signature help, go-to-definition, references, implementation, rename, formatting, document symbols; auto-loads `lumen.toml`) |
 
 ### Project Manifest (`lumen.toml`)
 
@@ -149,7 +149,7 @@ Run concurrent unit tests under a seeded lock-step scheduler with automatic dead
 
 ## Standard Library Overview
 
-All 87 modules under `std.*` are bundled and auto-discovered by the compiler:
+All 91 modules under `std.*` are bundled and auto-discovered by the compiler:
 
 - **Core & Freestanding:** `std.cmp`, `std.mem`, `std.ptr`, `std.bits`, `std.math`, `std.math.big`, `std.num`, `std.complex`, `std.numeric`, `std.ascii`, `std.utf8`, `std.utf16`, `std.parse`, `std.alloc`, `std.hash`, `std.functional`, `std.rand`
 - **Collections, Iteration & Algorithms:** `std.collections` (`Map`, `Set`, `IndexedMap`, `IndexedSet`, `Deque`, `BinaryHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `LruCache`, `Pool`/`Handle`), `std.iter`, `std.algorithm.{iter, search, sort, mutate, sets, cmp}`
@@ -164,7 +164,7 @@ All 87 modules under `std.*` are bundled and auto-discovered by the compiler:
 
 - [compiler/src/](compiler/src/) — Self-hosted compiler and developer tooling (16 modules: `common`, `token`, `lexer`, `ast`, `parser`, `module`, `types`, `sema`, `borrow`, `ir`, `codegen_c`, `test_runner`, `fmt_tool`, `doc_tool`, `lsp_tool`, `main`)
 - [runtime/](runtime/) — Minimal C11 runtime header ([lumen_rt.h](runtime/lumen_rt.h)) and swappable concurrency shims ([lumen_conc_os.h](runtime/lumen_conc_os.h) for pthreads, [lumen_conc_det.h](runtime/lumen_conc_det.h) for `--deterministic`)
-- [std/](std/) — Bundled standard library (87 modules under `std.*`)
+- [std/](std/) — Bundled standard library (91 modules under `std.*`)
 - [bootstrap/lumen_stage1.c](bootstrap/lumen_stage1.c) — Verified fixed-point C11 bootstrap seed
 - [tests/](tests/) — Language conformance (`pass/`, `fail/`, `trap/`), native unit tests (`unit/`), deterministic deadlock tests (`det/`), and tooling tests (`tooling/`)
 - [examples/](examples/) — Progressive code examples for learning Lumen and exercising the compiler (`./examples/run_examples.sh`)

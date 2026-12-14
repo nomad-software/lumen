@@ -1,0 +1,7 @@
+// EXPECT_ERROR: conflicts with concrete type alias
+type Ints = List!(i32);
+
+func main() -> i32 {
+    let _ = Ints.new!(str)();
+    return 0;
+}

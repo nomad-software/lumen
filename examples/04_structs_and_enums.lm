@@ -46,7 +46,7 @@ func describe(self: in Shape) -> str {
 }
 
 // Returning `Option!(T)` avoids null pointers.
-func findIndex(xs: in[i32], target: i32) -> Option!(usize) {
+func findIndex(xs: in [i32], target: i32) -> Option!(usize) {
     for i in 0usize..xs.len() {
         if xs[i] == target {
             return Some(i);

@@ -2,7 +2,7 @@
 // bounds/overflow checks, closures, structured concurrency, and compile-time-checked fmt.
 
 import common.{
-    Span, StrId, StrPool, SourceMgr, SliceRange,
+    Span, StrId, StrPool, SourceMgr,
     intern, strIs, strClone, strPushTo
 };
 import token.{
@@ -57,6 +57,7 @@ struct DropVar {
     c_var: StrId,
     moved_var: StrId, // -1 if Copy or borrowed
     is_ptr: bool,
+    is_const_ptr: bool,
 }
 
 struct DropScopeMeta {
@@ -77,6 +78,7 @@ struct Codegen {
 
     cur_fn: i32,
     cur_ret_ty: TypeId,
+    in_spawn_fn: bool,
 
     in_each_cb: bool,
     each_ret_flag: StrId,
@@ -484,9 +486,9 @@ func cgFindVarIdx(cg: in Codegen, sym: SymId) -> i32 {
     return -1;
 }
 
-func cgBindVar(cg: inout Codegen, sym: SymId, ty: TypeId, c_var: StrId, moved_var: StrId, is_ptr: bool) {
+func cgBindVar(cg: inout Codegen, sym: SymId, ty: TypeId, c_var: StrId, moved_var: StrId, is_ptr: bool, is_const_ptr: bool) {
     cg.drop_vars.push(DropVar {
-        sym: sym, ty: ty, c_var: c_var, moved_var: moved_var, is_ptr: is_ptr,
+        sym: sym, ty: ty, c_var: c_var, moved_var: moved_var, is_ptr: is_ptr, is_const_ptr: is_const_ptr,
     });
 }
 
@@ -1011,7 +1013,7 @@ func trackOwnedTempForTry(cg: inout Codegen, tc: inout TypeCtx, ast: in AstStore
     emitIndent(cg);
     let line = fmt.sprintf("%s %s = %s; bool %s = false; (void)%s;\n", cts, tmp, val, mv, mv);
     emitStr(cg, line);
-    cgBindVar(cg, -1, ty, tmp_id, mv_id, false);
+    cgBindVar(cg, -1, ty, tmp_id, mv_id, false, false);
     out_mvars.push(mv_id);
     return tmp;
 }
@@ -1056,7 +1058,7 @@ func emitPatternBind(cg: inout Codegen, prog: in IrProgram, tc: inout TypeCtx, a
                 let line = fmt.sprintf("%s *%s = %s; (void)%s;\n", cts, vn, val_expr, vn);
                 emitStr(cg, line);
             }
-            cgBindVar(cg, vs, ty, vn_id, -1, true);
+            cgBindVar(cg, vs, ty, vn_id, -1, true, vsi.param_mode == MODE_IN);
         } else {
             if val_is_ptr {
                 let line = fmt.sprintf("%s %s = *(%s); (void)%s;\n", cts, vn, val_expr, vn);
@@ -1073,7 +1075,7 @@ func emitPatternBind(cg: inout Codegen, prog: in IrProgram, tc: inout TypeCtx, a
                 let ml = fmt.sprintf("bool %s = false; (void)%s;\n", mn, mn);
                 emitStr(cg, ml);
             }
-            cgBindVar(cg, vs, ty, vn_id, mn_id, false);
+            cgBindVar(cg, vs, ty, vn_id, mn_id, false, false);
         }
         return;
     }
@@ -1340,7 +1342,7 @@ func emitLvalueAddr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: in
     let line = fmt.sprintf("%s %s = %s;\n", cts, tmp, v);
     emitStr(cg, line);
     if typeHasDrop(tc, tid) {
-        cgBindVar(cg, -1, tid, tmp_id, -1, false);
+        cgBindVar(cg, -1, tid, tmp_id, -1, false, false);
     }
     return fmt.sprintf("(&%s)", tmp);
 }
@@ -1838,9 +1840,16 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         }
         if strIs(pool, bn, "String.fromIn") {
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
-            let a = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
+            var a = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            var try_mvars = List.new!(StrId)();
+            if exprContainsTry(ast, a1) {
+                let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+                a = trackOwnedTempForTry(cg, tc, ast, pool, a, t_alloc, try_mvars);
+            }
             let t_str = tc.ty_str;
-            let sv = emitArgForParam(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)], t_str, MODE_IN, false);
+            let sv = emitArgForParam(cg, prog, s, tc, ast, sm, pool, a1, t_str, MODE_IN, false);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l = fmt.sprintf("lm_string %s = lm_string_from_in(%s, %s);\n", res, a, sv); emitStr(cg, l); return res;
         }
         if strIs(pool, bn, "String.fromUtf8") {
@@ -1898,7 +1907,9 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             let rt0 = tc.ints[cast!(usize)(e.inferred_targs.start)];
             let ct = irSubstInFn(prog, tc, cg.cur_fn, rt0);
             let cts = cTypeStr(tc, ast, pool, ct);
-            let p = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+            let p_ty = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
+            let p_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+            let p = snapshotIfCopyPlace(cg, tc, ast, pool, a0, p_raw, p_ty);
             let v = emitExpr(cg, prog, s, tc, ast, sm, pool, a1);
             markMovedIfVar(cg, tc, ast, pool, a1);
             let vt = strClone(pool, nextTmp(cg, pool));
@@ -1909,9 +1920,16 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             let rt0 = tc.ints[cast!(usize)(e.inferred_targs.start)];
             let ct = irSubstInFn(prog, tc, cg.cur_fn, rt0);
             let cts = cTypeStr(tc, ast, pool, ct);
-            let src_p = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)]);
-            let dst_p = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)]);
-            let cnt = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 2)]);
+            let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
+            let a2 = ast.ints[cast!(usize)(e.list1.start + 2)];
+            let t0 = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
+            let t1 = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a1)].resolved_ty);
+            let src_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+            let src_p = snapshotIfCopyPlace(cg, tc, ast, pool, a0, src_raw, t0);
+            let dst_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a1);
+            let dst_p = snapshotIfCopyPlace(cg, tc, ast, pool, a1, dst_raw, t1);
+            let cnt = emitExpr(cg, prog, s, tc, ast, sm, pool, a2);
             var cfn = "lm_memmove";
             if strIs(pool, bn, "__ptrCopyNonOverlapping") { cfn = "lm_memcpy"; }
             emitIndent(cg); let l = fmt.sprintf("%s(%s, %s, (size_t)(%s) * sizeof(%s));\n", cfn, dst_p, src_p, cnt, cts); emitStr(cg, l);
@@ -1935,8 +1953,12 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             emitIndent(cg); let l = fmt.sprintf("%s %s = (%s)((%s)->ptr);\n", rts, res, rts, addr); emitStr(cg, l); return res;
         }
         if strIs(pool, bn, "__strFromRaw") {
-            let p = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)]);
-            let n = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)]);
+            let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
+            let t0 = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
+            let p_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+            let p = snapshotIfCopyPlace(cg, tc, ast, pool, a0, p_raw, t0);
+            let n = emitExpr(cg, prog, s, tc, ast, sm, pool, a1);
             emitIndent(cg); let l = fmt.sprintf("lm_str %s = { (%s), (size_t)(%s) };\n", res, p, n); emitStr(cg, l); return res;
         }
         if strIs(pool, bn, "__f64ToBits") {
@@ -1981,8 +2003,14 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         } else if strIs(pool, bn, "Alloc.newIn") {
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
             let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
-            let a = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            var a = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            var try_mvars = List.new!(StrId)();
+            if exprContainsTry(ast, a1) {
+                let t_alloc = tc.syms[cast!(usize)(s.sym_allocator)].ty;
+                a = trackOwnedTempForTry(cg, tc, ast, pool, a, t_alloc, try_mvars);
+            }
             let v = emitExpr(cg, prog, s, tc, ast, sm, pool, a1); markMovedIfVar(cg, tc, ast, pool, a1);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l = fmt.sprintf("%s %s = %s_new_in(%s, %s);\n", rts, res, rts, a, v); emitStr(cg, l);
         } else if strIs(pool, bn, "Rc.new") {
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
@@ -2170,14 +2198,21 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
                 emitIndent(cg); let l = fmt.sprintf("%s %s = %s_swap_remove(%s, %s, %s, %d);\n", rts, res, tn, a, iv, flit, e.span.line); emitStr(cg, l); return res;
             }
             if strIs(pool, bn, "List.replace") {
-                let iv = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)]);
+                let a0 = ast.ints[cast!(usize)(e.list1.start)];
                 let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
+                let t0 = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
+                let iv_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+                let iv = snapshotIfCopyPlace(cg, tc, ast, pool, a0, iv_raw, t0);
                 let v = emitExpr(cg, prog, s, tc, ast, sm, pool, a1); markMovedIfVar(cg, tc, ast, pool, a1);
                 emitIndent(cg); let l = fmt.sprintf("%s %s = %s_replace(%s, %s, %s, %s, %d);\n", rts, res, tn, a, iv, v, flit, e.span.line); emitStr(cg, l); return res;
             }
             if strIs(pool, bn, "List.swap") {
-                let iv = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)]);
-                let jv = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)]);
+                let a0 = ast.ints[cast!(usize)(e.list1.start)];
+                let a1 = ast.ints[cast!(usize)(e.list1.start + 1)];
+                let t0 = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
+                let iv_raw = emitExpr(cg, prog, s, tc, ast, sm, pool, a0);
+                let iv = snapshotIfCopyPlace(cg, tc, ast, pool, a0, iv_raw, t0);
+                let jv = emitExpr(cg, prog, s, tc, ast, sm, pool, a1);
                 emitIndent(cg); let l = fmt.sprintf("%s_swap(%s, %s, %s, %s, %d);\n", tn, a, iv, jv, flit, e.span.line); emitStr(cg, l); return String.from("lm_zst_val()");
             }
             if strIs(pool, bn, "List.truncate") {
@@ -2274,10 +2309,10 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             }
             if strIs(pool, bn, "Atomic.compareExchange") {
                 let ex = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)]);
-                let ds = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)]);
                 let ev = strClone(pool, nextTmp(cg, pool));
-                emitIndent(cg); emitStr(cg, "lm_det_yield();\n");
                 emitIndent(cg); let l1 = fmt.sprintf("%s %s = %s;\n", ets, ev, ex); emitStr(cg, l1);
+                let ds = emitExpr(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start + 1)]);
+                emitIndent(cg); emitStr(cg, "lm_det_yield();\n");
                 emitIndent(cg); let l2 = fmt.sprintf("bool %s = atomic_compare_exchange_strong(&((%s *)(%s))->val, &%s, %s);\n", res, atn, a, ev, ds); emitStr(cg, l2);
                 return res;
             }
@@ -2351,12 +2386,23 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         if strIs(pool, bn, "Option.unwrapOr") {
             let el = tc.ints[cast!(usize)(rt.items.start)];
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
-            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let fv = strClone(pool, nextTmp(cg, pool));
             let fve = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l1 = fmt.sprintf("%s %s = %s;\n", rts, fv, fve); emitStr(cg, l1);
             emitIndent(cg); let l2 = fmt.sprintf("%s %s;\n", rts, res); emitStr(cg, l2);
             emitIndent(cg); let l3 = fmt.sprintf("if (%s.tag == 0) {\n", ov); emitStr(cg, l3);
@@ -2370,21 +2416,43 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         }
         if strIs(pool, bn, "Option.orPanic") {
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
+            let a0 = ast.ints[cast!(usize)(e.list1.start)];
             let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let t_str = tc.ty_str;
-            let msg = emitArgForParam(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)], t_str, MODE_IN, false);
+            let msg = emitArgForParam(cg, prog, s, tc, ast, sm, pool, a0, t_str, MODE_IN, false);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l1 = fmt.sprintf("if (%s.tag != 0) { lm_panic_at((%s).ptr, (%s).len, %s, %d); }\n", ov, msg, msg, flit, e.span.line); emitStr(cg, l1);
             emitIndent(cg); let l2 = fmt.sprintf("%s %s = %s.u.v0.f0;\n", rts, res, ov); emitStr(cg, l2);
             return res;
         }
         if strIs(pool, bn, "Option.map") {
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
-            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let cty = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
             let cti = tc.types[cast!(usize)(cty)];
             let p0 = tc.ints[cast!(usize)(cti.items.start)];
@@ -2393,6 +2461,7 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             var ps = List.new!(TypeId)(); ps.push(p0);
             let exp_cb = tyFunc(tc, ms, ps, cti.elem, true, MODE_INOUT);
             let cb = emitArgForParam(cg, prog, s, tc, ast, sm, pool, a0, exp_cb, MODE_INOUT, false);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             var arg_expr = fmt.sprintf("%s.u.v0.f0", ov);
             if paramIsByPtr(tc, p0, m0) { arg_expr = fmt.sprintf("&%s.u.v0.f0", ov); }
             let is_v = (tc.types[cast!(usize)(cti.elem)].kind == TY_VOID);
@@ -2423,12 +2492,23 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             let ok_t = tc.ints[cast!(usize)(rt.items.start)];
             let err_t = tc.ints[cast!(usize)(rt.items.start + 1)];
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
-            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let fv = strClone(pool, nextTmp(cg, pool));
             let fve = emitExpr(cg, prog, s, tc, ast, sm, pool, a0); markMovedIfVar(cg, tc, ast, pool, a0);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l1 = fmt.sprintf("%s %s = %s;\n", rts, fv, fve); emitStr(cg, l1);
             emitIndent(cg); let l2 = fmt.sprintf("%s %s = {0};\n", rts, res); emitStr(cg, l2);
             emitIndent(cg); let l3 = fmt.sprintf("if (%s.tag == 0) {\n    %s = %s.u.v0.f0;\n", ov, res, ov); emitStr(cg, l3);
@@ -2446,11 +2526,23 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         }
         if strIs(pool, bn, "Result.orPanic") {
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
+            let a0 = ast.ints[cast!(usize)(e.list1.start)];
             let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let t_str = tc.ty_str;
-            let msg = emitArgForParam(cg, prog, s, tc, ast, sm, pool, ast.ints[cast!(usize)(e.list1.start)], t_str, MODE_IN, false);
+            let msg = emitArgForParam(cg, prog, s, tc, ast, sm, pool, a0, t_str, MODE_IN, false);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             emitIndent(cg); let l1 = fmt.sprintf("if (%s.tag != 0) { lm_panic_at((%s).ptr, (%s).len, %s, %d); }\n", ov, msg, msg, flit, e.span.line); emitStr(cg, l1);
             emitIndent(cg); let l2 = fmt.sprintf("%s %s = %s.u.v0.f0;\n", rts, res, ov); emitStr(cg, l2);
             return res;
@@ -2458,10 +2550,20 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
         if strIs(pool, bn, "Result.map") || strIs(pool, bn, "Result.mapErr") {
             let is_map_ok = strIs(pool, bn, "Result.map");
             let rts_in = cTypeStr(tc, ast, pool, rt_id);
-            let ov = strClone(pool, nextTmp(cg, pool));
-            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
-            emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
             let a0 = ast.ints[cast!(usize)(e.list1.start)];
+            let rv = emitExpr(cg, prog, s, tc, ast, sm, pool, recv_id); markMovedIfVar(cg, tc, ast, pool, recv_id);
+            var try_mvars = List.new!(StrId)();
+            var ov = String.new();
+            if exprContainsTry(ast, a0) {
+                ov = trackOwnedTempForTry(cg, tc, ast, pool, rv, rt_id, try_mvars);
+                if try_mvars.len() == 0usize {
+                    ov = strClone(pool, nextTmp(cg, pool));
+                    emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+                }
+            } else {
+                ov = strClone(pool, nextTmp(cg, pool));
+                emitIndent(cg); let l0 = fmt.sprintf("%s %s = %s;\n", rts_in, ov, rv); emitStr(cg, l0);
+            }
             let cty = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(a0)].resolved_ty);
             let cti = tc.types[cast!(usize)(cty)];
             let p0 = tc.ints[cast!(usize)(cti.items.start)];
@@ -2470,6 +2572,7 @@ func emitCallExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inou
             var ps = List.new!(TypeId)(); ps.push(p0);
             let exp_cb = tyFunc(tc, ms, ps, cti.elem, true, MODE_INOUT);
             let cb = emitArgForParam(cg, prog, s, tc, ast, sm, pool, a0, exp_cb, MODE_INOUT, false);
+            releaseTrackedTryTemps(cg, pool, try_mvars);
             let is_v = (tc.types[cast!(usize)(cti.elem)].kind == TY_VOID);
             emitIndent(cg); let l1 = fmt.sprintf("%s %s = {0};\n", rts, res); emitStr(cg, l1);
             if is_map_ok {
@@ -2850,6 +2953,10 @@ func emitExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
     }
     if e.kind == EXPR_ARRAY_REPEAT {
         let v = emitExpr(cg, prog, s, tc, ast, sm, pool, e.a);
+        let at_id = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(e.a)].resolved_ty);
+        if tc.types[cast!(usize)(at_id)].kind == TY_NEVER {
+            return cZeroValExpr(tc, ast, pool, ty);
+        }
         if ti.arr_len == 0u64 {
             emitIndent(cg); let lv = fmt.sprintf("(void)(%s);\n", v); emitStr(cg, lv);
             return String.from("lm_zst_val()");
@@ -3024,8 +3131,9 @@ func emitExpr(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
             emitIndent(cg); let lu = fmt.sprintf("(void)%s;\n", ltmp); emitStr(cg, lu);
             return cZeroValExpr(tc, ast, pool, ty);
         }
+        let rts = cTypeStr(tc, ast, pool, rt_id);
         let rtmp = strClone(pool, nextTmp(cg, pool));
-        emitIndent(cg); let l2 = fmt.sprintf("%s %s = %s;\n", lts, rtmp, rv); emitStr(cg, l2);
+        emitIndent(cg); let l2 = fmt.sprintf("%s %s = %s;\n", rts, rtmp, rv); emitStr(cg, l2);
 
         let res = strClone(pool, nextTmp(cg, pool));
         let suf = intOpSuffix(tc, lt_id);
@@ -3405,6 +3513,9 @@ func emitStmt(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
             emitIndent(cg); emitStr(cg, "return false;\n");
         } else if has_rv {
             emitIndent(cg); let l = fmt.sprintf("return %s;\n", rv); emitStr(cg, l);
+        } else if cg.in_spawn_fn {
+            emitIndent(cg); emitStr(cg, "free(_env);\n");
+            emitIndent(cg); emitStr(cg, "return NULL;\n");
         } else {
             emitIndent(cg); emitStr(cg, "return;\n");
         }
@@ -3517,10 +3628,17 @@ func emitStmt(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
         let ets = cTypeStr(tc, ast, pool, el_ty);
 
         if st.flag {
+            let st_ty = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(it_e.a)].resolved_ty);
+            let en_ty = irSubstInFn(prog, tc, cg.cur_fn, ast.exprs[cast!(usize)(it_e.b)].resolved_ty);
             let sv = emitExpr(cg, prog, s, tc, ast, sm, pool, it_e.a);
+            if tc.types[cast!(usize)(st_ty)].kind == TY_NEVER { return; }
             let iv = strClone(pool, nextTmp(cg, pool));
             emitIndent(cg); let l1 = fmt.sprintf("%s %s = %s;\n", ets, iv, sv); emitStr(cg, l1);
             let ev = emitExpr(cg, prog, s, tc, ast, sm, pool, it_e.b);
+            if tc.types[cast!(usize)(en_ty)].kind == TY_NEVER {
+                emitIndent(cg); let lu = fmt.sprintf("(void)%s;\n", iv); emitStr(cg, lu);
+                return;
+            }
             let endv = strClone(pool, nextTmp(cg, pool));
             emitIndent(cg); let l2 = fmt.sprintf("%s %s = %s;\n", ets, endv, ev); emitStr(cg, l2);
             emitIndent(cg); let l3 = fmt.sprintf("for (; %s < %s; %s++) {\n", iv, endv, iv); emitStr(cg, l3);
@@ -3609,7 +3727,7 @@ func emitStmt(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
             for k in 0usize..env_vars.len() {
                 let ev = env_vars[k];
                 let evts = cVarTypeStr(tc, ast, pool, ev.sym, ev.ty);
-                if ev.is_ptr && ev.sym >= 0 && tc.syms[cast!(usize)(ev.sym)].param_mode == MODE_IN {
+                if ev.is_const_ptr {
                     let ef = fmt.sprintf("%s const *e%u; ", evts, k);
                     hdr_buf.pushStr(ef);
                 } else {
@@ -3661,7 +3779,7 @@ func emitStmt(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
                     let ms = fmt.sprintf("(*(_env->m%u))", k);
                     mref = intern(pool, ms);
                 }
-                cgBindVar(cg, ev.sym, ev.ty, intern(pool, ref_s), mref, true);
+                cgBindVar(cg, ev.sym, ev.ty, intern(pool, ref_s), mref, true, ev.is_const_ptr);
             }
             emitPatternBind(cg, prog, tc, ast, pool, st.a, "_elem", el_ty, paramIsByPtr(tc, el_ty, MODE_IN));
             let body = ast.stmts[cast!(usize)(st.c)];
@@ -3719,6 +3837,9 @@ func emitStmt(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc: inout Ty
                 emitIndent(cg); emitStr(cg, "return false;\n");
             } else if has_ret {
                 emitIndent(cg); let l5 = fmt.sprintf("return %s.ret_val;\n", env_v); emitStr(cg, l5);
+            } else if cg.in_spawn_fn {
+                emitIndent(cg); emitStr(cg, "free(_env);\n");
+                emitIndent(cg); emitStr(cg, "return NULL;\n");
             } else {
                 emitIndent(cg); emitStr(cg, "return;\n");
             }
@@ -3889,9 +4010,11 @@ func emitClosureDeclsAndBodies(cg: inout Codegen, prog: inout IrProgram, s: in S
                 emitStr(cg, le);
                 for k in 0..cl.cap_syms.count {
                     let cs = prog.ints[cast!(usize)(cl.cap_syms.start + k)];
+                    let cm = prog.ints[cast!(usize)(cl.cap_modes.start + k)];
                     let ct = prog.ints[cast!(usize)(cl.cap_types.start + k)];
                     let cn = fmt.sprintf("_env->c%d", k);
-                    cgBindVar(cg, cs, ct, intern(pool, cn), -1, true);
+                    let is_const_cap = (cm == MODE_IN) || (cs >= 0 && tc.syms[cast!(usize)(cs)].param_mode == MODE_IN && paramIsByPtr(tc, ct, MODE_IN));
+                    cgBindVar(cg, cs, ct, intern(pool, cn), -1, true, is_const_cap);
                 }
             } else {
                 emitIndent(cg); emitStr(cg, "(void)_raw_env;\n");
@@ -3911,7 +4034,7 @@ func emitClosureDeclsAndBodies(cg: inout Codegen, prog: inout IrProgram, s: in S
                 let mn = strClone(pool, mn_id);
                 emitIndent(cg); let lm = fmt.sprintf("bool %s = false; (void)%s;\n", mn, mn); emitStr(cg, lm);
             }
-            cgBindVar(cg, ps, pt, vn_id, mn_id, by_p);
+            cgBindVar(cg, ps, pt, vn_id, mn_id, by_p, by_p && pm == MODE_IN);
         }
 
         let blk = ast.stmts[cast!(usize)(cl_e.b)];
@@ -3958,6 +4081,7 @@ func emitSpawnDeclsAndBodies(cg: inout Codegen, prog: inout IrProgram, s: in Sem
         cg.use_cb_buf = false;
         cg.cur_fn = sp.parent_fn;
         cg.cur_ret_ty = tc.ty_void;
+        cg.in_spawn_fn = true;
         cg.indent = 1;
 
         let bh = fmt.sprintf("static void *%s(void *_raw) {\n", fn_name);
@@ -3979,9 +4103,9 @@ func emitSpawnDeclsAndBodies(cg: inout Codegen, prog: inout IrProgram, s: in Sem
                     let mn = strClone(pool, mn_id);
                     emitIndent(cg); let lm = fmt.sprintf("bool %s = false; (void)%s;\n", mn, mn); emitStr(cg, lm);
                 }
-                cgBindVar(cg, cs, ct, cvar_id, mn_id, false);
+                cgBindVar(cg, cs, ct, cvar_id, mn_id, false, false);
             } else {
-                cgBindVar(cg, cs, ct, cvar_id, -1, true);
+                cgBindVar(cg, cs, ct, cvar_id, -1, true, cm == MODE_IN);
             }
         }
         let sp_st = ast.stmts[cast!(usize)(sp.ast_stmt)];
@@ -3993,6 +4117,7 @@ func emitSpawnDeclsAndBodies(cg: inout Codegen, prog: inout IrProgram, s: in Sem
         emitIndent(cg); emitStr(cg, "free(_env);\n");
         emitIndent(cg); emitStr(cg, "return NULL;\n");
         cg.bodies_buf.pushStr("}\n\n");
+        cg.in_spawn_fn = false;
     }
 }
 
@@ -4045,7 +4170,7 @@ func emitAllFuncBodies(cg: inout Codegen, prog: inout IrProgram, s: in Sema, tc:
                 let mn = strClone(pool, mn_id);
                 emitIndent(cg); let lm = fmt.sprintf("bool %s = false; (void)%s;\n", mn, mn); emitStr(cg, lm);
             }
-            cgBindVar(cg, ps, pt, vn_id, mn_id, by_p);
+            cgBindVar(cg, ps, pt, vn_id, mn_id, by_p, by_p && pm == MODE_IN);
         }
 
         let blk = ast.stmts[cast!(usize)(d.b)];
@@ -4074,6 +4199,7 @@ pub func codegenEmitC11(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         use_cb_buf: false,
         cur_fn: -1,
         cur_ret_ty: tc.ty_void,
+        in_spawn_fn: false,
         in_each_cb: false,
         each_ret_flag: -1,
         each_ret_val: -1,

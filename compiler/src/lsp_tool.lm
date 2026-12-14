@@ -2,31 +2,31 @@
 // Reuses lexer, parser, module loader, sema, borrow checker, fmt_tool, and doc_tool directly.
 
 import common.{
-    Span, StrId, StrPool, SourceMgr, DiagList, Diag, SliceRange,
-    strPoolNew, srcMgrNew, srcMgrAddMemory, diagListNew, strEq, strClone, strPushTo, spanZero, emptyRange
+    Span, StrPool, SourceMgr, DiagList, SliceRange,
+    strPoolNew, srcMgrNew, srcMgrAddMemory, diagListNew, strEq, strClone, strPushTo, emptyRange
 };
 import ast.{
-    AstStore, AstMod, Decl, Expr, Pat, FieldDecl, VariantDecl, FnSig, Param, TypeExpr, ImportDecl,
+    AstStore, Expr, FieldDecl, TypeExpr,
     astStoreNew,
-    MODE_COPY, MODE_IN, MODE_INOUT, MODE_OWN,
+    MODE_IN, MODE_INOUT, MODE_OWN,
     PAT_IDENT, PAT_VARIANT, PAT_STRUCT,
     EXPR_IDENT, EXPR_SELF, EXPR_FIELD, EXPR_CALL, EXPR_STRUCT_LIT, EXPR_GENERIC_INST,
-    CALL_UFCS, CALL_NORMAL, CALL_FMT_BUILTIN,
+    CALL_UFCS, CALL_FMT_BUILTIN,
     DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN,
     TYEXPR_PATH
 };
-import module.{ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphApplyMappings, modGraphFind};
+import module.{ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphApplyMappings};
 import types.{
-    TypeId, SymId, TypeCtx, SymInfo, tyCtxNew, typeToStr, typeEq,
+    TypeId, SymId, TypeCtx, tyCtxNew, typeToStr, typeEq,
     TY_ERROR, TY_CHAR, TY_STR, TY_CSTR, TY_ARRAY, TY_SLICE, TY_PTR, TY_STRUCT, TY_ENUM, TY_PARAM, TY_IFACE,
     BTY_OPTION, BTY_RESULT, BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA,
     BTY_ATOMIC, BTY_MUTEX, BTY_SENDER, BTY_RECEIVER,
     SYM_FUNC, SYM_EXTERN_FUNC, SYM_STRUCT, SYM_ENUM, SYM_INTERFACE, SYM_TYPE_ALIAS, SYM_CONST, SYM_VAR, SYM_PARAM
 };
-import sema.{Sema, ModScopeEntry, Conformance, semaNew, semaCheck};
+import sema.{Sema, semaNew, semaCheck};
 import borrow.{borrowCheck};
 import fmt_tool.{formatSource};
-import doc_tool.{extractDocForLine, formatDeclHeader, formatFnSig, formatTypeExpr};
+import doc_tool.{extractDocForLine, formatDeclHeader, formatTypeExpr};
 import std.io;
 import std.io.{read, write, flush};
 import std.os;
@@ -36,7 +36,6 @@ import std.path;
 import std.parse;
 import std.strings;
 import std.time;
-import std.net.url;
 import std.json;
 import std.json.{
     JsonDoc, root, setRoot,
@@ -53,13 +52,46 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
     return String.fromUtf8(bs[lo..hi]).orPanic("lsp slice");
 }
 
+func decHexDigit(b: u8) -> Option!(u8) {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8); }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8); }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8); }
+    return None;
+}
+
+func percentDecodeBytes(bs: in [u8], fallback: in str) -> String {
+    var out = List.withCap!(u8)(bs.len());
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == 37u8 && i + 2usize < bs.len() {
+            match decHexDigit(bs[i + 1usize]) {
+                Some(hi) => {
+                    match decHexDigit(bs[i + 2usize]) {
+                        Some(lo) => {
+                            out.push((hi << 4u8) | lo);
+                            i += 3usize;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        out.push(b);
+        i += 1usize;
+    }
+    match String.fromUtf8(out) {
+        Ok(decoded) => { return decoded; }
+        Err(_) => { return String.from(fallback); }
+    }
+}
+
 func uriToPath(uri: in str) -> String {
     if strings.startsWith(uri, "file://") {
         let rest = sliceStr(uri.bytes(), 7usize, uri.len());
-        match url.decodeQuery(rest) {
-            Ok(p) => { return p; }
-            Err(_) => { return rest; }
-        }
+        return percentDecodeBytes(rest.bytes(), rest);
     }
     return String.from(uri);
 }
@@ -112,7 +144,11 @@ func readLspMessage(st: inout io.Stdin) -> Option!(String) {
                         if has_len { break; }
                         continue;
                     }
-                    let hstr = String.fromUtf8(line).orPanic("lsp hdr");
+                    var hstr = String.new();
+                    match String.fromUtf8(line) {
+                        Ok(s) => { hstr = s; }
+                        Err(_) => { line.clear(); continue; }
+                    }
                     line.clear();
                     var hk = String.new();
                     var hv = String.new();
@@ -168,7 +204,6 @@ struct OpenDoc {
     uri: String,
     file_path: String,
     content: String,
-    last_good_content: String,
 }
 
 struct LspState {
@@ -209,68 +244,18 @@ func findDoc(st: in LspState, uri: in str) -> Option!(usize) {
 
 func upsertDoc(st: inout LspState, uri: in str, content: in str) {
     let fp = uriToPath(uri);
-    var prev_good = String.new();
+    let entry = OpenDoc {
+        uri: String.from(uri),
+        file_path: fp,
+        content: String.from(content),
+    };
     match findDoc(st, uri) {
         Some(idx) => {
-            st.docs.withRef(idx, func(d: in OpenDoc) {
-                prev_good = String.from(d.last_good_content);
-            });
-            let entry = OpenDoc {
-                uri: String.from(uri),
-                file_path: fp,
-                content: String.from(content),
-                last_good_content: prev_good,
-            };
             let _ = st.docs.replace(idx, entry);
         }
         None => {
-            let entry = OpenDoc {
-                uri: String.from(uri),
-                file_path: fp,
-                content: String.from(content),
-                last_good_content: String.from(content),
-            };
             st.docs.push(entry);
         }
-    }
-}
-
-func saveLastGoodContent(st: inout LspState, uri: in str, content: in str) {
-    match findDoc(st, uri) {
-        Some(idx) => {
-            var fp = String.new();
-            var cur = String.new();
-            st.docs.withRef(idx, func(d: in OpenDoc) {
-                fp = String.from(d.file_path);
-                cur = String.from(d.content);
-            });
-            let entry = OpenDoc {
-                uri: String.from(uri),
-                file_path: fp,
-                content: cur,
-                last_good_content: String.from(content),
-            };
-            let _ = st.docs.replace(idx, entry);
-        }
-        None => {}
-    }
-}
-
-func getLastGoodContent(st: in LspState, uri: in str) -> Option!((String, String)) {
-    match findDoc(st, uri) {
-        Some(idx) => {
-            var fp = String.new();
-            var good = String.new();
-            st.docs.withRef(idx, func(d: in OpenDoc) {
-                fp = String.from(d.file_path);
-                good = String.from(d.last_good_content);
-            });
-            if good.len() > 0usize {
-                return Some((fp, good));
-            }
-            return None;
-        }
-        None => { return None; }
     }
 }
 
@@ -370,13 +355,6 @@ func refreshCacheAndPublish(st: inout LspState, so: inout io.Stdout, uri: in str
                 publishDiagnostics(so, uri, an);
             }
             if an.loaded && an.mg.root_mod >= 0 {
-                match getDocContent(st, uri) {
-                    Some(pr) => {
-                        let (_, txt) = pr;
-                        saveLastGoodContent(st, uri, txt);
-                    }
-                    None => {}
-                }
                 st.cache = an;
                 st.cache_uri = String.from(uri);
                 st.has_cache = true;
@@ -1878,7 +1856,6 @@ func pushKeywordsAndBuiltins(doc: inout JsonDoc, items: usize, seen: inout List!
     pushCompItem(doc, items, seen, prefix, "Receiver", 22i64, "struct Receiver!(T)", "Channel receiver.");
     pushCompItem(doc, items, seen, prefix, "Send", 8i64, "interface Send", "Safe to transfer across threads.");
     pushCompItem(doc, items, seen, prefix, "Iterable", 8i64, "interface Iterable!(T)", "Iterable collection interface.");
-    pushCompItem(doc, items, seen, prefix, "Format", 8i64, "interface Format", "Custom formatting interface.");
     pushCompItem(doc, items, seen, prefix, "panic", 3i64, "func panic(msg: in str) -> never", "Abort execution with message.");
     pushCompItem(doc, items, seen, prefix, "cast", 3i64, "cast!(T)(expr)", "Explicit primitive type conversion.");
     pushCompItem(doc, items, seen, prefix, "dispose", 3i64, "func dispose(val: own T)", "Explicitly drop a value.");
@@ -1910,7 +1887,6 @@ func pushKeywordsAndBuiltins(doc: inout JsonDoc, items: usize, seen: inout List!
     pushCompItem(doc, items, seen, prefix, "in", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "inout", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "own", 14i64, "keyword", "");
-    pushCompItem(doc, items, seen, prefix, "copy", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "struct", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "enum", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "interface", 14i64, "keyword", "");
@@ -1920,6 +1896,7 @@ func pushKeywordsAndBuiltins(doc: inout JsonDoc, items: usize, seen: inout List!
     pushCompItem(doc, items, seen, prefix, "pub", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "import", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "extern", 14i64, "keyword", "");
+    pushCompItem(doc, items, seen, prefix, "export", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "return", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "if", 14i64, "keyword", "");
     pushCompItem(doc, items, seen, prefix, "else", 14i64, "keyword", "");
@@ -3031,52 +3008,6 @@ func buildLocationsFromSpans(doc: inout JsonDoc, an: in Analysis, spans: in List
     return arr;
 }
 
-func buildRenameEdit(doc: inout JsonDoc, an: in Analysis, target_sym: SymId, new_name: in str) -> usize {
-    if target_sym < 0 || cast!(usize)(target_sym) >= an.tc.syms.len() || new_name.len() == 0usize {
-        return doc.addNull();
-    }
-    let tsi = an.tc.syms[cast!(usize)(target_sym)];
-    if tsi.is_builtin { return doc.addNull(); }
-    let spans = collectSymRefs(an, target_sym, true);
-    if spans.len() == 0usize { return doc.addNull(); }
-
-    let ws_edit = doc.addObject();
-    let changes = doc.addObject();
-
-    // Collect distinct file_ids
-    var fids = List.new!(i32)();
-    for i in 0usize..spans.len() {
-        let fid = spans[i].file_id;
-        var has = false;
-        for j in 0usize..fids.len() {
-            if fids[j] == fid { has = true; break; }
-        }
-        if !has { fids.push(fid); }
-    }
-
-    for fi in 0usize..fids.len() {
-        let fid = fids[fi];
-        let fp = getFilePath(an.sm, fid);
-        if fp.len() == 0usize { continue; }
-        let furi = pathToUri(fp);
-        let edits_arr = doc.addArray();
-        for si in 0usize..spans.len() {
-            let sp = spans[si];
-            if sp.file_id != fid { continue; }
-            let ed = doc.addObject();
-            let rg = addSpanRange(doc, sp);
-            let nt = doc.addStr(new_name);
-            doc.objectSet(ed, "range", rg);
-            doc.objectSet(ed, "newText", nt);
-            doc.arrayPush(edits_arr, ed);
-        }
-        doc.objectSet(changes, furi, edits_arr);
-    }
-
-    doc.objectSet(ws_edit, "changes", changes);
-    return ws_edit;
-}
-
 func buildImplementations(doc: inout JsonDoc, an: in Analysis, target_sym: SymId) -> usize {
     var spans = List.new!(Span)();
     if target_sym >= 0 && cast!(usize)(target_sym) < an.tc.syms.len() {
@@ -3597,12 +3528,24 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                                     let (l1, c1) = pos;
                                     let new_name = req.getStrField(p, "newName").unwrapOr(String.new());
                                     if new_name.len() > 0usize && ensureCacheForUri(st, uri, false) {
-                                        let sym = resolveSymAt(st.cache, l1, c1);
-                                        if sym >= 0 && cast!(usize)(sym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(sym)].is_builtin {
-                                            let spans = collectSymRefs(st.cache, sym, true);
-                                            var rlocs = spansToRefLocs(st.cache, spans);
-                                            appendWorkspaceRefs(st, st.cache, sym, uri, rlocs);
-                                            res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
+                                        match resolveFieldAt(st.cache, l1, c1) {
+                                            Some(fpr) => {
+                                                let (fsym, fidx, fname) = fpr;
+                                                if fsym >= 0 && cast!(usize)(fsym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(fsym)].is_builtin {
+                                                    let fspans = collectFieldRefs(st.cache, fsym, fidx, fname, true);
+                                                    let rlocs = spansToRefLocs(st.cache, fspans);
+                                                    res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
+                                                }
+                                            }
+                                            None => {
+                                                let sym = resolveSymAt(st.cache, l1, c1);
+                                                if sym >= 0 && cast!(usize)(sym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(sym)].is_builtin {
+                                                    let spans = collectSymRefs(st.cache, sym, true);
+                                                    var rlocs = spansToRefLocs(st.cache, spans);
+                                                    appendWorkspaceRefs(st, st.cache, sym, uri, rlocs);
+                                                    res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
+                                                }
+                                            }
                                         }
                                     }
                                 }

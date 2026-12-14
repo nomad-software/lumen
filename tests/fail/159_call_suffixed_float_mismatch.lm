@@ -1,0 +1,9 @@
+// EXPECT_ERROR: argument type mismatch
+func takesF64(x: f64) -> f64 {
+    return x;
+}
+
+func main() -> i32 {
+    let _ = takesF64(1.5f32);
+    return 0;
+}

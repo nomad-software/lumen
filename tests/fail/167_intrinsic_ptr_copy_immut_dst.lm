@@ -1,0 +1,9 @@
+// EXPECT_ERROR: __ptrCopy destination must be a '*inout T' pointer
+func main() -> i32 {
+    let a: i32 = 1;
+    let b: i32 = 2;
+    let p0: *const i32 = unsafe(__addrOf!(i32)(a));
+    let p1: *const i32 = unsafe(__addrOf!(i32)(b));
+    unsafe(__ptrCopy(p0, p1, 1usize));
+    return 0;
+}

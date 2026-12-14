@@ -1,0 +1,11 @@
+// EXPECT_ERROR: struct field type mismatch
+struct Boxed!(T) {
+    inner: T,
+}
+
+type IntBox = Boxed!(i64);
+
+func main() -> i32 {
+    let _ = IntBox { inner: "wrong" };
+    return 0;
+}

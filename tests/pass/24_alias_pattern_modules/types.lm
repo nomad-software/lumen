@@ -1,0 +1,9 @@
+pub enum Status {
+    Code(i32),
+    Idle,
+}
+
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}

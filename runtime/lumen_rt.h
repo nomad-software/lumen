@@ -82,12 +82,6 @@ static inline void lm_memmove(void *dst, const void *src, size_t n) {
     }
 }
 
-static inline void lm_memset(void *dst, int c, size_t n) {
-    if (n > 0) {
-        memset(dst, c, n);
-    }
-}
-
 static inline void lm_bounds_check(size_t idx, size_t len, const char *file, int line) {
     if (LM_UNLIKELY(idx >= len)) {
         lm_trap_at("index out of bounds", file, line);
@@ -823,28 +817,31 @@ static inline void lm_string_push_str(lm_string *s, lm_str add) {
     s->len += add.len;
 }
 
-static inline void lm_string_push_char(lm_string *s, uint32_t cp) {
-    uint8_t buf[4];
-    size_t n = 0;
+static inline size_t lm_utf8_encode_cp(uint32_t cp, uint8_t buf[4]) {
     if (cp <= 0x7Fu) {
         buf[0] = (uint8_t)cp;
-        n = 1;
+        return 1;
     } else if (cp <= 0x7FFu) {
         buf[0] = (uint8_t)(0xC0u | (cp >> 6));
         buf[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        n = 2;
+        return 2;
     } else if (cp <= 0xFFFFu) {
         buf[0] = (uint8_t)(0xE0u | (cp >> 12));
         buf[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
         buf[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        n = 3;
+        return 3;
     } else {
         buf[0] = (uint8_t)(0xF0u | (cp >> 18));
         buf[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
         buf[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
         buf[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        n = 4;
+        return 4;
     }
+}
+
+static inline void lm_string_push_char(lm_string *s, uint32_t cp) {
+    uint8_t buf[4];
+    size_t n = lm_utf8_encode_cp(cp, buf);
     lm_string_reserve(s, n);
     lm_memcpy(s->ptr + s->len, buf, n);
     s->len += n;
@@ -989,7 +986,11 @@ static inline lm_str lm_fmt_hex_buf(uint64_t v, bool upper, char buf[32]) {
 
 static inline lm_str lm_fmt_f64_buf(double v, char buf[64]) {
     int n = snprintf(buf, 64, "%g", v);
-    return lm_str_lit(buf, n > 0 ? (size_t)n : 0);
+    size_t len = 0;
+    if (n > 0) {
+        len = (size_t)n >= 64 ? 63 : (size_t)n;
+    }
+    return lm_str_lit(buf, len);
 }
 
 static inline lm_str lm_fmt_bool_str(bool v) {
@@ -997,25 +998,7 @@ static inline lm_str lm_fmt_bool_str(bool v) {
 }
 
 static inline lm_str lm_fmt_char_buf(uint32_t cp, char buf[4]) {
-    size_t n = 0;
-    if (cp <= 0x7Fu) {
-        buf[0] = (char)cp; n = 1;
-    } else if (cp <= 0x7FFu) {
-        buf[0] = (char)(0xC0u | (cp >> 6));
-        buf[1] = (char)(0x80u | (cp & 0x3Fu));
-        n = 2;
-    } else if (cp <= 0xFFFFu) {
-        buf[0] = (char)(0xE0u | (cp >> 12));
-        buf[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        buf[2] = (char)(0x80u | (cp & 0x3Fu));
-        n = 3;
-    } else {
-        buf[0] = (char)(0xF0u | (cp >> 18));
-        buf[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-        buf[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        buf[3] = (char)(0x80u | (cp & 0x3Fu));
-        n = 4;
-    }
+    size_t n = lm_utf8_encode_cp(cp, (uint8_t *)buf);
     return lm_str_lit(buf, n);
 }
 
@@ -1254,7 +1237,6 @@ typedef struct {
     lm_alloc_ctrl base;
     pthread_mutex_t mu;
     lm_fl_node *free_list;
-    size_t block_cap;
 } lm_freelist_ctrl;
 
 static void *lm_freelist_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
@@ -1317,13 +1299,13 @@ static const lm_alloc_vtable lm_freelist_vtable = {
 };
 
 lm_allocator lm_alloc_freelist_new(size_t initial_cap) {
+    (void)initial_cap;
     lm_freelist_ctrl *fc = (lm_freelist_ctrl *)malloc(sizeof(lm_freelist_ctrl));
     if (!fc) lm_trap_at("out of memory", __FILE__, __LINE__);
     fc->base.vt = &lm_freelist_vtable;
     atomic_init(&fc->base.refcount, 1);
     pthread_mutex_init(&fc->mu, NULL);
     fc->free_list = NULL;
-    fc->block_cap = initial_cap;
     lm_allocator a;
     a.ctrl = &fc->base;
     return a;
@@ -1672,12 +1654,23 @@ int32_t lm_rt_fs_readdir_nul(lm_slice_const_u8 path, lm_string *out) {
     if (!d) return -1;
     lm_string_clear(out);
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    int read_err = 0;
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) {
+            read_err = errno;
+            break;
+        }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         lm_string_push_str(out, lm_str_lit(ent->d_name, strlen(ent->d_name)));
         lm_string_push_char(out, 0);
     }
     closedir(d);
+    if (read_err != 0) {
+        errno = read_err;
+        return -1;
+    }
     return 0;
 }
 
@@ -1775,14 +1768,14 @@ int32_t lm_rt_getrandom(lm_slice_mut_u8 dst) {
 
 /* --- Time --- */
 uint64_t lm_rt_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 int64_t lm_rt_realtime_secs(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec;
 }
 
@@ -1867,7 +1860,7 @@ int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, 
                 char *k = ebuf + pos;
                 size_t kl = strlen(k);
                 pos += kl + 1;
-                if (pos > env_nul.len) break;
+                if (pos >= env_nul.len) break;
                 char *v = ebuf + pos;
                 size_t vl = strlen(v);
                 pos += vl + 1;
@@ -1886,7 +1879,10 @@ int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, 
 
 int32_t lm_rt_proc_wait(int64_t pid, int32_t *out_code, int32_t *out_sig) {
     int st = 0;
-    pid_t r = waitpid((pid_t)pid, &st, 0);
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
     if (r < 0) return -1;
     if (WIFEXITED(st)) { *out_code = WEXITSTATUS(st); *out_sig = 0; }
     else if (WIFSIGNALED(st)) { *out_code = 128 + WTERMSIG(st); *out_sig = WTERMSIG(st); }
@@ -1913,6 +1909,7 @@ int32_t lm_rt_proc_kill(int64_t pid, int32_t sig) {
 static atomic_int lm_sig_write_fds[64];
 
 static void lm_sig_handler(int sig) {
+    int saved_errno = errno;
     if (sig > 0 && sig < 64) {
         int fd = atomic_load_explicit(&lm_sig_write_fds[sig], memory_order_relaxed);
         if (fd > 0) {
@@ -1921,6 +1918,7 @@ static void lm_sig_handler(int sig) {
             (void)_r;
         }
     }
+    errno = saved_errno;
 }
 
 int32_t lm_rt_sig_listen(int32_t sig, int32_t *out_read_fd, int32_t *out_write_fd) {
@@ -2003,7 +2001,6 @@ bool lm_rt_parse_f64(lm_slice_const_u8 s, double *out) {
     if (s.len == 0) return false;
     char *p = lm_rt_cstr_dup(s);
     char *end = NULL;
-    errno = 0;
     double v = strtod(p, &end);
     bool ok = (end != p && *end == '\0');
     free(p);
@@ -2016,7 +2013,10 @@ void lm_rt_fmt_f64(double v, lm_string *out) {
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "%.17g", v);
     lm_string_clear(out);
-    if (n > 0) lm_string_push_str(out, lm_str_lit(buf, (size_t)n));
+    if (n > 0) {
+        size_t len = (size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n;
+        lm_string_push_str(out, lm_str_lit(buf, len));
+    }
 }
 
 /* --- Subprocess trap isolation helper for std.testing.expectTrap --- */
@@ -2040,7 +2040,11 @@ void lm_rt_exit_raw(int32_t code) {
 
 bool lm_rt_wait_trapped(int64_t pid) {
     int st = 0;
-    if (waitpid((pid_t)pid, &st, 0) < 0) return false;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return false;
     if (WIFSIGNALED(st)) return true;
     if (WIFEXITED(st) && WEXITSTATUS(st) != 0) return true;
     return false;
@@ -2055,8 +2059,8 @@ void lm_rt_zeroize(lm_slice_mut_u8 buf) {
 }
 
 uint64_t lm_rt_realtime_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
@@ -2105,16 +2109,19 @@ int32_t lm_rt_tcp_connect(lm_slice_const_u8 host, uint16_t port) {
     free(h);
     if (rc != 0 || !res) return -1;
     int fd = -1;
+    int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (s < 0) continue;
+        if (s < 0) { last_err = errno; continue; }
         if (connect(s, p->ai_addr, p->ai_addrlen) == 0) {
             fd = s;
             break;
         }
+        last_err = errno;
         close(s);
     }
     freeaddrinfo(res);
+    if (fd < 0 && last_err != 0) errno = last_err;
     return (int32_t)fd;
 }
 
@@ -2132,18 +2139,21 @@ int32_t lm_rt_tcp_bind(lm_slice_const_u8 host, uint16_t port) {
     free(h);
     if (rc != 0 || !res) return -1;
     int fd = -1;
+    int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (s < 0) continue;
+        if (s < 0) { last_err = errno; continue; }
         int opt = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         if (bind(s, p->ai_addr, p->ai_addrlen) == 0 && listen(s, 128) == 0) {
             fd = s;
             break;
         }
+        last_err = errno;
         close(s);
     }
     freeaddrinfo(res);
+    if (fd < 0 && last_err != 0) errno = last_err;
     return (int32_t)fd;
 }
 
@@ -2186,18 +2196,21 @@ int32_t lm_rt_udp_bind(lm_slice_const_u8 host, uint16_t port) {
     free(h);
     if (rc != 0 || !res) return -1;
     int fd = -1;
+    int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (s < 0) continue;
+        if (s < 0) { last_err = errno; continue; }
         int opt = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         if (bind(s, p->ai_addr, p->ai_addrlen) == 0) {
             fd = s;
             break;
         }
+        last_err = errno;
         close(s);
     }
     freeaddrinfo(res);
+    if (fd < 0 && last_err != 0) errno = last_err;
     return (int32_t)fd;
 }
 
