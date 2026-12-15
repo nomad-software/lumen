@@ -19,6 +19,10 @@ func testIsAbsolute() {
     assert.isTrue(isAbsolute("\\windows\\sys"), "backslash root");
     assert.isTrue(isAbsolute("C:/Users"), "Windows forward drive");
     assert.isTrue(isAbsolute("D:\\Data"), "Windows backslash drive");
+    assert.isTrue(isAbsolute("z:/lower"), "Windows lowercase drive");
+    assert.isFalse(isAbsolute("1:/foo"), "digit is not a drive letter");
+    assert.isFalse(isAbsolute(":/foo"), "colon is not a drive letter");
+    assert.isFalse(isAbsolute("_:/foo"), "underscore is not a drive letter");
 }
 
 @test
@@ -48,6 +52,11 @@ func testParentAndFileName() {
     assert.eqStr(parent("/foo/bar"), "/foo", "parent nested");
     assert.eqStr(parent("/foo/bar///"), "/foo", "parent trailing slashes");
     assert.eqStr(parent("a/b/c.lm"), "a/b", "parent relative nested");
+    assert.eqStr(parent("a//b"), "a", "parent collapses interior double slash");
+    assert.eqStr(parent("/a///b"), "/a", "parent collapses interior triple slash");
+    assert.eqStr(parent("///b"), "/", "parent leading multi-slash");
+    assert.eqStr(parent("C:/foo"), "C:/", "parent Windows drive child");
+    assert.eqStr(parent("C:/"), "C:/", "parent Windows drive root");
 
     assert.eqStr(fileName(""), "", "fileName empty");
     assert.eqStr(fileName("/"), "", "fileName root");
@@ -89,6 +98,10 @@ func testStemExtensionHasAndWithExtension() {
     assert.eqStr(withExtension("/a/b/foo", "lm"), "/a/b/foo.lm", "add ext");
     assert.eqStr(withExtension("/a/b/a.tar.gz", "xz"), "/a/b/a.tar.xz", "replace last ext");
     assert.eqStr(withExtension(".hidden", "bak"), ".hidden.bak", "dotfile add ext");
+    assert.eqStr(withExtension("/", "txt"), "/", "withExtension root unchanged");
+    assert.eqStr(withExtension("///", "txt"), "///", "withExtension multi-root unchanged");
+    assert.eqStr(withExtension("", "txt"), "", "withExtension empty unchanged");
+    assert.eqStr(withExtension("C:/", "txt"), "C:/", "withExtension drive root unchanged");
 }
 
 @test
@@ -122,6 +135,10 @@ func testSplitComponentsAndNormalize() {
     assert.eqStr(normalize("../a/../b"), "../b", "normalize leading .. preserved");
     assert.eqStr(normalize("../../x"), "../../x", "normalize multiple leading ..");
     assert.eqStr(normalize("a/../../b"), "../b", "normalize net ..");
+    assert.eqStr(normalize("C:/foo"), "C:/foo", "normalize Windows drive path");
+    assert.eqStr(normalize("C:/../etc"), "C:/etc", "normalize Windows drive clamps .. at root");
+    assert.eqStr(normalize("C:\\a\\b\\..\\c"), "C:/a/c", "normalize Windows drive backslashes");
+    assert.eqStr(normalize("C:/a/.."), "C:/", "normalize Windows drive to root");
 }
 
 @test
@@ -135,4 +152,13 @@ func testRelativeTo() {
     assert.eqStr(relativeTo("x/y/z", "x/w"), "../y/z", "relative sibling");
     assert.eqStr(relativeTo("/foo", "/"), "foo", "relative to root");
     assert.eqStr(relativeTo("/", "/foo/bar"), "../..", "root relative to nested");
+    assert.eqStr(relativeTo("a", "."), "a", "relative a to dot");
+    assert.eqStr(relativeTo(".", "a"), "..", "relative dot to a");
+    assert.eqStr(relativeTo(".", "."), ".", "relative dot to dot");
+    assert.eqStr(relativeTo("a/b", "."), "a/b", "relative nested to dot");
+    assert.eqStr(relativeTo(".", "a/b"), "../..", "relative dot to nested");
+    assert.eqStr(relativeTo("/a/b", "c/d"), "/a/b", "mixed abs p and rel base returns normalized p");
+    assert.eqStr(relativeTo("a/b", "/c/d"), "a/b", "mixed rel p and abs base returns normalized p");
+    assert.eqStr(relativeTo("C:/a/b", "C:/a"), "b", "same Windows drive relative");
+    assert.eqStr(relativeTo("C:/a", "D:/a"), "C:/a", "different Windows drives returns normalized p");
 }

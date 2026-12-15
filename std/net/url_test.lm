@@ -192,4 +192,62 @@ func test_resolve_relative_and_absolute() {
 
     // Invalid relative URL propagates error
     let _ = assert.isErr(resolve(base, "http://[::1/bad"), "resolve invalid ref");
+
+    // Dot-segment normalization (RFC 3986 §5.2.4)
+    let r_dot1 = assert.isOk(resolve(base, "../api/./v1/../v2"), "dot segments relative");
+    assert.eqStr(r_dot1.format(), "https://example.com:8443/docs/api/v2", "dot segments normalized");
+
+    let r_dot2 = assert.isOk(resolve(base, "../../../../escape"), "dot segments above root");
+    assert.eqStr(r_dot2.format(), "https://example.com:8443/escape", "clamped at root");
+
+    let r_dot3 = assert.isOk(resolve(base, "/a/b/.."), "rooted trailing ..");
+    assert.eqStr(r_dot3.format(), "https://example.com:8443/a/", "trailing .. keeps slash");
+
+    // Protocol-relative reference ("//host/path") inherits base scheme
+    let r_proto = assert.isOk(resolve(base, "//cdn.example.net:9000/assets/../img/a.png?v=1#f"), "protocol-relative");
+    assert.eqStr(r_proto.scheme, "https", "inherits base scheme");
+    assert.eqStr(r_proto.host, "cdn.example.net", "uses rel host");
+    assert.eqStr(r_proto.port, "9000", "uses rel port");
+    assert.eqStr(r_proto.path, "/img/a.png", "normalizes protocol-relative path");
+    assert.eqStr(r_proto.format(), "https://cdn.example.net:9000/img/a.png?v=1#f", "protocol-relative formatted");
+}
+
+@test
+func test_userinfo_scheme_validation_and_ipv6_trailing_garbage() {
+    // Userinfo parsing & format round-trip
+    let u = assert.isOk(Url.parse("https://alice:s3cr3t@example.com:8443/path"), "parse userinfo");
+    assert.eqStr(u.scheme, "https", "scheme");
+    assert.eqStr(u.userinfo, "alice:s3cr3t", "userinfo");
+    assert.eqStr(u.host, "example.com", "host");
+    assert.eqStr(u.port, "8443", "port");
+    assert.eqStr(u.path, "/path", "path");
+    assert.eqStr(u.format(), "https://alice:s3cr3t@example.com:8443/path", "userinfo round-trip");
+
+    // Userinfo with IPv6 host
+    let u6 = assert.isOk(Url.parse("http://user@[::1]:8080/x"), "userinfo with IPv6");
+    assert.eqStr(u6.userinfo, "user", "v6 userinfo");
+    assert.eqStr(u6.host, "[::1]", "v6 host");
+    assert.eqStr(u6.port, "8080", "v6 port");
+
+    // Relative paths containing "://" must NOT be parsed as scheme
+    let rel1 = assert.isOk(Url.parse("/redirect/http://evil.com/x"), "rooted path with ://");
+    assert.eqStr(rel1.scheme, "", "no scheme for rooted path containing ://");
+    assert.eqStr(rel1.host, "", "no host for rooted path containing ://");
+    assert.eqStr(rel1.path, "/redirect/http://evil.com/x", "full path preserved");
+
+    let rel2 = assert.isOk(Url.parse("foo/bar://baz"), "relative path with ://");
+    assert.eqStr(rel2.scheme, "", "invalid scheme chars treated as relative path");
+    assert.eqStr(rel2.path, "foo/bar://baz", "relative path preserved");
+
+    let rel3 = assert.isOk(Url.parse("123://host/p"), "digit-starting scheme not valid RFC 3986 scheme");
+    assert.eqStr(rel3.scheme, "", "digit scheme rejected as scheme");
+
+    // Valid RFC 3986 scheme chars (+, -, .)
+    let custom = assert.isOk(Url.parse("my+scheme-1.0://host/p"), "valid RFC 3986 scheme");
+    assert.eqStr(custom.scheme, "my+scheme-1.0", "custom scheme parsed");
+    assert.eqStr(custom.host, "host", "custom host");
+
+    // Trailing garbage after IPv6 ']' rejected
+    let _ = assert.isErr(Url.parse("http://[::1]garbage/path"), "trailing garbage after ]");
+    let _ = assert.isErr(Url.parse("http://[::1]:abc/path"), "non-numeric port after ]");
 }

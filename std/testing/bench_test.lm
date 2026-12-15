@@ -187,6 +187,50 @@ func testAdaptiveRunnerAndBlackBox() {
     assert.eqI64(cast!(i64)(r.target_ms), 20i64, "withTargetMs sets target_ms");
 }
 
+@test
+func testZeroItersOverflowTargetAndFormatConsistency() {
+    // Guard against iters_per_sample == 0 division-by-zero
+    let r0 = Runner {
+        warmup_iters: 0usize,
+        samples: 2usize,
+        iters_per_sample: 0usize,
+        bytes_per_op: 0u64,
+        target_ms: 0u64,
+    };
+    let res0 = r0.run("zero_iters", func() {
+        var x: u64 = 1u64;
+        blackBox(x);
+    });
+    assert.eqUsize(res0.samples, 2usize, "zero_iters samples");
+    assert.eqUsize(res0.iters_per_sample, 1usize, "zero_iters clamped to 1");
+
+    // Guard against target_ms * 1_000_000 overflow in chooseAdaptivePlan
+    var out_s: usize = 0usize;
+    var out_i: usize = 0usize;
+    chooseAdaptivePlan(100usize, 1000u64, 18446744073709551615u64, 25usize, out_s, out_i);
+    assert.isTrue(out_s >= 1usize, "huge target_ms samples >= 1");
+    assert.isTrue(out_i >= 1usize, "huge target_ms iters >= 1");
+
+    // format() allocation display consistent with formatLine() and formatGo() when only alloc_bytes_per_op > 0
+    let bytes_only = BenchResult {
+        name: String.from("bytes_only"),
+        samples: 1usize,
+        iters_per_sample: 1usize,
+        min_ns: 10u64,
+        p50_ns: 10u64,
+        p95_ns: 10u64,
+        p99_ns: 10u64,
+        max_ns: 10u64,
+        mean_ns: 10.0,
+        bytes_per_op: 0u64,
+        allocs_per_op: 0.0,
+        alloc_bytes_per_op: 64.0,
+    };
+    assert.contains(bytes_only.format(), "bytes=", "format includes bytes when alloc_bytes_per_op > 0");
+    assert.contains(bytes_only.formatLine(), "B/op", "formatLine includes B/op");
+    assert.contains(bytes_only.formatGo(), "B/op", "formatGo includes B/op");
+}
+
 @benchmark
 func benchSpinSum() {
     measure("sum64", func() {

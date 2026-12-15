@@ -1,14 +1,14 @@
 // Canonical source formatter (`lumen fmt`) sharing the trivia-preserving lexer & parser.
 
 import common.{
-    Span, StrPool, DiagList, strPoolNew, diagListNew, strEq, strClone
+    Span, StrPool, DiagList, strPoolNew, srcMgrNew, srcMgrAddMemory, diagListNew, diagPrintAll, strEq, strClone
 };
 import token.{
     Token, Comment,
     TOK_EOF, TOK_IDENT, TOK_UNDERSCORE, TOK_INT, TOK_FLOAT, TOK_CHAR, TOK_STRING, TOK_CSTRING,
-    TOK_KW_FUNC, TOK_KW_IMPL, TOK_KW_CONST, TOK_KW_IMPORT, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
-    TOK_KW_IN, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
-    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_SELF, TOK_KW_SELF_TY,
+    TOK_KW_FUNC, TOK_KW_IMPL, TOK_KW_TYPE, TOK_KW_CONST, TOK_KW_IMPORT, TOK_KW_IF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_WHILE,
+    TOK_KW_FOR, TOK_KW_IN, TOK_KW_RETURN, TOK_KW_OWN, TOK_KW_INOUT,
+    TOK_KW_UNSAFE, TOK_KW_SCOPE, TOK_KW_SPAWN, TOK_KW_TRUE, TOK_KW_FALSE, TOK_KW_SELF, TOK_KW_SELF_TY,
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMI,
     TOK_COLON, TOK_DOT, TOK_DOTDOT, TOK_AT, TOK_ARROW, TOK_FAT_ARROW, TOK_QUESTION,
     TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_STAR_PCT,
@@ -51,8 +51,9 @@ func isUnaryContext(prev_kind: i32) -> bool {
        prev_kind == TOK_DOTDOT || prev_kind == TOK_ARROW || prev_kind == TOK_FAT_ARROW ||
        prev_kind == TOK_BANG || prev_kind == TOK_TILDE ||
        prev_kind == TOK_KW_RETURN || prev_kind == TOK_KW_IF || prev_kind == TOK_KW_WHILE ||
-       prev_kind == TOK_KW_MATCH || prev_kind == TOK_KW_IN || prev_kind == TOK_KW_INOUT ||
-       prev_kind == TOK_KW_OWN || prev_kind == TOK_KW_ELSE {
+       prev_kind == TOK_KW_MATCH || prev_kind == TOK_KW_FOR || prev_kind == TOK_KW_IN ||
+       prev_kind == TOK_KW_INOUT || prev_kind == TOK_KW_OWN || prev_kind == TOK_KW_ELSE ||
+       prev_kind == TOK_KW_TYPE {
         return true;
     }
     return isBinaryOp(prev_kind);
@@ -232,8 +233,8 @@ func needsSpaceBetween(prev: Token, cur: Token,
     // Attribute `@test`: no space after `@`
     if pk == TOK_AT { return false; }
 
-    // Generic instantiation `Foo!(T)`: no space before `!` when followed by `(` and no space between `!` and `(`
-    if ck == TOK_BANG && next_kind == TOK_LPAREN { return false; }
+    // Generic instantiation `Foo!(T)`: no space before `!` when not unary (e.g. NOT `if !(x)`)
+    if ck == TOK_BANG && next_kind == TOK_LPAREN && !cur_is_unary { return false; }
     if pk == TOK_BANG && ck == TOK_LPAREN { return false; }
 
     // Function / macro / call / index parens & brackets: no space before `(` or `[` after ident / `)` / `]` / `Self` / `self` / `func` / `unsafe`
@@ -243,6 +244,7 @@ func needsSpaceBetween(prev: Token, cur: Token,
            pk == TOK_KW_UNSAFE || pk == TOK_KW_IMPL {
             return false;
         }
+        if isWordLike(pk) { return true; }
     }
     if ck == TOK_LBRACKET {
         if pk == TOK_IDENT || pk == TOK_RPAREN || pk == TOK_RBRACKET || pk == TOK_KW_SELF {
@@ -305,21 +307,29 @@ func needsSpaceBetween(prev: Token, cur: Token,
     return false;
 }
 
-pub func formatSource(src: in str, diags: inout DiagList) -> Result!(String, String) {
+func formatSourceWithPath(file_path: in str, src: in str, diags: inout DiagList, print_diags: bool) -> Result!(String, String) {
     var pool = strPoolNew();
+    var sm = srcMgrNew();
+    let fid = srcMgrAddMemory(sm, file_path, src);
     var comments = List.new!(Comment)();
-    let toks = lexFileWithComments(0, src, pool, diags, comments);
+    let toks = lexFileWithComments(fid, src, pool, diags, comments);
     if diags.error_count > 0 {
+        if print_diags { diagPrintAll(diags, sm, pool); }
         return Err(String.from("syntax error during lexing"));
     }
     // Validate syntax via shared parser
     var ast = astStoreNew();
-    let _ = parseModule(0, "fmt", toks, ast, pool, diags);
+    let _ = parseModule(fid, "fmt", toks, ast, pool, diags);
     if diags.error_count > 0 {
+        if print_diags { diagPrintAll(diags, sm, pool); }
         return Err(String.from("syntax error during parsing"));
     }
 
     return Ok(formatTokens(src.bytes(), toks, comments, pool));
+}
+
+pub func formatSource(src: in str, diags: inout DiagList) -> Result!(String, String) {
+    return formatSourceWithPath("<memory>", src, diags, false);
 }
 
 func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], pool: in StrPool) -> String {
@@ -384,9 +394,16 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
         while ti < toks.len() && toks[ti].kind != TOK_SEMI && toks[ti].kind != TOK_EOF {
             ti += 1usize;
         }
+        var imp_end_off: i32 = 0;
         if ti < toks.len() && toks[ti].kind == TOK_SEMI {
             last_imp_line = toks[ti].span.line;
+            imp_end_off = toks[ti].span.offset + toks[ti].span.len;
             ti += 1usize;
+        }
+        // Preserve any comments embedded inside a multi-line import list
+        while ci < comments.len() && comments[ci].span.offset < imp_end_off {
+            lead_cmts.push(strClone(pool, comments[ci].text_id));
+            ci += 1usize;
         }
         var trail_cmt = String.new();
         if ci < comments.len() && comments[ci].is_trailing && comments[ci].span.line == last_imp_line {
@@ -478,7 +495,10 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
             (prev_tok.kind == TOK_RPAREN || prev_tok.kind == TOK_IDENT || prev_tok.kind == TOK_KW_ELSE ||
              prev_tok.kind == TOK_KW_SCOPE || prev_tok.kind == TOK_KW_SPAWN || prev_tok.kind == TOK_KW_UNSAFE ||
              prev_tok.kind == TOK_FAT_ARROW || prev_tok.kind == TOK_STRING || prev_tok.kind == TOK_RBRACKET ||
-             prev_tok.kind == TOK_KW_SELF_TY));
+             prev_tok.kind == TOK_KW_SELF || prev_tok.kind == TOK_KW_SELF_TY ||
+             prev_tok.kind == TOK_KW_TRUE || prev_tok.kind == TOK_KW_FALSE ||
+             prev_tok.kind == TOK_INT || prev_tok.kind == TOK_CHAR ||
+             prev_tok.kind == TOK_UNDERSCORE || prev_tok.kind == TOK_QUESTION));
 
         // Decide whether to start a new line before this token
         var need_newline = false;
@@ -523,7 +543,7 @@ func formatTokens(src_bs: in [u8], toks: in [Token], comments: in [Comment], poo
         // Determine unary status for current token
         var cur_is_unary = false;
         if tok.kind == TOK_MINUS || tok.kind == TOK_BANG || tok.kind == TOK_TILDE || tok.kind == TOK_STAR {
-            if tok.kind == TOK_BANG && next_kind == TOK_LPAREN {
+            if tok.kind == TOK_BANG && next_kind == TOK_LPAREN && !isUnaryContext(prev_tok.kind) {
                 cur_is_unary = false;
             } else if tok.kind == TOK_STAR && prev_tok.kind == TOK_RBRACKET &&
                       (next_kind == TOK_KW_CONST || next_kind == TOK_KW_INOUT) {
@@ -582,12 +602,17 @@ func collectLmFilesDir(dir: in str, out: inout List!(String)) {
             for i in 0usize..entries.len() {
                 let name = String.from(entries[i]);
                 let full = path.join(dir, name);
-                if fs.isDir(full) {
-                    if !shouldSkipFmtDir(name) {
-                        collectLmFilesDir(full, out);
+                match fs.statNoFollow(full) {
+                    Ok(st) => {
+                        if st.is_dir && !st.is_symlink {
+                            if !shouldSkipFmtDir(name) {
+                                collectLmFilesDir(full, out);
+                            }
+                        } else if st.is_file && strings.endsWith(full, ".lm") {
+                            out.push(full);
+                        }
                     }
-                } else if fs.isFile(full) && strings.endsWith(full, ".lm") {
-                    out.push(full);
+                    Err(_) => {}
                 }
             }
         }
@@ -608,6 +633,10 @@ func collectLmFiles(target: in str, out: inout List!(String)) {
 
 pub func runFmtCommand(paths: in [String], write_in_place: bool, check_only: bool) -> i32 {
     if paths.len() == 0usize {
+        if write_in_place {
+            io.eprintf("error: '-w' requires at least one file or directory path\n");
+            return 1;
+        }
         // Read stdin
         var st = io.stdin();
         match io.readAll!(io.Stdin)(st) {
@@ -621,7 +650,7 @@ pub func runFmtCommand(paths: in [String], write_in_place: bool, check_only: boo
                     }
                 }
                 var diags = diagListNew();
-                match formatSource(src, diags) {
+                match formatSourceWithPath("<stdin>", src, diags, true) {
                     Ok(formatted) => {
                         if check_only {
                             if !strEq(src, formatted) {
@@ -667,7 +696,7 @@ pub func runFmtCommand(paths: in [String], write_in_place: bool, check_only: boo
             }
             Ok(src) => {
                 var diags = diagListNew();
-                match formatSource(src, diags) {
+                match formatSourceWithPath(fp, src, diags, true) {
                     Err(msg) => {
                         io.eprintf("error: cannot format '%s': %s\n", fp, msg);
                         any_error = true;

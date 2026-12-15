@@ -1,0 +1,12 @@
+// EXPECT_ERROR: borrowed
+func bad(s: in str) -> str {
+    match s {
+        x => { return x; }
+    }
+}
+
+func main() -> i32 {
+    let owned = String.from("hi");
+    let _ = bad(owned);
+    return 0;
+}

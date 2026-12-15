@@ -2,7 +2,7 @@
 
 import common.{
     StrPool, SliceRange,
-    strPoolNew, diagListNew, strEq, strClone, strPushTo
+    strPoolNew, srcMgrNew, srcMgrAddMemory, diagListNew, diagPrintAll, strIs, strEq, strClone, strPushTo
 };
 import token.{Comment};
 import lexer.{lexFileWithComments};
@@ -260,8 +260,25 @@ pub func formatDeclHeader(ast: in AstStore, pool: in StrPool, decl_id: i32) -> S
     let d = ast.decls[cast!(usize)(decl_id)];
     var out = String.new();
     if d.kind == DECL_FUNC {
+        if d.is_flag && d.abi_id > 0 {
+            if d.is_pub { out.pushStr("pub "); }
+            out.pushStr("export \"");
+            strPushTo(pool, d.abi_id, out);
+            out.pushStr("\" ");
+            out.pushStr(formatFnSig(ast, pool, d.a, false));
+            return out;
+        }
         return formatFnSig(ast, pool, d.a, d.is_pub);
     } else if d.kind == DECL_STRUCT {
+        for ai in 0..d.attrs.count {
+            let a = ast.attrs[cast!(usize)(d.attrs.start + ai)];
+            if strIs(pool, a.name_id, "layout") && a.args.count == 1 {
+                let aa = ast.attr_args[cast!(usize)(a.args.start)];
+                if !aa.has_val && aa.name_id > 0 && strIs(pool, aa.name_id, "C") {
+                    out.pushStr("@layout(C) ");
+                }
+            }
+        }
         if d.is_pub { out.pushStr("pub "); }
         out.pushStr("struct ");
         strPushTo(pool, d.name_id, out);
@@ -319,6 +336,9 @@ pub func formatDeclHeader(ast: in AstStore, pool: in StrPool, decl_id: i32) -> S
 func baseTypeNameOfExpr(ast: in AstStore, pool: in StrPool, te_id: i32) -> String {
     if te_id < 0 || cast!(usize)(te_id) >= ast.texprs.len() { return String.new(); }
     let te = ast.texprs[cast!(usize)(te_id)];
+    if te.kind == TYEXPR_PTR {
+        return baseTypeNameOfExpr(ast, pool, te.child);
+    }
     if te.kind == TYEXPR_PATH && te.segs.count > 0 {
         let last_seg = ast.ints[cast!(usize)(te.segs.start + te.segs.count - 1)];
         return strClone(pool, last_seg);
@@ -354,13 +374,23 @@ struct DocIface {
 
 struct DocModule {
     mod_name: String,
-    file_path: String,
     doc: String,
     types: List!(DocType),
     interfaces: List!(DocIface),
     functions: List!(DocMember),
     aliases: List!(DocMember),
     consts: List!(DocMember),
+}
+
+func pushUniqueImpl(impls: inout List!(String), iface_str: in str) {
+    for i in 0usize..impls.len() {
+        var dup = false;
+        impls.withRef(i, func(s: in String) {
+            if strEq(s, iface_str) { dup = true; }
+        });
+        if dup { return; }
+    }
+    impls.push(String.from(iface_str));
 }
 
 func findDocType(types: in List!(DocType), name: in str) -> Option!(usize) {
@@ -381,16 +411,20 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
         Err(_) => { return Err(String.from("cannot read file")); }
     }
     var pool = strPoolNew();
+    var sm = srcMgrNew();
+    let fid = srcMgrAddMemory(sm, file_path, src);
     var diags = diagListNew();
     var ast = astStoreNew();
     let c_start = cast!(i32)(ast.comments.len());
-    let toks = lexFileWithComments(0, src, pool, diags, ast.comments);
+    let toks = lexFileWithComments(fid, src, pool, diags, ast.comments);
     let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
     if diags.error_count > 0 {
+        diagPrintAll(diags, sm, pool);
         return Err(String.from("lex error while generating docs"));
     }
-    let mid = parseModule(0, mod_name, toks, ast, pool, diags);
+    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
     if diags.error_count > 0 {
+        diagPrintAll(diags, sm, pool);
         return Err(String.from("parse error while generating docs"));
     }
     ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
@@ -402,7 +436,6 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
 
     var doc_mod = DocModule {
         mod_name: String.from(mod_name),
-        file_path: String.from(file_path),
         doc: mod_doc,
         types: List.new!(DocType)(),
         interfaces: List.new!(DocIface)(),
@@ -488,6 +521,19 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
             doc_mod.aliases.push(DocMember { sig: formatDeclHeader(ast, pool, did), doc: d_doc });
         } else if d.kind == DECL_CONST {
             doc_mod.consts.push(DocMember { sig: formatDeclHeader(ast, pool, did), doc: d_doc });
+        } else if d.kind == DECL_EXTERN {
+            for ei in 0..d.list1.count {
+                let sid = ast.ints[cast!(usize)(d.list1.start + ei)];
+                let esig = ast.fn_sigs[cast!(usize)(sid)];
+                let edoc = extractDocForLine(ast.comments, m.comments, pool, esig.span.line, true);
+                var full_sig = String.new();
+                if d.is_pub { full_sig.pushStr("pub "); }
+                full_sig.pushStr("extern \"");
+                strPushTo(pool, d.abi_id, full_sig);
+                full_sig.pushStr("\" ");
+                full_sig.pushStr(formatFnSig(ast, pool, sid, false));
+                doc_mod.functions.push(DocMember { sig: full_sig, doc: edoc });
+            }
         }
     }
 
@@ -501,7 +547,7 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
             match findDocType(doc_mod.types, target_name) {
                 Some(idx) => {
                     doc_mod.types.with(idx, func(dt: inout DocType) {
-                        dt.impls.push(String.from(iface_str));
+                        pushUniqueImpl(dt.impls, iface_str);
                     });
                 }
                 None => {}
@@ -509,7 +555,7 @@ func extractModuleDocs(file_path: in str, mod_name: in str, include_private: boo
         } else if d.kind == DECL_FUNC {
             if !d.is_pub && !include_private { continue; }
             let d_doc = extractDocForLine(ast.comments, m.comments, pool, d.span.line, false);
-            let fn_sig = formatFnSig(ast, pool, d.a, d.is_pub);
+            let fn_sig = formatDeclHeader(ast, pool, did);
             let sig = ast.fn_sigs[cast!(usize)(d.a)];
             var attached = false;
             if sig.owner_type_name >= 0 {
@@ -882,12 +928,17 @@ func collectDocFilesDir(dir: in str, out: inout List!(String)) {
             for i in 0usize..entries.len() {
                 let name = String.from(entries[i]);
                 let full = path.join(dir, name);
-                if fs.isDir(full) {
-                    if !shouldSkipDocDir(name) {
-                        collectDocFilesDir(full, out);
+                match fs.statNoFollow(full) {
+                    Ok(st) => {
+                        if st.is_dir && !st.is_symlink {
+                            if !shouldSkipDocDir(name) {
+                                collectDocFilesDir(full, out);
+                            }
+                        } else if st.is_file && strings.endsWith(full, ".lm") && !strings.endsWith(full, "_test.lm") {
+                            out.push(full);
+                        }
                     }
-                } else if fs.isFile(full) && strings.endsWith(full, ".lm") && !strings.endsWith(full, "_test.lm") {
-                    out.push(full);
+                    Err(_) => {}
                 }
             }
         }

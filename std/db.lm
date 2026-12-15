@@ -112,13 +112,13 @@ pub func acquire!(C: Conn + Send)(self: in ConnPool!(C)) -> Result!(C, Error) {
     var cached: Option!(C) = None;
     var can_open = false;
     self.state.lock(func(st: inout PoolInner!(C)) {
-        match st.idle.pop() {
-            Some(c) => {
-                st.in_use += 1usize;
-                cached = Some(c);
-            }
-            None => {
-                if st.in_use < st.max_open {
+        if st.in_use < st.max_open {
+            match st.idle.pop() {
+                Some(c) => {
+                    st.in_use += 1usize;
+                    cached = Some(c);
+                }
+                None => {
                     st.in_use += 1usize;
                     can_open = true;
                 }
@@ -142,21 +142,31 @@ pub func acquire!(C: Conn + Send)(self: in ConnPool!(C)) -> Result!(C, Error) {
 }
 
 // Returns a previously acquired connection to the pool for reuse.
-// Drops `conn` if the idle pool is already at `max_open` capacity.
+// Closes and drops `conn` if keeping it idle would exceed `max_open` total tracked connections.
 pub func release!(C: Conn + Send)(self: in ConnPool!(C), conn: own C) {
     var slot: Option!(C) = Some(conn);
+    var excess: Option!(C) = None;
     self.state.lock(func(st: inout PoolInner!(C)) {
         if st.in_use > 0usize { st.in_use -= 1usize; }
         var empty_c: Option!(C) = None;
         match mem.replace!(Option!(C))(slot, empty_c) {
             Some(c) => {
-                if st.idle.len() < st.max_open {
+                if st.idle.len() + st.in_use < st.max_open {
                     st.idle.push(c);
+                } else {
+                    excess = Some(c);
                 }
             }
             None => {}
         }
     });
+    match excess {
+        Some(c) => {
+            var to_close = c;
+            to_close.close();
+        }
+        None => {}
+    }
 }
 
 // Returns the number of idle connections currently cached in the pool.

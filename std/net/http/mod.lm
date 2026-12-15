@@ -45,20 +45,36 @@ pub func Headers.new() -> Headers {
     return Headers { items: List.new!(Header)() };
 }
 
-// Replaces the first header matching `name` (case-insensitively), or appends a new header.
+// Replaces all headers matching `name` (case-insensitively) with a single entry, or appends a new header.
 pub func set(self: inout Headers, name: in str, value: in str) {
     let target = String.from(name);
+    var kept = List.withCap!(Header)(self.items.len() + 1usize);
+    var replaced = false;
     for i in 0usize..self.items.len() {
-        var hit = false;
+        var is_match = false;
+        var hname = String.new();
+        var hval = String.new();
         self.items.withRef(i, func(h: in Header) {
-            if ascii.equalIgnoreCase(h.name, target) { hit = true; }
+            if ascii.equalIgnoreCase(h.name, target) {
+                is_match = true;
+            } else {
+                hname = String.from(h.name);
+                hval = String.from(h.value);
+            }
         });
-        if hit {
-            let _ = self.items.replace(i, Header { name: String.from(name), value: String.from(value) });
-            return;
+        if is_match {
+            if !replaced {
+                kept.push(Header { name: String.from(name), value: String.from(value) });
+                replaced = true;
+            }
+        } else {
+            kept.push(Header { name: hname, value: hval });
         }
     }
-    self.items.push(Header { name: String.from(name), value: String.from(value) });
+    if !replaced {
+        kept.push(Header { name: String.from(name), value: String.from(value) });
+    }
+    self.items = kept;
 }
 
 // Appends a header entry without replacing existing entries with the same name.
@@ -195,50 +211,302 @@ pub func statusText(code: u16) -> str {
     return "Unknown";
 }
 
-func parseHexUsize(bs: in [u8]) -> Option!(usize) {
-    var acc: usize = 0usize;
-    var any = false;
+func isTokenChar(b: u8) -> bool {
+    if ascii.isAlphaNum(b) { return true; }
+    // RFC 9110 tchar: ! # $ % & ' * + - . ^ _ ` | ~
+    return b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 ||
+           b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 ||
+           b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8;
+}
+
+func isValidTokenBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    for i in 0usize..bs.len() {
+        if !isTokenChar(bs[i]) { return false; }
+    }
+    return true;
+}
+
+func hasCrlfOrNulBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 || bs[i] == 0u8 { return true; }
+    }
+    return false;
+}
+
+func hasWhitespaceOrCtlBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] <= 32u8 || bs[i] == 127u8 { return true; }
+    }
+    return false;
+}
+
+func parseStrictU64Bytes(bs: in [u8]) -> Option!(u64) {
+    if bs.len() == 0usize { return None; }
+    var acc: u64 = 0u64;
+    let max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64;
     for i in 0usize..bs.len() {
         let b = bs[i];
-        if b == 59u8 || b == 32u8 { break; } // chunk extension
+        if b < 48u8 || b > 57u8 { return None; }
+        let d = cast!(u64)(b - 48u8);
+        if acc > (max_u64 - d) / 10u64 { return None; }
+        acc = acc * 10u64 + d;
+    }
+    return Some(acc);
+}
+
+func parseHexUsize(bs: in [u8]) -> Option!(usize) {
+    if bs.len() == 0usize { return None; }
+    var acc: usize = 0usize;
+    var any = false;
+    let max_usize: usize = 0usize -% 1usize;
+    let max_before_shift = max_usize >> 4usize;
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == 59u8 || b == 32u8 || b == 9u8 { break; }
         var d: usize = 0usize;
         if b >= 48u8 && b <= 57u8 { d = cast!(usize)(b - 48u8); }
         else if b >= 97u8 && b <= 102u8 { d = cast!(usize)(b - 87u8); }
         else if b >= 65u8 && b <= 70u8 { d = cast!(usize)(b - 55u8); }
         else { return None; }
-        acc = acc * 16usize + d;
+        if acc > max_before_shift { return None; }
+        let shifted = acc << 4usize;
+        if max_usize - shifted < d { return None; }
+        acc = shifted + d;
         any = true;
+        i += 1usize;
     }
     if !any { return None; }
+    // If not at end of line, optional BWS (SP/HTAB) MUST be followed by ';' chunk-ext
+    while i < bs.len() && (bs[i] == 32u8 || bs[i] == 9u8) { i += 1usize; }
+    if i < bs.len() && bs[i] != 59u8 { return None; }
+    // Chunk-ext must not contain bare CR/LF
+    while i < bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 { return None; }
+        i += 1usize;
+    }
     return Some(acc);
 }
 
-// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload into contiguous bytes.
-pub func decodeChunked(src: in [u8]) -> Result!(List!(u8), Error) {
+enum ChunkStatus {
+    Complete(List!(u8), usize),
+    Incomplete,
+    Invalid(Error),
+}
+
+func malformedErr(is_request: bool) -> Error {
+    if is_request { return Error.MalformedRequest; }
+    return Error.MalformedResponse;
+}
+
+// Decodes a chunked stream from `src`. If `max_body > 0`, enforces decoded body <= `max_body`.
+func decodeChunkedStreaming(src: in [u8], max_body: usize, is_request: bool) -> ChunkStatus {
     var out = List.new!(u8)();
     var pos: usize = 0usize;
     while pos < src.len() {
         var crlf: usize = src.len();
         match bytes.find(src[pos..src.len()], "\r\n".bytes()) {
             Some(rel) => { crlf = pos + rel; }
-            None => { return Err(Error.MalformedResponse); }
+            None => {
+                // Reject bare LF/CR inside an incomplete chunk-size line
+                for k in pos..src.len() {
+                    if src[k] == 10u8 { return ChunkStatus.Invalid(malformedErr(is_request)); }
+                }
+                return ChunkStatus.Incomplete;
+            }
+        }
+        // Reject bare CR or LF inside chunk-size line
+        for k in pos..crlf {
+            if src[k] == 13u8 || src[k] == 10u8 { return ChunkStatus.Invalid(malformedErr(is_request)); }
         }
         var sz: usize = 0usize;
         match parseHexUsize(src[pos..crlf]) {
             Some(v) => { sz = v; }
-            None => { return Err(Error.MalformedResponse); }
+            None => { return ChunkStatus.Invalid(malformedErr(is_request)); }
         }
         pos = crlf + 2usize;
-        if sz == 0usize { return Ok(out); }
-        if pos + sz + 2usize > src.len() { return Err(Error.MalformedResponse); }
+        if sz == 0usize {
+            // Consume optional trailer-section lines ending with empty CRLF line
+            while true {
+                if pos + 2usize <= src.len() && src[pos] == 13u8 && src[pos + 1usize] == 10u8 {
+                    return ChunkStatus.Complete(out, pos + 2usize);
+                }
+                match bytes.find(src[pos..src.len()], "\r\n".bytes()) {
+                    Some(trel) => {
+                        let t_end = pos + trel;
+                        // Trailer line must be a valid header line (non-empty, no bare CR/LF, valid token before ':')
+                        var col_pos: usize = t_end;
+                        for k in pos..t_end {
+                            if src[k] == 13u8 || src[k] == 10u8 { return ChunkStatus.Invalid(malformedErr(is_request)); }
+                            if src[k] == 58u8 && col_pos == t_end { col_pos = k; }
+                        }
+                        if col_pos == t_end || !isValidTokenBytes(src[pos..col_pos]) {
+                            return ChunkStatus.Invalid(malformedErr(is_request));
+                        }
+                        pos = t_end + 2usize;
+                    }
+                    None => {
+                        for k in pos..src.len() {
+                            if src[k] == 10u8 { return ChunkStatus.Invalid(malformedErr(is_request)); }
+                        }
+                        return ChunkStatus.Incomplete;
+                    }
+                }
+            }
+        }
+        if max_body > 0usize && (out.len() > max_body || sz > max_body - out.len()) {
+            return ChunkStatus.Invalid(Error.BodyTooLarge);
+        }
+        // Overflow-safe check that at least `sz + 2` bytes remain
+        if src.len() - pos < 2usize { return ChunkStatus.Incomplete; }
+        if sz > src.len() - pos - 2usize { return ChunkStatus.Incomplete; }
+        // Require post-chunk "\r\n"
+        if src[pos + sz] != 13u8 || src[pos + sz + 1usize] != 10u8 {
+            return ChunkStatus.Invalid(malformedErr(is_request));
+        }
         for i in 0usize..sz { out.push(src[pos + i]); }
-        pos += sz + 2usize;
+        pos = pos + sz + 2usize;
     }
-    return Err(Error.MalformedResponse);
+    return ChunkStatus.Incomplete;
+}
+
+// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload into contiguous bytes.
+pub func decodeChunked(src: in [u8]) -> Result!(List!(u8), Error) {
+    match decodeChunkedStreaming(src, 0usize, false) {
+        ChunkStatus.Complete(out, consumed) => {
+            if consumed != src.len() { return Err(Error.MalformedResponse); }
+            return Ok(out);
+        }
+        ChunkStatus.Incomplete => { return Err(Error.MalformedResponse); }
+        ChunkStatus.Invalid(e) => { return Err(e); }
+    }
 }
 
 func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
     return String.fromUtf8(bs[lo..hi]).orPanic("http utf8");
+}
+
+struct ParsedHeaders {
+    start_line: String,
+    headers: Headers,
+    has_cl: bool,
+    cl_val: u64,
+    is_chunked: bool,
+}
+
+// Strictly splits an HTTP header block on `\r\n` only, rejecting bare `\n`/`\r`,
+// non-UTF-8 bytes, malformed header lines (missing `:`), whitespace before `:`,
+// invalid `Content-Length`, conflicting duplicate `Content-Length`, and
+// simultaneous `Content-Length` + `Transfer-Encoding` (HTTP smuggling protection).
+func parseStrictHeaderBlock(hdr_bytes: in [u8], is_request: bool) -> Result!(ParsedHeaders, Error) {
+    var lines = List.new!(String)();
+    var pos: usize = 0usize;
+    while pos <= hdr_bytes.len() {
+        var line_end = hdr_bytes.len();
+        match bytes.find(hdr_bytes[pos..hdr_bytes.len()], "\r\n".bytes()) {
+            Some(rel) => { line_end = pos + rel; }
+            None => {}
+        }
+        // Reject any bare CR or LF inside a line
+        for k in pos..line_end {
+            if hdr_bytes[k] == 13u8 || hdr_bytes[k] == 10u8 {
+                return Err(malformedErr(is_request));
+            }
+        }
+        match String.fromUtf8(hdr_bytes[pos..line_end]) {
+            Ok(s) => { lines.push(s); }
+            Err(_) => { return Err(malformedErr(is_request)); }
+        }
+        if line_end == hdr_bytes.len() { break; }
+        pos = line_end + 2usize;
+    }
+    if lines.len() == 0usize || lines[0usize].len() == 0usize {
+        return Err(malformedErr(is_request));
+    }
+    let start_line = String.from(lines[0usize]);
+    var hdrs = Headers.new();
+    var has_cl = false;
+    var cl_val: u64 = 0u64;
+    var has_te = false;
+    var te_chunked_count: usize = 0usize;
+    var te_final_chunked = false;
+
+    for i in 1usize..lines.len() {
+        var raw_name = String.new();
+        var raw_val = String.new();
+        let ok = strings.splitOnce(lines[i], ":", func(a: in str, b: in str) {
+            raw_name = String.from(a);
+            raw_val = String.from(b);
+        });
+        if !ok { return Err(malformedErr(is_request)); }
+        // RFC 9112 §5.1: no whitespace allowed between field-name and ':', and field-name must be a valid token
+        if !isValidTokenBytes(raw_name.bytes()) { return Err(malformedErr(is_request)); }
+        if hasCrlfOrNulBytes(raw_val.bytes()) { return Err(malformedErr(is_request)); }
+        let hv = strings.trim(raw_val);
+
+        if ascii.equalIgnoreCase(raw_name, "Content-Length") {
+            match parseStrictU64Bytes(hv.bytes()) {
+                Some(v) => {
+                    if has_cl && cl_val != v {
+                        return Err(malformedErr(is_request));
+                    }
+                    has_cl = true;
+                    cl_val = v;
+                }
+                None => { return Err(malformedErr(is_request)); }
+            }
+        } else if ascii.equalIgnoreCase(raw_name, "Transfer-Encoding") {
+            has_te = true;
+            let codings = strings.split(hv, ",");
+            for ci in 0usize..codings.len() {
+                let c = strings.toAsciiLower(strings.trim(codings[ci]));
+                if c.len() == 0usize { return Err(malformedErr(is_request)); }
+                if strEq(c, "chunked") {
+                    te_chunked_count += 1usize;
+                    te_final_chunked = true;
+                } else {
+                    te_final_chunked = false;
+                }
+            }
+        }
+        hdrs.add(raw_name, hv);
+    }
+
+    // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length
+    if has_te && has_cl { return Err(malformedErr(is_request)); }
+    // Reject multiple chunked codings or chunked not being the final transfer-coding
+    if has_te && (te_chunked_count > 1usize || (te_chunked_count == 1usize && !te_final_chunked)) {
+        return Err(malformedErr(is_request));
+    }
+
+    return Ok(ParsedHeaders {
+        start_line: start_line,
+        headers: hdrs,
+        has_cl: has_cl,
+        cl_val: cl_val,
+        is_chunked: te_chunked_count == 1usize && te_final_chunked,
+    });
+}
+
+func parseRequestHead(hdr_bytes: in [u8]) -> Result!((String, String, String, String, ParsedHeaders), Error) {
+    let ph = parseStrictHeaderBlock(hdr_bytes, true)?;
+    let req_parts = strings.split(ph.start_line, " ");
+    if req_parts.len() != 3usize { return Err(Error.MalformedRequest); }
+    let method = String.from(req_parts[0usize]);
+    let target = String.from(req_parts[1usize]);
+    let version = String.from(req_parts[2usize]);
+    if !isValidTokenBytes(method.bytes()) { return Err(Error.MalformedRequest); }
+    if target.len() == 0usize || hasWhitespaceOrCtlBytes(target.bytes()) { return Err(Error.MalformedRequest); }
+    if !strings.startsWith(version, "HTTP/") || version.len() < 8usize { return Err(Error.MalformedRequest); }
+
+    var path = String.from(target);
+    var query = String.new();
+    let _ = strings.splitOnce(target, "?", func(a: in str, b: in str) {
+        path = String.from(a);
+        query = String.from(b);
+    });
+    return Ok((method, path, query, version, ph));
 }
 
 // Parses raw HTTP/1.1 wire bytes into a `Request` (decoding chunked bodies when signaled).
@@ -250,46 +518,26 @@ pub func Request.parse(raw: in [u8]) -> Result!(Request, Error) {
         None => { return Err(Error.MalformedRequest); }
     }
     if hdr_end > 65536usize { return Err(Error.HeaderTooLarge); }
-    let hdr_str = String.fromUtf8(raw[0usize..hdr_end]).orPanic("req hdr");
-    let lines = strings.splitLines(hdr_str);
-    if lines.len() == 0usize { return Err(Error.MalformedRequest); }
-    let req_parts = strings.split(lines[0usize], " ");
-    if req_parts.len() < 3usize { return Err(Error.MalformedRequest); }
-    let method = String.from(req_parts[0usize]);
-    let target = String.from(req_parts[1usize]);
-    let version = String.from(req_parts[2usize]);
-
-    var path = String.from(target);
-    var query = String.new();
-    let _ = strings.splitOnce(target, "?", func(a: in str, b: in str) {
-        path = String.from(a);
-        query = String.from(b);
-    });
-
-    var hdrs = Headers.new();
-    for i in 1usize..lines.len() {
-        var hk = String.new();
-        var hv = String.new();
-        let ok = strings.splitOnce(lines[i], ":", func(a: in str, b: in str) {
-            hk = strings.trim(a);
-            hv = strings.trim(b);
-        });
-        if ok && hk.len() > 0usize { hdrs.add(hk, hv); }
-    }
+    let (method, path, query, version, ph) = parseRequestHead(raw[0usize..hdr_end])?;
+    let ParsedHeaders { start_line: _sl, headers: hdrs, has_cl, cl_val, is_chunked } = ph;
 
     var body = List.new!(u8)();
-    let raw_body_len = raw.len() - body_start;
-    match hdrs.get("Transfer-Encoding") {
-        Some(te) => {
-            if strings.contains(strings.toAsciiLower(te), "chunked") {
-                body = decodeChunked(raw[body_start..raw.len()])?;
-            } else {
-                for i in 0usize..raw_body_len { body.push(raw[body_start + i]); }
+    let avail = raw.len() - body_start;
+    if is_chunked {
+        match decodeChunkedStreaming(raw[body_start..raw.len()], 0usize, true) {
+            ChunkStatus.Complete(decoded, consumed) => {
+                if consumed != avail { return Err(Error.MalformedRequest); }
+                body = decoded;
             }
+            ChunkStatus.Incomplete => { return Err(Error.MalformedRequest); }
+            ChunkStatus.Invalid(e) => { return Err(e); }
         }
-        None => {
-            for i in 0usize..raw_body_len { body.push(raw[body_start + i]); }
-        }
+    } else if has_cl {
+        if cl_val > cast!(u64)(avail) { return Err(Error.MalformedRequest); }
+        let cl = cast!(usize)(cl_val);
+        for i in 0usize..cl { body.push(raw[body_start + i]); }
+    } else {
+        for i in 0usize..avail { body.push(raw[body_start + i]); }
     }
     return Ok(Request {
         method: method,
@@ -310,40 +558,42 @@ pub func Response.parse(raw: in [u8]) -> Result!(Response, Error) {
         Some(idx) => { hdr_end = idx; body_start = idx + 4usize; }
         None => { return Err(Error.MalformedResponse); }
     }
-    let hdr_str = String.fromUtf8(raw[0usize..hdr_end]).orPanic("resp hdr");
-    let lines = strings.splitLines(hdr_str);
-    if lines.len() == 0usize { return Err(Error.MalformedResponse); }
-    let st_parts = strings.split(lines[0usize], " ");
+    if hdr_end > 65536usize { return Err(Error.HeaderTooLarge); }
+    let ph = parseStrictHeaderBlock(raw[0usize..hdr_end], false)?;
+    let ParsedHeaders { start_line, headers: hdrs, has_cl, cl_val, is_chunked } = ph;
+    let st_parts = strings.split(start_line, " ");
     if st_parts.len() < 2usize { return Err(Error.MalformedResponse); }
-    var status: u16 = 0u16;
-    match parse.toU32(st_parts[1usize]) {
-        Ok(v) => { status = cast!(u16)(v); }
-        Err(_) => { return Err(Error.MalformedResponse); }
+    if !strings.startsWith(st_parts[0usize], "HTTP/") || st_parts[0usize].len() < 8usize {
+        return Err(Error.MalformedResponse);
     }
-
-    var hdrs = Headers.new();
-    for i in 1usize..lines.len() {
-        var hk = String.new();
-        var hv = String.new();
-        let ok = strings.splitOnce(lines[i], ":", func(a: in str, b: in str) {
-            hk = strings.trim(a);
-            hv = strings.trim(b);
-        });
-        if ok && hk.len() > 0usize { hdrs.add(hk, hv); }
+    // RFC 9110 §15: status code is a 3-digit integer in 100..=599 (guards u16 truncation)
+    if st_parts[1usize].len() != 3usize { return Err(Error.MalformedResponse); }
+    var status: u16 = 0u16;
+    match parseStrictU64Bytes(st_parts[1usize].bytes()) {
+        Some(v) => {
+            if v < 100u64 || v > 599u64 { return Err(Error.MalformedResponse); }
+            status = cast!(u16)(v);
+        }
+        None => { return Err(Error.MalformedResponse); }
     }
 
     var body = List.new!(u8)();
-    match hdrs.get("Transfer-Encoding") {
-        Some(te) => {
-            if strings.contains(strings.toAsciiLower(te), "chunked") {
-                body = decodeChunked(raw[body_start..raw.len()])?;
-            } else {
-                for i in body_start..raw.len() { body.push(raw[i]); }
+    let avail = raw.len() - body_start;
+    if is_chunked {
+        match decodeChunkedStreaming(raw[body_start..raw.len()], 0usize, false) {
+            ChunkStatus.Complete(decoded, consumed) => {
+                if consumed != avail { return Err(Error.MalformedResponse); }
+                body = decoded;
             }
+            ChunkStatus.Incomplete => { return Err(Error.MalformedResponse); }
+            ChunkStatus.Invalid(e) => { return Err(e); }
         }
-        None => {
-            for i in body_start..raw.len() { body.push(raw[i]); }
-        }
+    } else if has_cl {
+        if cl_val > cast!(u64)(avail) { return Err(Error.MalformedResponse); }
+        let cl = cast!(usize)(cl_val);
+        for i in 0usize..cl { body.push(raw[body_start + i]); }
+    } else {
+        for i in 0usize..avail { body.push(raw[body_start + i]); }
     }
     return Ok(Response { status: status, headers: hdrs, body: body });
 }
@@ -400,6 +650,7 @@ func matchRoute(pattern: in str, path: in str, out_params: inout List!(Param)) -
     if psegs.len() != tsegs.len() { return false; }
     for i in 0usize..psegs.len() {
         if strings.startsWith(psegs[i], ":") && psegs[i].len() > 1usize {
+            if tsegs[i].len() == 0usize { return false; }
             let key = sliceStr(psegs[i].bytes(), 1usize, psegs[i].len());
             out_params.push(Param { key: key, value: String.from(tsegs[i]) });
         } else if !strEq(psegs[i], tsegs[i]) {
@@ -451,17 +702,33 @@ pub func Client.new() -> Client {
     return Client { timeout_ms: 10000u64, max_response_bytes: 16777216usize };
 }
 
-func doRequestOn(self: in Client, conn: inout TcpStream, u: in url.Url, method: in str, body: in [u8]) -> Result!(Response, Error) {
-    let _ = conn.setTimeoutMs(self.timeout_ms);
+func formatClientRequestWire(u: in url.Url, port: u16, method: in str, body_len: usize) -> Result!(String, Error) {
+    if !isValidTokenBytes(method.bytes()) { return Err(Error.MalformedRequest); }
+    if u.host.len() == 0usize || hasCrlfOrNulBytes(u.host.bytes()) || hasWhitespaceOrCtlBytes(u.host.bytes()) {
+        return Err(Error.MalformedRequest);
+    }
+    if hasWhitespaceOrCtlBytes(u.path.bytes()) || hasWhitespaceOrCtlBytes(u.query.bytes()) {
+        return Err(Error.MalformedRequest);
+    }
     var req = String.from(method);
     req.push(' ');
     if u.path.len() == 0usize { req.push('/'); } else { req.pushStr(u.path); }
     if u.query.len() > 0usize { req.push('?'); req.pushStr(u.query); }
     req.pushStr(" HTTP/1.1\r\nHost: ");
     req.pushStr(u.host);
+    if port != 80u16 {
+        req.push(':');
+        req.pushStr(fmt.u64Str(cast!(u64)(port)));
+    }
     req.pushStr("\r\nContent-Length: ");
-    req.pushStr(fmt.u64Str(cast!(u64)(body.len())));
+    req.pushStr(fmt.u64Str(cast!(u64)(body_len)));
     req.pushStr("\r\nConnection: close\r\n\r\n");
+    return Ok(req);
+}
+
+func doRequestOn(self: in Client, conn: inout TcpStream, u: in url.Url, port: u16, method: in str, body: in [u8]) -> Result!(Response, Error) {
+    let _ = conn.setTimeoutMs(self.timeout_ms);
+    let req = formatClientRequestWire(u, port, method, body.len())?;
     match conn.writeAll(req.bytes()) {
         Ok(_) => {}
         Err(e) => { return Err(Error.IoError(e)); }
@@ -490,24 +757,42 @@ func doRequestOn(self: in Client, conn: inout TcpStream, u: in url.Url, method: 
 // Sends an HTTP/1.1 request with `method`, `url_str`, and `body`, returning the parsed `Response`.
 pub func doRequest(self: in Client, method: in str, url_str: in str, body: in [u8]) -> Result!(Response, Error) {
     var u = url.Url {
-        scheme: String.new(), host: String.new(), port: String.new(),
+        scheme: String.new(), userinfo: String.new(), host: String.new(), port: String.new(),
         path: String.new(), query: String.new(), fragment: String.new(),
     };
     match url.Url.parse(url_str) {
         Ok(parsed) => { u = parsed; }
         Err(e) => { return Err(Error.InvalidUrl(e)); }
     }
+    if !strEq(u.scheme, "http") {
+        return Err(Error.InvalidUrl(String.from("unsupported URL scheme (expected http)")));
+    }
+    if u.host.len() == 0usize {
+        return Err(Error.InvalidUrl(String.from("missing host")));
+    }
     var port: u16 = 80u16;
     if u.port.len() > 0usize {
         match parse.toU32(u.port) {
-            Ok(p) => { port = cast!(u16)(p); }
+            Ok(p) => {
+                if p == 0u32 || p > 65535u32 {
+                    return Err(Error.InvalidUrl(String.from("invalid port")));
+                }
+                port = cast!(u16)(p);
+            }
             Err(_) => { return Err(Error.InvalidUrl(String.from("invalid port"))); }
         }
     }
-    match net.TcpStream.connect(u.host, port) {
+    // Validate request wire formatting before connecting
+    let _ = formatClientRequestWire(u, port, method, body.len())?;
+
+    var connect_host = String.from(u.host);
+    if u.host.len() >= 2usize && strings.startsWith(u.host, "[") && strings.endsWith(u.host, "]") {
+        connect_host = sliceStr(u.host.bytes(), 1usize, u.host.len() - 1usize);
+    }
+    match net.TcpStream.connect(connect_host, port) {
         Ok(s) => {
             var conn = s;
-            return doRequestOn(self, conn, u, method, body);
+            return doRequestOn(self, conn, u, port, method, body);
         }
         Err(e) => { return Err(Error.IoError(e)); }
     }
@@ -532,7 +817,10 @@ pub func Server.new() -> Server {
     };
 }
 
-func formatResponseWire(resp: in Response) -> List!(u8) {
+func formatResponseWire(resp: in Response) -> Result!(List!(u8), Error) {
+    if resp.status < 100u16 || resp.status > 599u16 {
+        return Err(Error.MalformedResponse);
+    }
     var hdr = String.from("HTTP/1.1 ");
     hdr.pushStr(fmt.u64Str(cast!(u64)(resp.status)));
     hdr.push(' ');
@@ -540,83 +828,151 @@ func formatResponseWire(resp: in Response) -> List!(u8) {
     hdr.pushStr("\r\nContent-Length: ");
     hdr.pushStr(fmt.u64Str(cast!(u64)(resp.body.len())));
     hdr.pushStr("\r\nConnection: close\r\n");
+    var bad_hdr = false;
     for i in 0usize..resp.headers.items.len() {
         resp.headers.items.withRef(i, func(h: in Header) {
-            if !ascii.equalIgnoreCase(h.name, "Content-Length") {
+            if !isValidTokenBytes(h.name.bytes()) || hasCrlfOrNulBytes(h.value.bytes()) {
+                bad_hdr = true;
+            } else if !ascii.equalIgnoreCase(h.name, "Content-Length") {
                 hdr.pushStr(h.name);
                 hdr.pushStr(": ");
                 hdr.pushStr(h.value);
                 hdr.pushStr("\r\n");
             }
         });
+        if bad_hdr { return Err(Error.MalformedResponse); }
     }
     hdr.pushStr("\r\n");
     var out = List.withCap!(u8)(hdr.len() + resp.body.len());
     appendStrBytes(out, hdr.bytes());
     for i in 0usize..resp.body.len() { out.push(resp.body[i]); }
-    return out;
+    return Ok(out);
 }
 
 func appendStrBytes(dst: inout List!(u8), bs: in [u8]) {
     for i in 0usize..bs.len() { dst.push(bs[i]); }
 }
 
-// Reads a single HTTP/1.1 request from `stream`, dispatches it through `router`, and writes the response.
-pub func serveOne(self: in Server, stream: inout TcpStream, router: in Router) -> Result!(void, Error) {
+func trimConsumedPrefix(buf: inout List!(u8), consumed: usize) {
+    if consumed == 0usize { return; }
+    if consumed >= buf.len() {
+        buf.clear();
+        return;
+    }
+    let rem = buf.len() - consumed;
+    var next = List.withCap!(u8)(rem);
+    for i in consumed..buf.len() { next.push(buf[i]); }
+    buf = next;
+}
+
+// Reads and serves a single HTTP/1.1 request from `stream`, using `buf` to retain any pipelined trailing bytes cleanly.
+func serveOneWithBuf(self: in Server, stream: inout TcpStream, router: in Router, buf: inout List!(u8)) -> Result!(void, Error) {
     let _ = stream.setTimeoutMs(self.read_timeout_ms);
-    var raw = List.new!(u8)();
     var chunk: [4096]u8 = [0u8; 4096];
-    var hdr_end_opt: Option!(usize) = None;
-    var expected_body: usize = 0usize;
-    while true {
-        match stream.read(chunk) {
-            Ok(n) => {
-                if n == 0usize { break; }
-                for i in 0usize..n { raw.push(chunk[i]); }
-                if hdr_end_opt.isNone() {
-                    if raw.len() > self.max_header_bytes { return Err(Error.HeaderTooLarge); }
-                    match bytes.find(raw, "\r\n\r\n".bytes()) {
-                        Some(idx) => {
-                            hdr_end_opt = Some(idx);
-                            // Check Content-Length
-                            match Request.parse(raw[0usize..(idx + 4usize)]) {
-                                Ok(r) => {
-                                    match r.headers.get("Content-Length") {
-                                        Some(cl) => {
-                                            match parse.toU64(cl) {
-                                                Ok(v) => { expected_body = cast!(usize)(v); }
-                                                Err(_) => {}
-                                            }
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                Err(_) => {}
-                            }
-                            if expected_body > self.max_body_bytes { return Err(Error.BodyTooLarge); }
-                        }
-                        None => {}
-                    }
+
+    // Phase 1: read until "\r\n\r\n" within max_header_bytes
+    var hdr_end: usize = 0usize;
+    var found_hdr = false;
+    while !found_hdr {
+        match bytes.find(buf, "\r\n\r\n".bytes()) {
+            Some(idx) => {
+                if idx > self.max_header_bytes { return Err(Error.HeaderTooLarge); }
+                hdr_end = idx;
+                found_hdr = true;
+            }
+            None => {
+                if buf.len() > self.max_header_bytes + 4usize {
+                    return Err(Error.HeaderTooLarge);
                 }
-                match hdr_end_opt {
-                    Some(he) => {
-                        if raw.len() >= he + 4usize + expected_body { break; }
+                match stream.read(chunk) {
+                    Ok(n) => {
+                        if n == 0usize { return Err(Error.MalformedRequest); }
+                        for i in 0usize..n { buf.push(chunk[i]); }
                     }
-                    None => {}
+                    Err(e) => { return Err(Error.IoError(e)); }
                 }
             }
-            Err(e) => { return Err(Error.IoError(e)); }
         }
     }
-    var req = Request.parse(raw)?;
+
+    let body_start = hdr_end + 4usize;
+    let (method, path, query, version, ph) = parseRequestHead(buf[0usize..hdr_end])?;
+    let ParsedHeaders { start_line: _sl, headers: hdrs, has_cl, cl_val, is_chunked } = ph;
+
+    // Phase 2: read body according to Transfer-Encoding: chunked or Content-Length
+    var req_body = List.new!(u8)();
+    var total_consumed: usize = body_start;
+
+    if is_chunked {
+        while true {
+            match decodeChunkedStreaming(buf[body_start..buf.len()], self.max_body_bytes, true) {
+                ChunkStatus.Complete(decoded, chunk_consumed) => {
+                    req_body = decoded;
+                    total_consumed = body_start + chunk_consumed;
+                    break;
+                }
+                ChunkStatus.Invalid(e) => { return Err(e); }
+                ChunkStatus.Incomplete => {
+                    // Guard raw chunked wire buffer against unbounded overhead DoS
+                    let raw_body_so_far = buf.len() - body_start;
+                    if raw_body_so_far > self.max_body_bytes && raw_body_so_far - self.max_body_bytes > 65536usize {
+                        return Err(Error.BodyTooLarge);
+                    }
+                    match stream.read(chunk) {
+                        Ok(n) => {
+                            if n == 0usize { return Err(Error.MalformedRequest); }
+                            for i in 0usize..n { buf.push(chunk[i]); }
+                        }
+                        Err(e) => { return Err(Error.IoError(e)); }
+                    }
+                }
+            }
+        }
+    } else if has_cl {
+        if cl_val > cast!(u64)(self.max_body_bytes) {
+            return Err(Error.BodyTooLarge);
+        }
+        let expected_body = cast!(usize)(cl_val);
+        while buf.len() - body_start < expected_body {
+            match stream.read(chunk) {
+                Ok(n) => {
+                    if n == 0usize { return Err(Error.MalformedRequest); }
+                    for i in 0usize..n { buf.push(chunk[i]); }
+                }
+                Err(e) => { return Err(Error.IoError(e)); }
+            }
+        }
+        req_body = List.withCap!(u8)(expected_body);
+        for i in 0usize..expected_body { req_body.push(buf[body_start + i]); }
+        total_consumed = body_start + expected_body;
+    }
+
+    // Preserve any pipelined trailing bytes for subsequent requests
+    trimConsumedPrefix(buf, total_consumed);
+
+    var req = Request {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: hdrs,
+        body: req_body,
+        params: List.new!(Param)(),
+    };
     var rw = ResponseWriter.new();
     router.serve(req, rw);
     let resp = rw.intoResponse();
-    let wire = formatResponseWire(resp);
+    let wire = formatResponseWire(resp)?;
     match stream.writeAll(wire) {
         Ok(_) => { return Ok(()); }
         Err(e) => { return Err(Error.IoError(e)); }
     }
+}
+
+// Reads a single HTTP/1.1 request from `stream`, dispatches it through `router`, and writes the response.
+pub func serveOne(self: in Server, stream: inout TcpStream, router: in Router) -> Result!(void, Error) {
+    var buf = List.new!(u8)();
+    return serveOneWithBuf(self, stream, router, buf);
 }
 
 // Accepts and serves connections on `listener` until `ctx` is cancelled.

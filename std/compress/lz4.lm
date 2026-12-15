@@ -106,32 +106,44 @@ pub func decompress(src: in [u8], maxOutputBytes: usize) -> Result!(List!(u8), E
                 if pos >= src.len() { return Err(Error.UnexpectedEof); }
                 let b = src[pos];
                 pos += 1usize;
-                lit_len += cast!(usize)(b);
+                let bv = cast!(usize)(b);
+                if lit_len > src.len() - pos || bv > (src.len() - pos) - lit_len {
+                    return Err(Error.UnexpectedEof);
+                }
+                lit_len += bv;
                 if b < 255u8 { break; }
             }
         }
-        if pos + lit_len > src.len() { return Err(Error.UnexpectedEof); }
-        if out.len() + lit_len > maxOutputBytes { return Err(Error.OutputLimitExceeded); }
+        if lit_len > src.len() - pos { return Err(Error.UnexpectedEof); }
+        if lit_len > maxOutputBytes - out.len() { return Err(Error.OutputLimitExceeded); }
         for i in 0usize..lit_len { out.push(src[pos + i]); }
         pos += lit_len;
-        if pos >= src.len() { break; }
+        if pos >= src.len() {
+            if (token & 0x0Fu8) != 0u8 { return Err(Error.UnexpectedEof); }
+            break;
+        }
 
-        if pos + 2usize > src.len() { return Err(Error.UnexpectedEof); }
+        if src.len() - pos < 2usize { return Err(Error.UnexpectedEof); }
         let offset = cast!(usize)(src[pos]) | (cast!(usize)(src[pos + 1usize]) << 8usize);
         pos += 2usize;
         if offset == 0usize || offset > out.len() { return Err(Error.InvalidOffset); }
 
+        let rem_out = maxOutputBytes - out.len();
         var match_len = cast!(usize)(token & 0x0Fu8) + 4usize;
         if (token & 0x0Fu8) == 15u8 {
             while true {
                 if pos >= src.len() { return Err(Error.UnexpectedEof); }
                 let b = src[pos];
                 pos += 1usize;
-                match_len += cast!(usize)(b);
+                let bv = cast!(usize)(b);
+                if match_len > rem_out || bv > rem_out - match_len {
+                    return Err(Error.OutputLimitExceeded);
+                }
+                match_len += bv;
                 if b < 255u8 { break; }
             }
         }
-        if out.len() + match_len > maxOutputBytes { return Err(Error.OutputLimitExceeded); }
+        if match_len > rem_out { return Err(Error.OutputLimitExceeded); }
         for _ in 0usize..match_len {
             let b = out[out.len() - offset];
             out.push(b);

@@ -15,7 +15,10 @@ import ast.{
     DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_INTERFACE, DECL_IMPL, DECL_TYPE_ALIAS, DECL_CONST, DECL_EXTERN,
     TYEXPR_PATH
 };
-import module.{ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphApplyMappings};
+import module.{
+    ModGraph, ModMapping, manifestLoad, modGraphNew, modGraphLoadSingle, modGraphLoadTest,
+    modGraphApplyMappings, isTestFilePath
+};
 import types.{
     TypeId, SymId, TypeCtx, tyCtxNew, typeToStr, typeEq,
     TY_ERROR, TY_CHAR, TY_STR, TY_CSTR, TY_ARRAY, TY_SLICE, TY_PTR, TY_STRUCT, TY_ENUM, TY_PARAM, TY_IFACE,
@@ -47,9 +50,18 @@ import std.json.{
 // URI <-> filesystem path conversion
 // =========================================================================
 
-func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
-    if lo >= hi || hi > bs.len() { return String.new(); }
-    return String.fromUtf8(bs[lo..hi]).orPanic("lsp slice");
+func sliceStr(bs: in [u8], lo_in: usize, hi_in: usize) -> String {
+    var lo = lo_in;
+    var hi = hi_in;
+    if hi > bs.len() { hi = bs.len(); }
+    // Snap lo/hi onto UTF-8 scalar boundaries (skip continuation bytes 0x80..0xBF)
+    while lo < hi && (bs[lo] & 0xC0u8) == 0x80u8 { lo += 1usize; }
+    while hi > lo && hi < bs.len() && (bs[hi] & 0xC0u8) == 0x80u8 { hi -= 1usize; }
+    if lo >= hi { return String.new(); }
+    match String.fromUtf8(bs[lo..hi]) {
+        Ok(s) => { return s; }
+        Err(_) => { return String.new(); }
+    }
 }
 
 func decHexDigit(b: u8) -> Option!(u8) {
@@ -96,19 +108,43 @@ func uriToPath(uri: in str) -> String {
     return String.from(uri);
 }
 
+func hexDigitUpper(n: u8) -> char {
+    if n < 10u8 { return cast!(char)(48u8 + n); }
+    return cast!(char)(55u8 + n);
+}
+
+func appendEncodedUriPathBytes(bs: in [u8], out: inout String) {
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+                   (b >= 48u8 && b <= 57u8) || b == 47u8 || b == 45u8 ||
+                   b == 46u8 || b == 95u8 || b == 126u8 || b == 58u8 ||
+                   b == 64u8 || b == 43u8 || b == 33u8 || b == 36u8 ||
+                   b == 38u8 || b == 39u8 || b == 40u8 || b == 41u8 ||
+                   b == 42u8 || b == 44u8 || b == 59u8 || b == 61u8;
+        if safe {
+            out.push(cast!(char)(b));
+        } else {
+            out.push('%');
+            out.push(hexDigitUpper((b >> 4u8) & 0x0Fu8));
+            out.push(hexDigitUpper(b & 0x0Fu8));
+        }
+    }
+}
+
 func pathToUri(p: in str) -> String {
     if strings.startsWith(p, "file://") { return String.from(p); }
-    var out = String.from("file://");
+    var full = String.from(p);
     if !strings.startsWith(p, "/") {
         match os.cwd() {
             Ok(c) => {
-                out.pushStr(path.join(c, p));
-                return out;
+                full = path.join(c, p);
             }
             Err(_) => {}
         }
     }
-    out.pushStr(p);
+    var out = String.from("file://");
+    appendEncodedUriPathBytes(full.bytes(), out);
     return out;
 }
 
@@ -299,6 +335,15 @@ struct Analysis {
     loaded: bool,
 }
 
+func computeTestSibling(fp: in str) -> String {
+    let fname = path.fileName(fp);
+    if fname.len() <= 8usize || !strings.endsWith(fname, "_test.lm") { return String.new(); }
+    var cand = sliceStr(fp.bytes(), 0usize, fp.len() - 8usize);
+    cand.pushStr(".lm");
+    if fs.isFile(cand) { return cand; }
+    return String.new();
+}
+
 func analyzeContent(st: in LspState, fp: in str, content: in str) -> Analysis {
     var pool = strPoolNew();
     var sm = srcMgrNew();
@@ -321,7 +366,13 @@ func analyzeContent(st: in LspState, fp: in str, content: in str) -> Analysis {
         Err(_) => {}
     }
     modGraphApplyMappings(mg, st.cli_mod_maps);
-    let loaded = modGraphLoadSingle(mg, fp, ast, sm, pool, diags);
+    var loaded = false;
+    if isTestFilePath(fp) {
+        let sib = computeTestSibling(fp);
+        loaded = modGraphLoadTest(mg, fp, sib, ast, sm, pool, diags);
+    } else {
+        loaded = modGraphLoadSingle(mg, fp, ast, sm, pool, diags);
+    }
     var tc = tyCtxNew();
     var s = semaNew(tc, pool);
     if loaded && mg.root_mod >= 0 {
@@ -2449,7 +2500,7 @@ func resolveFieldAt(an: in Analysis, line1: i32, col1: i32) -> Option!((SymId, i
             if d.kind == DECL_STRUCT && d.sym_id >= 0 {
                 for fi in 0..d.list1.count {
                     let fd = an.ast.fields[cast!(usize)(d.list1.start + fi)];
-                    if fd.span.file_id == an.root_fid && fd.span.line == line1 {
+                    if spanContains(fd.span, an.root_fid, line1, col1) {
                         return Some((d.sym_id, fi, strClone(an.pool, fd.name_id)));
                     }
                 }
@@ -2702,14 +2753,39 @@ func collectSymRefs(an: in Analysis, target_sym: SymId, include_decl: bool) -> L
         }
     }
 
-    // 4. TypeExpr paths for nominal types / aliases
+    // 4. TypeExpr paths for nominal types / aliases (verify resolved symbol matches target_sym)
     if tsi.kind == SYM_STRUCT || tsi.kind == SYM_ENUM || tsi.kind == SYM_INTERFACE || tsi.kind == SYM_TYPE_ALIAS {
         for i in 0usize..an.ast.texprs.len() {
             let te = an.ast.texprs[i];
             if te.kind == TYEXPR_PATH && te.segs.count > 0 {
                 let last_seg = an.ast.ints[cast!(usize)(te.segs.start + te.segs.count - 1)];
-                if strEq(strClone(an.pool, last_seg), tname) {
+                if strEq(strClone(an.pool, last_seg), tname) && resolveTypeExprSym(an, te) == target_sym {
                     pushUniqueSpan(refs, makeIdentSpan(an, te.span, tname, true));
+                }
+            }
+        }
+    }
+
+    // 5. Explicit import items `import mod.{TargetSym};`
+    if tsi.kind != SYM_VAR && tsi.kind != SYM_PARAM &&
+       tsi.mod_id >= 0 && cast!(usize)(tsi.mod_id) < an.ast.mods.len() {
+        let def_mod_name = strClone(an.pool, an.ast.mods[cast!(usize)(tsi.mod_id)].name_id);
+        let def_mod_short = shortModName(def_mod_name);
+        for ii in 0usize..an.ast.imports.len() {
+            let imp = an.ast.imports[ii];
+            if imp.items.count <= 0 { continue; }
+            var imp_path = String.new();
+            for pi in 0..imp.path.count {
+                if pi > 0 { imp_path.push('.'); }
+                strPushTo(an.pool, an.ast.ints[cast!(usize)(imp.path.start + pi)], imp_path);
+            }
+            if !strEq(imp_path, def_mod_name) && !strEq(shortModName(imp_path), def_mod_short) {
+                continue;
+            }
+            for k in 0..imp.items.count {
+                let it_id = an.ast.ints[cast!(usize)(imp.items.start + k)];
+                if it_id == tsi.name_id {
+                    pushUniqueSpan(refs, makeIdentSpan(an, imp.span, tname, true));
                 }
             }
         }
@@ -2852,6 +2928,97 @@ func shortModName(full_name: in str) -> String {
     return res;
 }
 
+func lineContainsIdentBytes(lbs: in [u8], sbs: in [u8]) -> bool {
+    var pos: usize = 0usize;
+    while pos + sbs.len() <= lbs.len() {
+        if lbs[pos] == 47u8 && pos + 1usize < lbs.len() && lbs[pos + 1usize] == 47u8 { break; }
+        var matched = true;
+        for k in 0usize..sbs.len() {
+            if lbs[pos + k] != sbs[k] { matched = false; break; }
+        }
+        if matched {
+            let left_ok = (pos == 0usize) || !isIdentByte(lbs[pos - 1usize]);
+            let right_ok = (pos + sbs.len() == lbs.len()) || !isIdentByte(lbs[pos + sbs.len()]);
+            if left_ok && right_ok { return true; }
+        }
+        pos += 1usize;
+    }
+    return false;
+}
+
+func fileImportsSymBare(fcontent: in str, mod_full: in str, mod_short: in str, sym_name: in str) -> bool {
+    let lines = strings.splitLines(fcontent);
+    var p1 = String.from("import ");
+    p1.pushStr(mod_full);
+    p1.pushStr(".{");
+    var p2 = String.from("import ");
+    p2.pushStr(mod_short);
+    p2.pushStr(".{");
+    var in_target_imp = false;
+    for i in 0usize..lines.len() {
+        let tr = strings.trim(lines[i]);
+        if !in_target_imp {
+            if strings.startsWith(tr, p1) || strings.startsWith(tr, p2) {
+                in_target_imp = true;
+            } else {
+                continue;
+            }
+        }
+        if lineContainsIdentBytes(tr.bytes(), sym_name.bytes()) { return true; }
+        if strings.contains(tr, "}") || strings.contains(tr, ";") {
+            in_target_imp = false;
+        }
+    }
+    return false;
+}
+
+func isPathUnderDir(file_path: in str, dir_path: in str) -> bool {
+    if dir_path.len() == 0usize { return false; }
+    var norm_f = path.normalize(file_path);
+    var norm_d = path.normalize(dir_path);
+    if !strings.startsWith(norm_d, "/") {
+        match os.cwd() {
+            Ok(c) => { norm_d = path.normalize(path.join(c, norm_d)); }
+            Err(_) => {}
+        }
+    }
+    if !strings.startsWith(norm_f, "/") {
+        match os.cwd() {
+            Ok(c) => { norm_f = path.normalize(path.join(c, norm_f)); }
+            Err(_) => {}
+        }
+    }
+    if strEq(norm_f, norm_d) { return true; }
+    var pref = String.from(norm_d);
+    if !strings.endsWith(pref, "/") { pref.push('/'); }
+    return strings.startsWith(norm_f, pref);
+}
+
+func filterRenameLocs(st: in LspState, locs: in List!(RefLoc)) -> List!(RefLoc) {
+    var out = List.new!(RefLoc)();
+    for i in 0usize..locs.len() {
+        var keep = false;
+        var u = String.new();
+        var l0: i64 = 0i64;
+        var c0: i64 = 0i64;
+        var ec0: i64 = 0i64;
+        locs.withRef(i, func(rl: in RefLoc) {
+            let fp = uriToPath(rl.uri);
+            if !isPathUnderDir(fp, st.std_dir) {
+                keep = true;
+                u = rl.uri.clone();
+                l0 = rl.line0;
+                c0 = rl.col0;
+                ec0 = rl.end_col0;
+            }
+        });
+        if keep {
+            out.push(RefLoc { uri: u, line0: l0, col0: c0, end_col0: ec0 });
+        }
+    }
+    return out;
+}
+
 func appendWorkspaceRefs(st: in LspState, an: in Analysis, target_sym: SymId, cur_uri: in str, out: inout List!(RefLoc)) {
     if target_sym < 0 || cast!(usize)(target_sym) >= an.tc.syms.len() { return; }
     let tsi = an.tc.syms[cast!(usize)(target_sym)];
@@ -2902,8 +3069,8 @@ func appendWorkspaceRefs(st: in LspState, an: in Analysis, target_sym: SymId, cu
                 imp_short_pat.pushStr(mod_short);
                 let imports_mod = strings.contains(fcontent, imp_mod_pat) || strings.contains(fcontent, imp_short_pat);
                 if !imports_mod { continue; }
-                // Check if symbol is directly imported via `{..., tname, ...}`
-                let allow_bare = strings.contains(fcontent, "{") && strings.contains(fcontent, tname);
+                // Check if symbol is directly imported via `import mod.{..., tname, ...}`
+                let allow_bare = fileImportsSymBare(fcontent, mod_full, mod_short, tname);
                 scanCodeIdentBytes(fcontent.bytes(), tname.bytes(), mod_short.bytes(), allow_bare, furi, out);
             }
         }
@@ -3090,6 +3257,8 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
             resp.arrayPush(sig_trigs, trig_cm);
             resp.objectSet(sig_o, "triggerCharacters", sig_trigs);
 
+            let pos_enc = resp.addStr("utf-8");
+            resp.objectSet(caps, "positionEncoding", pos_enc);
             resp.objectSet(caps, "textDocumentSync", sync_v);
             resp.objectSet(caps, "hoverProvider", hov_v);
             resp.objectSet(caps, "definitionProvider", def_v);
@@ -3157,7 +3326,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                                                 match req.getStrField(chg, "text") {
                                                     Some(txt) => {
                                                         upsertDoc(st, uri, txt);
-                                                        if st.has_cache && strEq(st.cache_uri, uri) {
+                                                        if st.has_cache {
                                                             st.cache_dirty = true;
                                                         }
                                                         // Live diagnostics on every keystroke for fast projects;
@@ -3204,8 +3373,8 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                     match extractUriParam(req, p) {
                         Some(uri) => {
                             removeDoc(st, uri);
-                            if st.has_cache && strEq(st.cache_uri, uri) {
-                                st.has_cache = false;
+                            if st.has_cache {
+                                if strEq(st.cache_uri, uri) { st.has_cache = false; }
                                 st.cache_dirty = true;
                             }
                             clearDiagnostics(so, uri);
@@ -3321,7 +3490,7 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                                             if !strEq(content, formatted) {
                                                 let ed = resp.addObject();
                                                 let lines = countLines(content);
-                                                let rg = addRange(resp, 0i64, 0i64, lines, 0i64);
+                                                let rg = addRange(resp, 0i64, 0i64, lines + 1i64, 0i64);
                                                 let nt = resp.addStr(formatted);
                                                 resp.objectSet(ed, "range", rg);
                                                 resp.objectSet(ed, "newText", nt);
@@ -3533,7 +3702,8 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                                                 let (fsym, fidx, fname) = fpr;
                                                 if fsym >= 0 && cast!(usize)(fsym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(fsym)].is_builtin {
                                                     let fspans = collectFieldRefs(st.cache, fsym, fidx, fname, true);
-                                                    let rlocs = spansToRefLocs(st.cache, fspans);
+                                                    let raw_locs = spansToRefLocs(st.cache, fspans);
+                                                    let rlocs = filterRenameLocs(st, raw_locs);
                                                     res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
                                                 }
                                             }
@@ -3541,8 +3711,9 @@ pub func runLspCommand(std_dir: in str, cli_mod_maps: own List!(ModMapping)) -> 
                                                 let sym = resolveSymAt(st.cache, l1, c1);
                                                 if sym >= 0 && cast!(usize)(sym) < st.cache.tc.syms.len() && !st.cache.tc.syms[cast!(usize)(sym)].is_builtin {
                                                     let spans = collectSymRefs(st.cache, sym, true);
-                                                    var rlocs = spansToRefLocs(st.cache, spans);
-                                                    appendWorkspaceRefs(st, st.cache, sym, uri, rlocs);
+                                                    var raw_locs = spansToRefLocs(st.cache, spans);
+                                                    appendWorkspaceRefs(st, st.cache, sym, uri, raw_locs);
+                                                    let rlocs = filterRenameLocs(st, raw_locs);
                                                     res_node = buildRenameFromRefLocs(resp, rlocs, new_name);
                                                 }
                                             }

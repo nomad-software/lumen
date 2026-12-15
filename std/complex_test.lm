@@ -122,4 +122,47 @@ func testComplex32AllOperations() {
     assert.approxEq(cast!(f64)(Complex32.new(0.0f32, 1.0f32).arg()), math.PI * 0.5, 1e-5, "arg32 +i");
     assert.approxEq(cast!(f64)(Complex32.new(-1.0f32, 0.0f32).arg()), math.PI, 1e-5, "arg32 -1");
     assert.approxEq(cast!(f64)(Complex32.new(0.0f32, -1.0f32).arg()), -math.PI * 0.5, 1e-5, "arg32 -i");
+
+    // Complex32.fromPolar and Complex32.exp
+    let p32 = Complex32.fromPolar(5.0f32, cast!(f32)(math.PI / 3.0));
+    assert.approxEq(cast!(f64)(p32.re), 2.5, 1e-5, "Complex32.fromPolar re");
+    assert.approxEq(cast!(f64)(p32.im), 5.0 * math.sqrtF64(3.0) * 0.5, 1e-5, "Complex32.fromPolar im");
+
+    let e32 = Complex32.new(0.0f32, cast!(f32)(math.PI)).exp();
+    assert.approxEq(cast!(f64)(e32.re), -1.0, 1e-5, "Complex32.exp(i*pi) re");
+    assert.approxEq(cast!(f64)(e32.im), 0.0, 1e-5, "Complex32.exp(i*pi) im");
+}
+
+@test
+func testSmithScaledDivisionExtremeMagnitudes() {
+    // Huge components (naive c^2 + d^2 overflows to +Inf -> NaN)
+    let huge = Complex64.new(1e300, 1e300);
+    let qh = huge.div(huge);
+    assert.approxEq(qh.re, 1.0, 1e-12, "huge/huge re");
+    assert.approxEq(qh.im, 0.0, 1e-12, "huge/huge im");
+
+    // Huge imaginary-dominant denominator (|d| > |c| branch)
+    let qh2 = Complex64.new(2e300, 4e300).div(Complex64.new(1e300, 3e300));
+    // (2+4i)/(1+3i) = (14 - 2i)/10 = 1.4 - 0.2i
+    assert.approxEq(qh2.re, 1.4, 1e-12, "huge |d|>|c| re");
+    assert.approxEq(qh2.im, -0.2, 1e-12, "huge |d|>|c| im");
+
+    // Tiny components (naive c^2 + d^2 underflows to 0.0 -> NaN)
+    let tiny_a = Complex64.new(1e-300, 2e-300);
+    let tiny_b = Complex64.new(1e-300, 1e-300);
+    let qt = tiny_a.div(tiny_b);
+    assert.approxEq(qt.re, 1.5, 1e-12, "tiny/tiny re");
+    assert.approxEq(qt.im, 0.5, 1e-12, "tiny/tiny im");
+
+    // Complex32 huge and tiny components
+    let h32 = Complex32.new(3e38f32, 3e38f32);
+    let qh32 = h32.div(h32);
+    assert.approxEq(cast!(f64)(qh32.re), 1.0, 1e-5, "Complex32 huge/huge re");
+    assert.approxEq(cast!(f64)(qh32.im), 0.0, 1e-5, "Complex32 huge/huge im");
+
+    let t32_a = Complex32.new(1e-35f32, 2e-35f32);
+    let t32_b = Complex32.new(1e-35f32, 1e-35f32);
+    let qt32 = t32_a.div(t32_b);
+    assert.approxEq(cast!(f64)(qt32.re), 1.5, 1e-5, "Complex32 tiny/tiny re");
+    assert.approxEq(cast!(f64)(qt32.im), 0.5, 1e-5, "Complex32 tiny/tiny im");
 }

@@ -138,8 +138,15 @@ func testParseErrorsAndTypoSuggestions() {
     let e7 = assert.isErr(p.parse(a7[0usize..a7.len()]), "missing short opt value");
     assert.contains(e7, "option '-o' requires a value", "missing short opt msg");
 
-    // Passing a flag as --flag=val fails as unknown option with suggestion to the flag name
+    // Passing a flag as --flag=val fails as unknown option explaining it does not take a value (no circular suggestion)
     let a8 = pushStrs2("--verbose=1", "extra");
     let e8 = assert.isErr(p.parse(a8[0usize..a8.len()]), "flag with = fails as unknown option");
     assert.contains(e8, "unknown option '--verbose'", "flag with = msg");
+    assert.notContains(e8, "did you mean '--verbose'?", "no circular suggestion for known flag with =val");
+
+    // Typo on a flag with =val strips =val before matching flag names
+    let a9 = makeArgs("--verbos=true");
+    let e9 = assert.isErr(p.parse(a9[0usize..a9.len()]), "typo flag with =val Err");
+    assert.contains(e9, "unknown option '--verbos'", "typo flag=val msg");
+    assert.contains(e9, "did you mean '--verbose'?", "typo flag=val suggests --verbose");
 }

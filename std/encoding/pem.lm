@@ -40,8 +40,37 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
     return String.fromUtf8(bs[lo..hi]).orPanic("pem slice");
 }
 
-// Decodes the first PEM block found in `src`, ignoring any surrounding preamble or trailing text.
-// Returns an error string if no matching `BEGIN`/`END` block is found or if its Base64 payload is invalid.
+func isValidLabelBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    if bs[0usize] == 32u8 || bs[bs.len() - 1usize] == 32u8 { return false; }
+    if bs[0usize] == 45u8 || bs[bs.len() - 1usize] == 45u8 { return false; }
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b < 0x20u8 || b > 0x7Eu8 { return false; }
+    }
+    return true;
+}
+
+func isValidLabel(label: in str) -> bool {
+    if label.len() == 0usize { return false; }
+    if strings.contains(label, "-----") { return false; }
+    return isValidLabelBytes(label.bytes());
+}
+
+func parseBeginLabel(line: in str) -> Option!(String) {
+    if strings.startsWith(line, "-----BEGIN ") && strings.endsWith(line, "-----") && line.len() > 16usize {
+        let cand = sliceStr(line.bytes(), 11usize, line.len() - 5usize);
+        if isValidLabel(cand) {
+            return Some(cand);
+        }
+    }
+    return None;
+}
+
+// Decodes the first valid PEM block found in `src`, ignoring surrounding preamble, trailing text,
+// and unclosed `-----BEGIN ...-----` lines preceding a valid block.
+// Rejects labels containing embedded `-----` delimiters and returns an error if no valid block is found
+// or if its Base64 payload is invalid.
 pub func decode(src: in str) -> Result!(Block, String) {
     let lines = strings.splitLines(src);
     var in_block = false;
@@ -49,12 +78,17 @@ pub func decode(src: in str) -> Result!(Block, String) {
     var b64 = String.new();
     for i in 0usize..lines.len() {
         let line = strings.trim(lines[i]);
-        if !in_block {
-            if strings.startsWith(line, "-----BEGIN ") && strings.endsWith(line, "-----") && line.len() > 16usize {
-                btype = sliceStr(line.bytes(), 11usize, line.len() - 5usize);
+        match parseBeginLabel(line) {
+            Some(new_label) => {
+                // Start a fresh candidate block (prevents an unclosed BEGIN from swallowing subsequent valid blocks)
+                btype = new_label;
+                b64 = String.new();
                 in_block = true;
+                continue;
             }
-        } else {
+            None => {}
+        }
+        if in_block {
             var expected_end = String.from("-----END ");
             expected_end.pushStr(btype);
             expected_end.pushStr("-----");

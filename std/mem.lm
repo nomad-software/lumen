@@ -49,35 +49,31 @@ pub func swap!(T)(a: inout T, b: inout T) {
 // Wrapper holding a possibly uninitialized value of type `T`.
 pub struct MaybeUninit!(T) {
     slot: Option!(T),
+    has_raw: bool,
 }
 
 // Creates a new `MaybeUninit!(T)` in the uninitialized state.
 pub func MaybeUninit.uninit!(T)() -> MaybeUninit!(T) {
     let empty: Option!(T) = None;
-    return MaybeUninit!(T) { slot: empty };
+    return MaybeUninit!(T) { slot: empty, has_raw: false };
 }
 
 // Creates a new `MaybeUninit!(T)` already initialized with `val`.
 pub func MaybeUninit.new!(T)(val: own T) -> MaybeUninit!(T) {
-    return MaybeUninit!(T) { slot: Some(val) };
+    return MaybeUninit!(T) { slot: Some(val), has_raw: false };
 }
 
 // Initializes (or overwrites) the storage of `self` with `val`.
 pub func write!(T)(self: inout MaybeUninit!(T), val: own T) {
     self.slot = Some(val);
+    self.has_raw = false;
 }
 
-// Returns a mutable raw pointer to the payload slot of `self`.
-// If `self` is currently uninitialized, prepares an uninitialized slot so the caller may write a valid `T`
-// through the returned pointer before calling `assumeInit`.
-pub func asMutPtr!(T)(self: inout MaybeUninit!(T)) -> *inout T {
-    if self.slot.isNone() {
-        self.slot = Some(unsafe(__uninit!(T)()));
-    }
+func optionPayloadPtr!(T)(opt: inout Option!(T)) -> *inout T {
     unsafe {
-        let p = __addrOfMut!(Option!(T))(self.slot);
-        // Option!(T) layout in C is { int tag; union { struct { T f0; } v0; } u; }.
-        // Aligning past sizeof(int) yields the exact address of u.v0.f0.
+        let p = __addrOfMut!(Option!(T))(opt);
+        // Option!(T) layout in C is { int32_t tag; union { struct { T f0; } v0; } u; }.
+        // Aligning past sizeof(i32) yields the exact address of u.v0.f0.
         let a = __alignOf!(T)();
         var off = __sizeOf!(i32)();
         if a > 1usize {
@@ -88,11 +84,31 @@ pub func asMutPtr!(T)(self: inout MaybeUninit!(T)) -> *inout T {
     }
 }
 
+// Returns a mutable raw pointer to the payload slot of `self`.
+// Does not mark `self` as owned-initialized in `Option!(T)` so dropping an uninitialized
+// `MaybeUninit!(T)` after calling `asMutPtr` never runs `T`'s destructor on uninitialized bytes.
+pub func asMutPtr!(T)(self: inout MaybeUninit!(T)) -> *inout T {
+    if self.slot.isNone() {
+        self.has_raw = true;
+    }
+    return optionPayloadPtr!(T)(self.slot);
+}
+
 // Consumes `self` and extracts the initialized value of type `T`.
 // Panics if `self` has never been initialized via `MaybeUninit.new`, `write`, or `asMutPtr`.
 pub func assumeInit!(T)(self: own MaybeUninit!(T)) -> T {
-    let MaybeUninit { slot } = self;
-    return slot.orPanic("MaybeUninit.assumeInit called on uninitialized value");
+    if self.slot.isSome() {
+        let MaybeUninit { slot, has_raw: _ } = self;
+        return slot.orPanic("MaybeUninit.assumeInit called on uninitialized value");
+    }
+    if self.has_raw {
+        var owned = self;
+        let p = optionPayloadPtr!(T)(owned.slot);
+        let val = unsafe(__ptrRead!(T)(cast!(*const T)(p)));
+        forget!(MaybeUninit!(T))(owned);
+        return val;
+    }
+    panic("MaybeUninit.assumeInit called on uninitialized value");
 }
 
 // Core primitive for interior mutability, allowing raw mutable pointer access through a shared reference.

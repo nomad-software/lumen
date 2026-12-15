@@ -1,0 +1,6 @@
+// EXPECT_ERROR: overflow
+func main() -> i32 {
+    let x = 1e9999;
+    if x > 0.0 { return 1; }
+    return 0;
+}

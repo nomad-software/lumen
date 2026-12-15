@@ -57,6 +57,15 @@ func testUnescapeNumericDecimalAndHex() {
     assert.eqStr(unescape("&#x20ac;&#X20AC;"), "€€", "hex euro");
     assert.eqStr(unescape("&#x1f600;&#X1F600;"), "😀😀", "hex emoji");
     assert.eqStr(unescape("&#x10FFFF;"), scalarStr(0x10FFFFu32), "hex max unicode scalar");
+
+    // Leading zeros in decimal and hex numeric entities
+    assert.eqStr(unescape("&#0065;"), "A", "decimal with leading zeros");
+    assert.eqStr(unescape("&#0000000065;"), "A", "decimal with many leading zeros");
+    assert.eqStr(unescape("&#x0041;"), "A", "hex with leading zeros");
+    assert.eqStr(unescape("&#x0000041;"), "A", "hex with many leading zeros");
+    assert.eqStr(unescape("&#X00000020AC;"), "€", "upper hex with leading zeros");
+    assert.eqStr(unescape("&#0000;"), scalarStr(0u32), "all-zero decimal entity");
+    assert.eqStr(unescape("&#x0000;"), scalarStr(0u32), "all-zero hex entity");
 }
 
 @test
@@ -80,8 +89,8 @@ func testUnescapeMalformedAndEdgeCases() {
     assert.eqStr(unescape("&#12a;"), "&#12a;", "bad dec digit");
     assert.eqStr(unescape("&#x1g;"), "&#x1g;", "bad hex digit");
     assert.eqStr(unescape("&#-5;"), "&#-5;", "negative dec");
-    assert.eqStr(unescape("&#12345678;"), "&#12345678;", "too many dec digits");
-    assert.eqStr(unescape("&#x0000041;"), "&#x0000041;", "too many hex digits");
+    assert.eqStr(unescape("&#12345678;"), "&#12345678;", "too many dec digits / out of range");
+    assert.eqStr(unescape("&#x1234567;"), "&#x1234567;", "hex value out of range");
     assert.eqStr(unescape("&abcdefghijklm;"), "&abcdefghijklm;", "overlong scan");
 
     // Surrogates and out-of-range code points

@@ -140,24 +140,33 @@ pub func mulAdd(a: f64, b: f64, c: f64) -> f64 {
     return unsafe(fma(a, b, c));
 }
 
-// Returns the smaller of `a` and `b`. If one argument is `NaN`, returns the other.
+// Returns the smaller of `a` and `b` (treating `-0.0 < +0.0`). If one argument is `NaN`, returns the other.
 pub func minF64(a: f64, b: f64) -> f64 {
     if isNaN(a) { return b; }
     if isNaN(b) { return a; }
+    if a == 0.0 && b == 0.0 {
+        if (toBits(a) & 0x8000000000000000u64) != 0u64 { return a; }
+        return b;
+    }
     if a < b { return a; }
     return b;
 }
 
-// Returns the larger of `a` and `b`. If one argument is `NaN`, returns the other.
+// Returns the larger of `a` and `b` (treating `-0.0 < +0.0`). If one argument is `NaN`, returns the other.
 pub func maxF64(a: f64, b: f64) -> f64 {
     if isNaN(a) { return b; }
     if isNaN(b) { return a; }
+    if a == 0.0 && b == 0.0 {
+        if (toBits(a) & 0x8000000000000000u64) == 0u64 { return a; }
+        return b;
+    }
     if a > b { return a; }
     return b;
 }
 
-// Clamps `x` to the inclusive range `[lo, hi]`.
+// Clamps `x` to the inclusive range `[lo, hi]`. Returns `NaN` if `x` is `NaN`.
 pub func clampF64(x: f64, lo: f64, hi: f64) -> f64 {
+    if isNaN(x) { return x; }
     return minF64(maxF64(x, lo), hi);
 }
 
@@ -172,8 +181,12 @@ pub func lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 // Returns true if `a` and `b` are equal or differ by at most `max(rel_tol * max(|a|, |b|), abs_tol)`.
-// Returns false if either argument is `NaN`, or if either is infinite and `a != b`.
+// Returns false if either tolerance is `NaN` or negative, if either argument is `NaN`,
+// or if either is infinite and `a != b`.
 pub func isClose(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
+    if isNaN(rel_tol) || isNaN(abs_tol) || rel_tol < 0.0 || abs_tol < 0.0 {
+        return false;
+    }
     if a == b { return true; }
     if isNaN(a) || isNaN(b) || isInf(a) || isInf(b) { return false; }
     let diff = abs(a - b);

@@ -192,12 +192,17 @@ func editDist(a: in str, b: in str) -> usize {
 }
 
 func suggestName(self: in CliParser, bad: in str) -> String {
+    let eq = findEqIdx(bad.bytes());
+    var key = String.from(bad);
+    if eq >= 0isize {
+        key = String.from(bad[0usize..cast!(usize)(eq)]);
+    }
     var best = String.new();
     var best_d: usize = 3usize;
     for i in 0usize..self.flags.len() {
         self.flags.withRef(i, func(f: in FlagSpec) {
-            let d = editDist(bad, f.name);
-            if d < best_d {
+            let d = editDist(key, f.name);
+            if d > 0usize && d < best_d {
                 best_d = d;
                 best = f.name.clone();
             }
@@ -205,8 +210,8 @@ func suggestName(self: in CliParser, bad: in str) -> String {
     }
     for i in 0usize..self.options.len() {
         self.options.withRef(i, func(o: in OptSpec) {
-            let d = editDist(bad, o.name);
-            if d < best_d {
+            let d = editDist(key, o.name);
+            if d > 0usize && d < best_d {
                 best_d = d;
                 best = o.name.clone();
             }
@@ -293,6 +298,12 @@ pub func parse(self: in CliParser, args: in [String]) -> Result!(ParsedArgs, Str
                         res.options.push(OptVal { name: oname, value: v });
                     }
                     None => {
+                        match matchFlag(self, k, false) {
+                            Some(fname) => {
+                                return Err(fmt.sprintf("unknown option '--%s' (flag '--%s' does not take a value)", k, fname));
+                            }
+                            None => {}
+                        }
                         let sug = suggestName(self, k);
                         if sug.len() > 0usize {
                             return Err(fmt.sprintf("unknown option '--%s' (did you mean '--%s'?)", k, sug));

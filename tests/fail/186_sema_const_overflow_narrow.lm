@@ -1,0 +1,6 @@
+// EXPECT_ERROR: does not match declared type
+const BAD: u8 = 300;
+
+func main() -> i32 {
+    return cast!(i32)(BAD);
+}

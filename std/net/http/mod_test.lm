@@ -4,7 +4,7 @@ import std.context;
 import std.context.{cancel};
 import std.fmt;
 import std.net;
-import std.net.{localPort};
+import std.net.{localPort, readAll};
 import std.testing.assert;
 
 func userHandler(req: in Request, w: inout ResponseWriter) {
@@ -44,8 +44,14 @@ func testHeadersAndStatusText() {
 
     h.add("X-Tag", "one");
     h.add("X-Tag", "two");
-    assert.eqUsize(h.len(), 3usize, "add appends duplicate");
+    h.add("x-tag", "three");
+    assert.eqUsize(h.len(), 4usize, "add appends duplicates");
     assert.eqStr(h.get("x-tag").orPanic("first x-tag"), "one", "get returns first");
+
+    // Headers.set must remove ALL existing duplicates (case-insensitive)
+    h.set("X-TAG", "only");
+    assert.eqUsize(h.len(), 2usize, "set removed all duplicates of X-Tag");
+    assert.eqStr(h.get("x-tag").orPanic("replaced x-tag"), "only", "new x-tag value");
 
     assert.eqStr(statusText(101u16), "Switching Protocols", "101");
     assert.eqStr(statusText(200u16), "OK", "200");
@@ -210,5 +216,207 @@ func testClientServerLoopbackAndContextShutdown() {
     match cli.doRequest("GET", "http://127.0.0.1:notaport/", empty_b) {
         Err(Error.InvalidUrl(_)) => {}
         _ => { assert.fail("expected InvalidUrl for bad port"); }
+    }
+    // Port u16 truncation guarded (0 and 65536 / 65616)
+    match cli.doRequest("GET", "http://127.0.0.1:0/", empty_b) {
+        Err(Error.InvalidUrl(_)) => {}
+        _ => { assert.fail("expected InvalidUrl for port 0"); }
+    }
+    match cli.doRequest("GET", "http://127.0.0.1:65616/", empty_b) {
+        Err(Error.InvalidUrl(_)) => {}
+        _ => { assert.fail("expected InvalidUrl for port > 65535"); }
+    }
+    // CRLF injection in method / path rejected
+    match cli.doRequest("GET\r\nEvil: 1", "http://127.0.0.1:80/", empty_b) {
+        Err(Error.MalformedRequest) => {}
+        _ => { assert.fail("expected MalformedRequest for CRLF in method"); }
+    }
+    match cli.doRequest("GET", "http://127.0.0.1:80/a\r\nb", empty_b) {
+        Err(Error.MalformedRequest) => {}
+        _ => { assert.fail("expected MalformedRequest for CRLF in path"); }
+    }
+}
+
+@test
+func testHttpParsingHardeningAndSmugglingProtection() {
+    // 1. Non-UTF-8 request line / headers / status line must return Err (no panic!)
+    var bad_req = List.new!(u8)();
+    appendStrBytes(bad_req, "GET /".bytes());
+    bad_req.push(0xFFu8);
+    bad_req.push(0xFEu8);
+    appendStrBytes(bad_req, " HTTP/1.1\r\nHost: a\r\n\r\n".bytes());
+    assert.isTrue(Request.parse(bad_req).isErr(), "non-UTF-8 request line returns Err");
+
+    var bad_req_hdr = List.new!(u8)();
+    appendStrBytes(bad_req_hdr, "GET / HTTP/1.1\r\nX-Bin: ".bytes());
+    bad_req_hdr.push(0xFFu8);
+    appendStrBytes(bad_req_hdr, "\r\n\r\n".bytes());
+    assert.isTrue(Request.parse(bad_req_hdr).isErr(), "non-UTF-8 request header returns Err");
+
+    var bad_resp = List.new!(u8)();
+    appendStrBytes(bad_resp, "HTTP/1.1 200 ".bytes());
+    bad_resp.push(0xFFu8);
+    appendStrBytes(bad_resp, "\r\n\r\n".bytes());
+    assert.isTrue(Response.parse(bad_resp).isErr(), "non-UTF-8 status line returns Err");
+
+    // 2. Reject bare LF, space before ':', malformed header line (missing ':')
+    assert.isTrue(Request.parse("GET / HTTP/1.1\nHost: a\r\n\r\n".bytes()).isErr(), "bare LF in request line rejected");
+    assert.isTrue(Request.parse("GET / HTTP/1.1\r\nHost: a\nX-B: 1\r\n\r\n".bytes()).isErr(), "bare LF in headers rejected");
+    assert.isTrue(Request.parse("GET / HTTP/1.1\r\nHost : a\r\n\r\n".bytes()).isErr(), "space before colon rejected");
+    assert.isTrue(Request.parse("GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n".bytes()).isErr(), "missing colon rejected");
+    assert.isTrue(Response.parse("HTTP/1.1 200 OK\nX-A: 1\r\n\r\n".bytes()).isErr(), "bare LF in response rejected");
+    assert.isTrue(Response.parse("HTTP/1.1 200 OK\r\nX-A : 1\r\n\r\n".bytes()).isErr(), "space before colon in response rejected");
+    assert.isTrue(Response.parse("HTTP/1.1 200 OK\r\nNoColon\r\n\r\n".bytes()).isErr(), "missing colon in response rejected");
+
+    // 3. Smuggling protection: reject Content-Length + Transfer-Encoding, conflicting CL, invalid CL
+    let cl_te = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert.isTrue(Request.parse(cl_te.bytes()).isErr(), "CL + TE rejected");
+    let conflict_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nhello";
+    assert.isTrue(Request.parse(conflict_cl.bytes()).isErr(), "conflicting Content-Length rejected");
+    let invalid_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello";
+    assert.isTrue(Request.parse(invalid_cl.bytes()).isErr(), "non-digit Content-Length rejected");
+    let trunc_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nshort";
+    assert.isTrue(Request.parse(trunc_cl.bytes()).isErr(), "truncated CL body rejected");
+
+    // 4. Status code u16 truncation guarded
+    assert.isTrue(Response.parse("HTTP/1.1 65736 OK\r\n\r\n".bytes()).isErr(), "65736 does not truncate to 200");
+    assert.isTrue(Response.parse("HTTP/1.1 99 Low\r\n\r\n".bytes()).isErr(), "status < 100 rejected");
+    assert.isTrue(Response.parse("HTTP/1.1 600 High\r\n\r\n".bytes()).isErr(), "status > 599 rejected");
+
+    // 5. Chunked decoding strictness & overflow guards
+    assert.isTrue(decodeChunked("FFFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n".bytes()).isErr(), "parseHexUsize overflow rejected");
+    assert.isTrue(decodeChunked("FFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n".bytes()).isErr(), "decodeChunked size overflow rejected");
+    assert.isTrue(decodeChunked("5\r\nhelloXX0\r\n\r\n".bytes()).isErr(), "missing post-chunk CRLF rejected");
+    assert.isTrue(decodeChunked("5\r\nhello\r\n0\r\n".bytes()).isErr(), "missing final CRLF rejected");
+    assert.isTrue(decodeChunked("5 junk\r\nhello\r\n0\r\n\r\n".bytes()).isErr(), "non-extension trailing junk rejected");
+    assert.isTrue(decodeChunked(" 5\r\nhello\r\n0\r\n\r\n".bytes()).isErr(), "leading space in chunk size rejected");
+    // Valid chunked with trailer header still succeeds
+    let with_trailer = "5\r\nhello\r\n0\r\nX-Checksum: ok\r\n\r\n";
+    let tr_dec = assert.isOk!(List!(u8), Error)(decodeChunked(with_trailer.bytes()), "chunked with trailer");
+    assert.eqStr(String.fromUtf8(tr_dec).orPanic("utf8"), "hello", "chunked trailer body");
+
+    // 6. Server response wire formatting rejects CRLF in header name / value
+    var bad_resp_obj = Response { status: 200u16, headers: Headers.new(), body: List.new!(u8)() };
+    bad_resp_obj.headers.add("X-Ok", "good\r\nSet-Cookie: evil=1");
+    assert.isTrue(formatResponseWire(bad_resp_obj).isErr(), "CRLF in response header value rejected");
+
+    var bad_name_resp = Response { status: 200u16, headers: Headers.new(), body: List.new!(u8)() };
+    bad_name_resp.headers.add("Bad Name", "val");
+    assert.isTrue(formatResponseWire(bad_name_resp).isErr(), "space in response header name rejected");
+
+    // 7. matchRoute requires non-empty :param match
+    var params = List.new!(Param)();
+    assert.isTrue(matchRoute("/users/:id", "/users/42", params), "non-empty :id matches");
+    assert.isFalse(matchRoute("/users/:id", "/users/", params), "empty :id rejected");
+}
+
+@test
+func testServerServeOneChunkedTruncationAndPipelining() {
+    var router = Router.new();
+    router.post("/echo", echoPostHandler);
+    router.get("/users/:id", userHandler);
+
+    // A. Chunked request body over TCP
+    {
+        var listener = net.TcpListener.bind("127.0.0.1", 0u16).orPanic("bind chunked");
+        let port = listener.localPort();
+        let srv = Server.new();
+        var resp_raw = List.new!(u8)();
+        scope {
+            spawn {
+                var conn = listener.accept().orPanic("accept chunked");
+                let _ = srv.serveOne(conn, router).orPanic("serveOne chunked");
+                conn.close();
+            }
+            spawn {
+                var cli = net.TcpStream.connect("127.0.0.1", port).orPanic("connect chunked");
+                let req = "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+                cli.writeAll(req.bytes()).orPanic("write chunked");
+                resp_raw = cli.readAll().orPanic("read chunked resp");
+                cli.close();
+            }
+        }
+        let resp = assert.isOk!(Response, Error)(Response.parse(resp_raw), "parse chunked resp");
+        assert.eqUsize(cast!(usize)(resp.status), 201usize, "chunked POST status 201");
+        assert.eqStr(String.fromUtf8(resp.body).orPanic("utf8"), "hello world", "chunked POST body echoed");
+    }
+
+    // B. EOF truncation before Content-Length bytes read -> MalformedRequest
+    {
+        var listener = net.TcpListener.bind("127.0.0.1", 0u16).orPanic("bind trunc");
+        let port = listener.localPort();
+        let srv = Server.new();
+        var got_err = false;
+        scope {
+            spawn {
+                var conn = listener.accept().orPanic("accept trunc");
+                match srv.serveOne(conn, router) {
+                    Err(Error.MalformedRequest) => { got_err = true; }
+                    _ => {}
+                }
+                conn.close();
+            }
+            spawn {
+                var cli = net.TcpStream.connect("127.0.0.1", port).orPanic("connect trunc");
+                cli.writeAll("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\nshort".bytes()).orPanic("write trunc");
+                cli.close();
+            }
+        }
+        assert.isTrue(got_err, "EOF truncation before Content-Length returns MalformedRequest");
+    }
+
+    // C. Pipelined trailing bytes preserved cleanly across two requests in one write
+    {
+        var listener = net.TcpListener.bind("127.0.0.1", 0u16).orPanic("bind pipe");
+        let port = listener.localPort();
+        let srv = Server.new();
+        var srv_ok = false;
+        var all_resp = String.new();
+        scope {
+            spawn {
+                var conn = listener.accept().orPanic("accept pipe");
+                var buf = List.new!(u8)();
+                let r1 = serveOneWithBuf(srv, conn, router, buf);
+                let r2 = serveOneWithBuf(srv, conn, router, buf);
+                if r1.isOk() && r2.isOk() && buf.len() == 0usize { srv_ok = true; }
+                conn.close();
+            }
+            spawn {
+                var cli = net.TcpStream.connect("127.0.0.1", port).orPanic("connect pipe");
+                let pipelined = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nfirstGET /users/7 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                cli.writeAll(pipelined.bytes()).orPanic("write pipelined");
+                let raw = cli.readAll().orPanic("read pipelined");
+                all_resp = String.fromUtf8(raw).orPanic("utf8 pipe");
+                cli.close();
+            }
+        }
+        assert.isTrue(srv_ok, "both pipelined requests served cleanly with no leftover");
+        assert.contains(all_resp, "\r\n\r\nfirst", "first pipelined body not corrupted by second request");
+        assert.contains(all_resp, "user:7", "second pipelined request served cleanly");
+    }
+
+    // D. Header size limit enforced
+    {
+        var listener = net.TcpListener.bind("127.0.0.1", 0u16).orPanic("bind hdrlim");
+        let port = listener.localPort();
+        var srv = Server.new();
+        srv.max_header_bytes = 32usize;
+        var got_too_large = false;
+        scope {
+            spawn {
+                var conn = listener.accept().orPanic("accept hdrlim");
+                match srv.serveOne(conn, router) {
+                    Err(Error.HeaderTooLarge) => { got_too_large = true; }
+                    _ => {}
+                }
+                conn.close();
+            }
+            spawn {
+                var cli = net.TcpStream.connect("127.0.0.1", port).orPanic("connect hdrlim");
+                cli.writeAll("GET /users/1 HTTP/1.1\r\nHost: very-long-hostname.example.com\r\n\r\n".bytes()).orPanic("write hdrlim");
+                cli.close();
+            }
+        }
+        assert.isTrue(got_too_large, "max_header_bytes enforced");
     }
 }

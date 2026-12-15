@@ -1,5 +1,6 @@
 // Unit tests for std.alloc (Arena, FixedBufferAllocator, AlignedAllocator, FreeListAllocator, FallbackAllocator, TrackingAllocator).
 
+import std.mem;
 import std.testing.assert;
 
 @test
@@ -204,4 +205,13 @@ func test_tracking_allocator_stats_and_wrapping() {
     assert.isTrue(tr_fl.stats().live_bytes > 0u64, "TrackingAllocator.new tracks custom parent");
     dispose(l3);
     assert.eqI64(cast!(i64)(tr_fl.stats().live_bytes), 0i64, "TrackingAllocator.new returns to 0 after dispose");
+}
+
+@test(shouldPanic)
+func test_with_fixed_buffer_swap_escape_traps() {
+    var escaped = FixedBufferAllocator.owned(64usize);
+    var buf: [128]u8 = [0u8; 128];
+    withFixedBuffer(buf, func(fba: inout FixedBufferAllocator) {
+        mem.swap!(FixedBufferAllocator)(fba, escaped);
+    });
 }

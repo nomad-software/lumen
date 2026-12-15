@@ -9,6 +9,7 @@ func errTag(e: Error) -> i32 {
         Error.InvalidNonceLen => 2,
         Error.BufferTooSmall => 3,
         Error.AuthFailed => 4,
+        Error.InputTooLarge => 5,
     };
 }
 
@@ -126,4 +127,9 @@ func test_chacha20poly1305_tampering_and_errors() {
     assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), small_ct), "seal small"))), 3i64, "seal BufferTooSmall");
     var small_out: [21]u8 = [0u8; 21];
     assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), ct, small_out), "open small"))), 3i64, "open BufferTooSmall");
+
+    // RFC 8439 max plaintext length limit (2^32 - 1) * 64 = 274877906880
+    assert.isTrue(validateLengths(274877906880u64, 0u64), "RFC 8439 max plaintext allowed");
+    assert.isFalse(validateLengths(274877906881u64, 0u64), "RFC 8439 plaintext > max rejected");
+    assert.eqI64(cast!(i64)(errTag(Error.InputTooLarge)), 5i64, "InputTooLarge variant");
 }

@@ -95,4 +95,19 @@ func testHeaderAndCorruptionErrors() {
     let last = bad_adler.len() - 1usize;
     bad_adler[last] = bad_adler[last] ^ 0x01u8;
     assert.isTrue(isChecksumMismatch(assert.isErr(decompress(bad_adler), "adler mismatch")), "adler mismatch");
+
+    // CINFO > 7 rejected per RFC 1950 (0x88 has CM=8, CINFO=8; 0x881E = 34846 = 31 * 1124 -> valid FCHECK)
+    var bad_cinfo = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_cinfo.push(base[i]); }
+    bad_cinfo[0usize] = 0x88u8;
+    bad_cinfo[1usize] = 0x1Eu8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_cinfo), "cinfo > 7")), "cinfo > 7");
+
+    // Trailing garbage after Adler-32 trailer rejected
+    var with_trailing = List.withCap!(u8)(base.len() + 3usize);
+    for i in 0usize..base.len() { with_trailing.push(base[i]); }
+    with_trailing.push(0xAAu8);
+    with_trailing.push(0xBBu8);
+    with_trailing.push(0xCCu8);
+    assert.isTrue(isCorruptStream(assert.isErr(decompress(with_trailing), "trailing garbage")), "trailing garbage");
 }

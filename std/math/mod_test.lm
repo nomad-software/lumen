@@ -104,9 +104,16 @@ func test_remainder_fma_minmax_clamp_hypot_lerp() {
     assert.isTrue(maxF64(3.0, nan()) == 3.0, "max(3, NaN) == 3");
     assert.isTrue(isNaN(maxF64(nan(), nan())), "max(NaN, NaN) is NaN");
 
+    // Signed zero handling in minF64 / maxF64 (-0.0 < +0.0)
+    assert.isTrue(toBits(minF64(-0.0, 0.0)) == 0x8000000000000000u64, "min(-0.0, +0.0) == -0.0");
+    assert.isTrue(toBits(minF64(0.0, -0.0)) == 0x8000000000000000u64, "min(+0.0, -0.0) == -0.0");
+    assert.isTrue(toBits(maxF64(-0.0, 0.0)) == 0x0000000000000000u64, "max(-0.0, +0.0) == +0.0");
+    assert.isTrue(toBits(maxF64(0.0, -0.0)) == 0x0000000000000000u64, "max(+0.0, -0.0) == +0.0");
+
     assert.isTrue(clampF64(-5.0, 0.0, 10.0) == 0.0, "clamp below");
     assert.isTrue(clampF64(5.0, 0.0, 10.0) == 5.0, "clamp inside");
     assert.isTrue(clampF64(15.0, 0.0, 10.0) == 10.0, "clamp above");
+    assert.isTrue(isNaN(clampF64(nan(), 0.0, 10.0)), "clamp(NaN, lo, hi) is NaN");
 
     // hypot avoids intermediate overflow
     assert.approxEq(hypotF64(3.0, 4.0), 5.0, 1e-12, "hypot(3, 4)");
@@ -130,6 +137,11 @@ func test_is_close_and_next_up_down() {
     assert.isFalse(isClose(inf(), negInf(), 1e-9, 1e-9), "+Inf not close to -Inf");
     assert.isFalse(isClose(inf(), 1.0, 1e-9, 1e-9), "+Inf not close to finite");
     assert.isFalse(isClose(nan(), nan(), 1e-9, 1e-9), "NaN not close to NaN");
+    assert.isFalse(isClose(1.0, 1.0, nan(), 0.0), "NaN rel_tol returns false");
+    assert.isFalse(isClose(1.0, 1.0, 0.0, nan()), "NaN abs_tol returns false");
+    assert.isFalse(isClose(1.0, 1.05, nan(), 0.1), "NaN rel_tol does not fall through to abs_tol");
+    assert.isFalse(isClose(1.0, 1.0, -1e-9, 0.0), "negative rel_tol returns false");
+    assert.isFalse(isClose(1.0, 1.0, 0.0, -1e-9), "negative abs_tol returns false");
 
     let u0 = nextUp(0.0);
     assert.isTrue(toBits(u0) == 1u64, "nextUp(0.0) is min positive subnormal");

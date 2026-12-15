@@ -1,0 +1,7 @@
+pub struct Secret {
+    hidden: i32,
+}
+
+pub func makeSecret() -> Secret {
+    return Secret { hidden: 42 };
+}

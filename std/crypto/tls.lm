@@ -17,6 +17,10 @@ pub const CONTENT_APP_DATA: u8 = 23u8;
 // TLS 1.2 legacy record protocol version (`0x0303`) used on the wire by TLS 1.3 records.
 pub const LEGACY_VERSION: u16 = 0x0303u16;
 
+const MAX_PLAINTEXT_LEN: usize = 16384usize;
+const MAX_CIPHERTEXT_LEN: usize = 16640usize;
+const SEQ_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
 // Supported TLS 1.3 AEAD cipher suites.
 pub enum CipherSuite {
     // TLS_AES_128_GCM_SHA256 (0x1301): 16-byte AES-128-GCM key with SHA-256 HKDF.
@@ -76,8 +80,11 @@ pub func decodeRecord(src: in [u8]) -> Result!((Record, usize), Error) {
 }
 
 // Computes RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, dst.len())` with the `"tls13 "` prefix using HKDF-SHA256.
-// Returns `false` if `dst.len()` exceeds the HKDF-SHA256 maximum output length (8160 bytes).
+// Returns `false` if `"tls13 " + label` or `context` exceeds 255 bytes, or if `dst.len()` exceeds the HKDF-SHA256 maximum output length (8160 bytes).
 pub func hkdfExpandLabel(secret: in [u8], label: in str, context: in [u8], dst: inout [u8]) -> bool {
+    if label.len() > 249usize || context.len() > 255usize || dst.len() > 255usize * 32usize {
+        return false;
+    }
     let full_label_len = 6usize + label.len(); // "tls13 " + label
     var info = List.withCap!(u8)(2usize + 1usize + full_label_len + 1usize + context.len());
     let l16 = cast!(u16)(dst.len());
@@ -137,8 +144,12 @@ func computeNonce(iv: [12]u8, seq: u64) -> [12]u8 {
 }
 
 // Encrypts `plaintext` and appends `inner_type` into a TLS 1.3 `CONTENT_APP_DATA` record, incrementing the sequence number on success.
-// Returns `Err(Error.CryptoError)` if the underlying AEAD seal fails.
+// Enforces TLS 1.3 limits (`plaintext.len() <= 16384`, `inner_type != 0`) and prevents `u64` sequence wraparound.
 pub func sealRecord(self: inout RecordProtector, inner_type: u8, plaintext: in [u8]) -> Result!(Record, Error) {
+    if inner_type == 0u8 { return Err(Error.InvalidRecord); }
+    if plaintext.len() > MAX_PLAINTEXT_LEN { return Err(Error.PayloadTooLarge); }
+    if self.seq == SEQ_MAX { return Err(Error.CryptoError); }
+
     let inner_len = plaintext.len() + 1usize;
     var inner = List.withCap!(u8)(inner_len);
     for i in 0usize..plaintext.len() { inner.push(plaintext[i]); }
@@ -170,9 +181,15 @@ pub func sealRecord(self: inout RecordProtector, inner_type: u8, plaintext: in [
 }
 
 // Authenticates and decrypts an encrypted TLS 1.3 record, stripping trailing zero padding to return `(inner_content_type, plaintext)`.
-// Increments the sequence number on successful AEAD decryption; returns `Err(Error.DecryptFailed)` on authentication failure or `Err(Error.InvalidRecord)` if the decrypted inner plaintext contains only zero bytes.
+// Enforces outer TLS 1.3 header fields (`content_type == 23`, `legacy_version == 0x0303`, `payload.len() <= 16640`), `plaintext.len() <= 16384`, and prevents `u64` sequence wraparound.
 pub func openRecord(self: inout RecordProtector, rec: in Record) -> Result!((u8, List!(u8)), Error) {
+    if rec.content_type != CONTENT_APP_DATA || rec.legacy_version != LEGACY_VERSION {
+        return Err(Error.InvalidRecord);
+    }
+    if rec.payload.len() > MAX_CIPHERTEXT_LEN { return Err(Error.PayloadTooLarge); }
     if rec.payload.len() < 17usize { return Err(Error.DecryptFailed); }
+    if self.seq == SEQ_MAX { return Err(Error.CryptoError); }
+
     let aad: [5]u8 = [
         rec.content_type,
         cast!(u8)(rec.legacy_version >> 8u16),
@@ -202,5 +219,6 @@ pub func openRecord(self: inout RecordProtector, rec: in Record) -> Result!((u8,
     if end == 0usize { return Err(Error.InvalidRecord); }
     let inner_type = plain[end - 1usize];
     plain.truncate(end - 1usize);
+    if plain.len() > MAX_PLAINTEXT_LEN { return Err(Error.PayloadTooLarge); }
     return Ok((inner_type, plain));
 }

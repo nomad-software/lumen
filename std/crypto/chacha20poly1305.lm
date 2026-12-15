@@ -12,6 +12,16 @@ pub enum Error {
     BufferTooSmall,
     // Poly1305 authentication tag verification failed or input was shorter than 16 bytes.
     AuthFailed,
+    // Plaintext or AAD length exceeded the RFC 8439 maximum or would overflow buffer size.
+    InputTooLarge,
+}
+
+// RFC 8439 §2.8: 32-bit block counter starts at 1, allowing at most (2^32 - 1) * 64 bytes of plaintext.
+const MAX_PLAINTEXT_LEN: u64 = 274877906880u64;
+
+func validateLengths(pt_len: u64, aad_len: u64) -> bool {
+    let _ = aad_len;
+    return pt_len <= MAX_PLAINTEXT_LEN;
 }
 
 func rotl32(x: u32, n: u32) -> u32 { return (x << n) | (x >> (32u32 - n)); }
@@ -64,10 +74,11 @@ func chacha20Xor(key: in [u8], counter_in: u32, nonce: in [u8], src: in [u8], ds
     var ctr = counter_in;
     var pos: usize = 0usize;
     while pos < src.len() {
-        let ks = chacha20Block(key, ctr, nonce);
+        var ks = chacha20Block(key, ctr, nonce);
         var n = src.len() - pos;
         if n > 64usize { n = 64usize; }
         for i in 0usize..n { dst[pos + i] = src[pos + i] ^ ks[i]; }
+        consttime.zeroize(ks);
         pos += n;
         ctr = ctr +% 1u32;
     }
@@ -173,6 +184,7 @@ func polyFinish(st: inout Poly1305) -> [16]u8 {
         last[st.buf_len] = 1u8;
         for i in (st.buf_len + 1usize)..16usize { last[i] = 0u8; }
         polyBlock(st, last, 0u64);
+        consttime.zeroize(last);
         st.buf_len = 0usize;
     }
     var h0 = st.h[0usize]; var h1 = st.h[1usize]; var h2 = st.h[2usize]; var h3 = st.h[3usize]; var h4 = st.h[4usize];
@@ -213,12 +225,16 @@ func polyFinish(st: inout Poly1305) -> [16]u8 {
         tag[i * 4usize + 2usize] = cast!(u8)((ws[i] >> 16u32) & 0xFFu32);
         tag[i * 4usize + 3usize] = cast!(u8)((ws[i] >> 24u32) & 0xFFu32);
     }
+    consttime.zeroize(st.buf);
+    for i in 0usize..5usize { st.r[i] = 0u64; st.h[i] = 0u64; }
+    for i in 0usize..4usize { st.pad[i] = 0u32; }
     return tag;
 }
 
 func computeTag(key: in [u8], nonce: in [u8], aad: in [u8], ct: in [u8]) -> [16]u8 {
-    let otk = chacha20Block(key, 0u32, nonce);
+    var otk = chacha20Block(key, 0u32, nonce);
     var st = polyInit(otk[0usize..32usize]);
+    consttime.zeroize(otk);
     polyUpdate(st, aad);
     polyPad16(st, aad.len());
     polyUpdate(st, ct);
@@ -240,15 +256,20 @@ func computeTag(key: in [u8], nonce: in [u8], aad: in [u8], ct: in [u8]) -> [16]
 }
 
 // Encrypts `plaintext` and authenticates `aad` with RFC 8439 ChaCha20-Poly1305, writing ciphertext followed by the 16-byte tag into `dst`.
-// Requires a 32-byte `key`, 12-byte `nonce`, and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
+// Requires a 32-byte `key`, 12-byte `nonce`, RFC 8439 length bounds, and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
 pub func sealInto(key: in [u8], nonce: in [u8], aad: in [u8], plaintext: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
     if key.len() != 32usize { return Err(Error.InvalidKeyLen); }
     if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    if !validateLengths(cast!(u64)(plaintext.len()), cast!(u64)(aad.len())) {
+        return Err(Error.InputTooLarge);
+    }
+    if (0usize -% 1usize) - plaintext.len() < 16usize { return Err(Error.InputTooLarge); }
     let need = plaintext.len() + 16usize;
     if dst.len() < need { return Err(Error.BufferTooSmall); }
     chacha20Xor(key, 1u32, nonce, plaintext, dst[0usize..plaintext.len()]);
-    let tag = computeTag(key, nonce, aad, dst[0usize..plaintext.len()]);
+    var tag = computeTag(key, nonce, aad, dst[0usize..plaintext.len()]);
     for i in 0usize..16usize { dst[plaintext.len() + i] = tag[i]; }
+    consttime.zeroize(tag);
     return Ok(need);
 }
 
@@ -259,9 +280,14 @@ pub func openInto(key: in [u8], nonce: in [u8], aad: in [u8], ciphertext_and_tag
     if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
     if ciphertext_and_tag.len() < 16usize { return Err(Error.AuthFailed); }
     let pt_len = ciphertext_and_tag.len() - 16usize;
+    if !validateLengths(cast!(u64)(pt_len), cast!(u64)(aad.len())) {
+        return Err(Error.InputTooLarge);
+    }
     if dst.len() < pt_len { return Err(Error.BufferTooSmall); }
-    let expect = computeTag(key, nonce, aad, ciphertext_and_tag[0usize..pt_len]);
-    if !consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]) {
+    var expect = computeTag(key, nonce, aad, ciphertext_and_tag[0usize..pt_len]);
+    let eq = consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]);
+    consttime.zeroize(expect);
+    if !eq {
         return Err(Error.AuthFailed);
     }
     chacha20Xor(key, 1u32, nonce, ciphertext_and_tag[0usize..pt_len], dst[0usize..pt_len]);

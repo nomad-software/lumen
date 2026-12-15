@@ -4,27 +4,13 @@
 import std.cmp.{Ord, Ordering, isGreater, isLess};
 import std.mem;
 
-func swapAt!(T)(xs: inout[T], i: usize, j: usize) {
-    if i >= xs.len() || j >= xs.len() { panic("sort.swapAt index out of bounds"); }
-    if i == j { return; }
-    unsafe {
-        let base = __addrOfMut!(T)(xs[0usize]);
-        let pa = base.offset(cast!(isize)(i));
-        let pb = base.offset(cast!(isize)(j));
-        let tmp = __ptrRead!(T)(pa);
-        let vb = __ptrRead!(T)(pb);
-        __ptrWrite!(T)(pa, vb);
-        __ptrWrite!(T)(pb, tmp);
-    }
-}
-
 func insertionSortRange!(T)(xs: inout[T], lo: usize, hi: usize, cmp: inout func(in T, in T) -> Ordering) {
     if hi <= lo + 1usize { return; }
     var i = lo + 1usize;
     while i < hi {
         var j = i;
         while j > lo && cmp(xs[j], xs[j - 1usize]).isLess() {
-            swapAt!(T)(xs, j - 1usize, j);
+            xs.swap(j - 1usize, j);
             j -= 1usize;
         }
         i += 1usize;
@@ -42,7 +28,7 @@ func siftDownRange!(T)(xs: inout[T], lo: usize, n: usize, start: usize, cmp: ino
             best = right;
         }
         if cmp(xs[lo + root], xs[lo + best]).isLess() {
-            swapAt!(T)(xs, lo + root, lo + best);
+            xs.swap(lo + root, lo + best);
             root = best;
         }else {
             break;
@@ -61,7 +47,7 @@ func heapSortRange!(T)(xs: inout[T], lo: usize, hi: usize, cmp: inout func(in T,
     var end = n;
     while end > 1usize {
         end -= 1usize;
-        swapAt!(T)(xs, lo, lo + end);
+        xs.swap(lo, lo + end);
         siftDownRange!(T)(xs, lo, end, 0usize, cmp);
     }
 }
@@ -94,7 +80,7 @@ func pdqSortRange!(T)(xs: inout[T], lo_in: usize, hi_in: usize, bad_allowed_in: 
         }
         let mid = lo + n / 2usize;
         let piv = median3!(T)(xs, lo, mid, hi - 1usize, cmp);
-        swapAt!(T)(xs, piv, hi - 1usize);
+        xs.swap(piv, hi - 1usize);
         // 3-way Dutch National Flag partition around xs[hi - 1]
         var lt = lo;
         var i = lo;
@@ -102,17 +88,17 @@ func pdqSortRange!(T)(xs: inout[T], lo_in: usize, hi_in: usize, bad_allowed_in: 
         while i < gt {
             let ord = cmp(xs[i], xs[hi - 1usize]);
             if ord.isLess() {
-                swapAt!(T)(xs, lt, i);
+                xs.swap(lt, i);
                 lt += 1usize;
                 i += 1usize;
             }else if ord.isGreater() {
                 gt -= 1usize;
-                swapAt!(T)(xs, i, gt);
+                xs.swap(i, gt);
             }else {
                 i += 1usize;
             }
         }
-        swapAt!(T)(xs, gt, hi - 1usize);
+        xs.swap(gt, hi - 1usize);
         let left_len = lt - lo;
         let right_start = gt + 1usize;
         let right_len = hi - right_start;
@@ -169,6 +155,7 @@ func ptrSwapOrd!(T)(a: *inout T, b: *inout T) {
 }
 
 func cswapOrd!(T: Ord)(base: *inout T, i: usize, j: usize) {
+    if i == j { return; }
     unsafe {
         let pa = base.offset(cast!(isize)(i));
         let pb = base.offset(cast!(isize)(j));
@@ -214,7 +201,7 @@ func sort8NetOrd!(T: Ord)(base: *inout T, lo: usize) {
     cswapOrd!(T)(base, lo + 5usize, lo + 6usize);
 }
 
-func smallSortOrd!(T: Ord)(base: *inout T, lo: usize, hi: usize, leftmost: bool) {
+func smallSortOrd!(T: Ord)(base: *inout T, lo: usize, hi: usize) {
     let n = hi - lo;
     if n <= 1usize { return; }
     if n == 2usize {
@@ -238,49 +225,25 @@ func smallSortOrd!(T: Ord)(base: *inout T, lo: usize, hi: usize, leftmost: bool)
     }else {
         sort4NetOrd!(T)(base, lo);
     }
-    if !leftmost {
-        for i in start..hi {
-            let cur_p = unsafe(base.offset(cast!(isize)(i)));
-            let prev_p = unsafe(base.offset(cast!(isize)(i - 1usize)));
-            if ptrLessOrd!(T)(unsafe(cast!(*const T)(cur_p)), unsafe(cast!(*const T)(prev_p))) {
-                let val = unsafe(__ptrRead!(T)(cast!(*const T)(cur_p)));
-                var hole = i;
-                unsafe(__ptrWrite!(T)(cur_p, __ptrRead!(T)(cast!(*const T)(prev_p))));
-                hole -= 1usize;
-                while true {
-                    let p = unsafe(base.offset(cast!(isize)(hole - 1usize)));
-                    if ptrLessOrd!(T)(unsafe(__addrOf!(T)(val)), unsafe(cast!(*const T)(p))) {
-                        let dst = unsafe(base.offset(cast!(isize)(hole)));
-                        unsafe(__ptrWrite!(T)(dst, __ptrRead!(T)(cast!(*const T)(p))));
-                        hole -= 1usize;
-                    }else {
-                        break;
-                    }
+    for i in start..hi {
+        let cur_p = unsafe(base.offset(cast!(isize)(i)));
+        let prev_p = unsafe(base.offset(cast!(isize)(i - 1usize)));
+        if ptrLessOrd!(T)(unsafe(cast!(*const T)(cur_p)), unsafe(cast!(*const T)(prev_p))) {
+            let val = unsafe(__ptrRead!(T)(cast!(*const T)(cur_p)));
+            var hole = i;
+            unsafe(__ptrWrite!(T)(cur_p, __ptrRead!(T)(cast!(*const T)(prev_p))));
+            hole -= 1usize;
+            while hole > lo {
+                let p = unsafe(base.offset(cast!(isize)(hole - 1usize)));
+                if ptrLessOrd!(T)(unsafe(__addrOf!(T)(val)), unsafe(cast!(*const T)(p))) {
+                    let dst = unsafe(base.offset(cast!(isize)(hole)));
+                    unsafe(__ptrWrite!(T)(dst, __ptrRead!(T)(cast!(*const T)(p))));
+                    hole -= 1usize;
+                }else {
+                    break;
                 }
-                unsafe(__ptrWrite!(T)(base.offset(cast!(isize)(hole)), val));
             }
-        }
-    }else {
-        for i in start..hi {
-            let cur_p = unsafe(base.offset(cast!(isize)(i)));
-            let prev_p = unsafe(base.offset(cast!(isize)(i - 1usize)));
-            if ptrLessOrd!(T)(unsafe(cast!(*const T)(cur_p)), unsafe(cast!(*const T)(prev_p))) {
-                let val = unsafe(__ptrRead!(T)(cast!(*const T)(cur_p)));
-                var hole = i;
-                unsafe(__ptrWrite!(T)(cur_p, __ptrRead!(T)(cast!(*const T)(prev_p))));
-                hole -= 1usize;
-                while hole > lo {
-                    let p = unsafe(base.offset(cast!(isize)(hole - 1usize)));
-                    if ptrLessOrd!(T)(unsafe(__addrOf!(T)(val)), unsafe(cast!(*const T)(p))) {
-                        let dst = unsafe(base.offset(cast!(isize)(hole)));
-                        unsafe(__ptrWrite!(T)(dst, __ptrRead!(T)(cast!(*const T)(p))));
-                        hole -= 1usize;
-                    }else {
-                        break;
-                    }
-                }
-                unsafe(__ptrWrite!(T)(base.offset(cast!(isize)(hole)), val));
-            }
+            unsafe(__ptrWrite!(T)(base.offset(cast!(isize)(hole)), val));
         }
     }
 }
@@ -389,7 +352,7 @@ func pdqSortOrdRange!(T: Ord)(base: *inout T, lo_in: usize, hi_in: usize, bad_in
     while true {
         let n = hi - lo;
         if n <= 16usize {
-            smallSortOrd!(T)(base, lo, hi, leftmost);
+            smallSortOrd!(T)(base, lo, hi);
             return;
         }
         if bad_allowed == 0usize {
@@ -520,7 +483,7 @@ func insertionSortByKeyRange!(T, K: Ord)(xs: inout[T], lo: usize, hi: usize, key
     while i < hi {
         var j = i;
         while j > lo && cmpByKey!(T, K)(xs[j], xs[j - 1usize], key_fn).isLess() {
-            swapAt!(T)(xs, j - 1usize, j);
+            xs.swap(j - 1usize, j);
             j -= 1usize;
         }
         i += 1usize;
@@ -538,7 +501,7 @@ func siftDownByKeyRange!(T, K: Ord)(xs: inout[T], lo: usize, n: usize, start: us
             best = right;
         }
         if cmpByKey!(T, K)(xs[lo + root], xs[lo + best], key_fn).isLess() {
-            swapAt!(T)(xs, lo + root, lo + best);
+            xs.swap(lo + root, lo + best);
             root = best;
         }else {
             break;
@@ -557,7 +520,7 @@ func heapSortByKeyRange!(T, K: Ord)(xs: inout[T], lo: usize, hi: usize, key_fn: 
     var end = n;
     while end > 1usize {
         end -= 1usize;
-        swapAt!(T)(xs, lo, lo + end);
+        xs.swap(lo, lo + end);
         siftDownByKeyRange!(T, K)(xs, lo, end, 0usize, key_fn);
     }
 }
@@ -590,24 +553,24 @@ func pdqSortByKeyRange!(T, K: Ord)(xs: inout[T], lo_in: usize, hi_in: usize, bad
         }
         let mid = lo + n / 2usize;
         let piv = median3ByKey!(T, K)(xs, lo, mid, hi - 1usize, key_fn);
-        swapAt!(T)(xs, piv, hi - 1usize);
+        xs.swap(piv, hi - 1usize);
         var lt = lo;
         var i = lo;
         var gt = hi - 1usize;
         while i < gt {
             let ord = cmpByKey!(T, K)(xs[i], xs[hi - 1usize], key_fn);
             if ord.isLess() {
-                swapAt!(T)(xs, lt, i);
+                xs.swap(lt, i);
                 lt += 1usize;
                 i += 1usize;
             }else if ord.isGreater() {
                 gt -= 1usize;
-                swapAt!(T)(xs, i, gt);
+                xs.swap(i, gt);
             }else {
                 i += 1usize;
             }
         }
-        swapAt!(T)(xs, gt, hi - 1usize);
+        xs.swap(gt, hi - 1usize);
         let left_len = lt - lo;
         let right_start = gt + 1usize;
         let right_len = hi - right_start;
@@ -640,7 +603,7 @@ func reverseRange!(T)(xs: inout[T], lo: usize, hi: usize) {
     var l = lo;
     var r = hi - 1usize;
     while l < r {
-        swapAt!(T)(xs, l, r);
+        xs.swap(l, r);
         l += 1usize;
         r -= 1usize;
     }
@@ -701,24 +664,24 @@ pub func selectNth!(T: Ord)(self: inout[T], nth: usize) {
     var hi = self.len();
     while hi - lo > 1usize {
         let mid = lo + (hi - lo) / 2usize;
-        swapAt!(T)(self, mid, hi - 1usize);
+        self.swap(mid, hi - 1usize);
         var lt = lo;
         var i = lo;
         var gt = hi - 1usize;
         while i < gt {
             let ord = self[i].cmp(self[hi - 1usize]);
             if ord.isLess() {
-                swapAt!(T)(self, lt, i);
+                self.swap(lt, i);
                 lt += 1usize;
                 i += 1usize;
             }else if ord.isGreater() {
                 gt -= 1usize;
-                swapAt!(T)(self, i, gt);
+                self.swap(i, gt);
             }else {
                 i += 1usize;
             }
         }
-        swapAt!(T)(self, gt, hi - 1usize);
+        self.swap(gt, hi - 1usize);
         if nth < lt {
             hi = lt;
         }else if nth <= gt {
@@ -762,7 +725,7 @@ pub func partition!(T)(self: inout[T], pred: inout func(in T) -> bool) -> usize 
     var w: usize = 0usize;
     for i in 0usize..self.len() {
         if pred(self[i]) {
-            swapAt!(T)(self, w, i);
+            self.swap(w, i);
             w += 1usize;
         }
     }
@@ -779,12 +742,12 @@ pub func partition3!(T: Ord)(self: inout[T], pivot: in T) -> (usize, usize) {
     while i < gt {
         let ord = self[i].cmp(pivot);
         if ord.isLess() {
-            swapAt!(T)(self, lt, i);
+            self.swap(lt, i);
             lt += 1usize;
             i += 1usize;
         }else if ord.isGreater() {
             gt -= 1usize;
-            swapAt!(T)(self, i, gt);
+            self.swap(i, gt);
         }else {
             i += 1usize;
         }
@@ -807,10 +770,10 @@ pub func nextPermutation!(T: Ord)(self: inout[T]) -> bool {
         return false;
     }
     var j = n - 1usize;
-    while !self[i - 1usize].cmp(self[j]).isLess() {
+    while j > i && !self[i - 1usize].cmp(self[j]).isLess() {
         j -= 1usize;
     }
-    swapAt!(T)(self, i - 1usize, j);
+    self.swap(i - 1usize, j);
     reverseRange!(T)(self, i, n);
     return true;
 }
@@ -830,10 +793,10 @@ pub func prevPermutation!(T: Ord)(self: inout[T]) -> bool {
         return false;
     }
     var j = n - 1usize;
-    while !self[j].cmp(self[i - 1usize]).isLess() {
+    while j > i && !self[j].cmp(self[i - 1usize]).isLess() {
         j -= 1usize;
     }
-    swapAt!(T)(self, i - 1usize, j);
+    self.swap(i - 1usize, j);
     reverseRange!(T)(self, i, n);
     return true;
 }

@@ -1,0 +1,165 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: ok 10 9 7 42
+
+import std.io;
+import std.alloc;
+import std.fmt;
+
+const SHORT_AND: bool = false && (1 / 0 == 0);
+const SHORT_OR: bool = true || (1 / 0 == 0);
+const POS_INF: f64 = 1.0 / 0.0;
+const NEG_INF: f64 = -1.0 / 0.0;
+
+interface Tag {
+    func tag(self: in Self) -> i32;
+}
+
+struct Item { v: i32 }
+func tag(self: in Item) -> i32 { return self.v; }
+impl Tag for Item;
+
+struct Guard!(T: Tag) {
+    item: T,
+}
+
+func drop!(T: Tag)(self: inout Guard!(T)) {
+    let _ = self.item.tag();
+}
+
+struct CounterIter {
+    n: i32,
+}
+
+func each(self: in CounterIter, body: inout func(in i32) -> bool) {
+    for i in 0..self.n {
+        if !body(i) { break; }
+    }
+}
+
+impl Iterable!(i32) for CounterIter;
+
+func findInIter(c: in CounterIter, want: i32) -> i32 {
+    for x in c {
+        if x == want { return x * 2; }
+    }
+    return -1;
+}
+
+func applyClosure(f: inout func(i32) -> i32, x: i32) -> i32 {
+    return f(x);
+}
+
+func doubleIt(x: i32) -> i32 { return x * 2; }
+
+func sliceLen(xs: in [i32]) -> usize { return xs.len(); }
+
+struct NonCopyBox {
+    val: i32,
+    tag_s: String,
+}
+
+func bumpOptBox(o: inout Option!(NonCopyBox)) {
+    match o {
+        Some(b) => { b.val += 2; }
+        None => {}
+    }
+}
+
+func checkNeverBranches(cond: bool) -> i32 {
+    var x = 1;
+    let opt: Option!(i32) = Some(5);
+    if cond {
+        let _ = cast!(i32)(panic("never cast"));
+        x = panic("never assign");
+        let _ = opt.unwrapOr(panic("never unwrap"));
+        if panic("never if") { x = 2; }
+        match panic("never match") {
+            _ => {}
+        }
+    }
+    return x;
+}
+
+func main() -> i32 {
+    if SHORT_AND || !SHORT_OR { return 1; }
+    if !(POS_INF > 1e300) || !(NEG_INF < -1e300) { return 2; }
+
+    // Trigraph strings
+    let tri = "??/??=??(??)";
+    if tri.len() != 12usize { return 3; }
+
+    // List!(str).withRef, Alloc!(str).withRef, Rc!(str).with
+    var ls = List.new!(str)();
+    ls.push("abc");
+    var slen: usize = 0usize;
+    ls.withRef(0usize, func(s: in str) { slen += s.len(); });
+    let al = Alloc.new!(str)("defg");
+    al.withRef(func(s: in str) { slen += s.len(); });
+    let rc = Rc.new!(str)("hi");
+    rc.with(func(s: in str) { slen += s.len(); });
+    if slen != 9usize { return 4; }
+
+    // TY_RANGE variable in for loop
+    let r = 1..5;
+    var rsum = 0;
+    for i in r { rsum += i; }
+
+    // Statement temporaries with Drop + Arena.reset()
+    var arena = Arena.new();
+    let n0 = List.newIn!(i32)(arena.allocator()).len();
+    if n0 != 0usize { return 5; }
+    arena.reset();
+    if List.newIn!(i32)(arena.allocator()).isEmpty() {
+        arena.reset();
+    }
+    let _ = List.newIn!(i32)(arena.allocator()).len();
+    arena.reset();
+
+    // Generic drop on bounded struct
+    let g = Guard!(Item) { item: Item { v: 7 } };
+    let gv = g.item.tag();
+    dispose(g);
+
+    // Zero-length array coercion, slicing, and loop
+    let zarr: [0]i32 = [0; 0];
+    if sliceLen(zarr) != 0usize || sliceLen(zarr[0usize..0usize]) != 0usize { return 6; }
+    for _ in zarr { return 7; }
+
+    // Wildcard-only match
+    match rsum {
+        _ => {}
+    }
+
+    // match inout binding mutation on non-Copy Option
+    var opt: Option!(NonCopyBox) = Some(NonCopyBox { val: 40, tag_s: String.from("x") });
+    bumpOptBox(opt);
+    let ov = opt.orPanic("some").val;
+
+    // Iterable.each early return (lm_for_env zero-init)
+    let ci = CounterIter { n: 10 };
+    if findInIter(ci, 4) != 8 { return 8; }
+
+    // Plain fn ptr -> closure coercion (ISO C11 pedantic-safe) & module-qualified fn ptr
+    let f1: func(i32) -> i32 = doubleIt;
+    let f2: func(i64) -> String = fmt.i64Str;
+    if applyClosure(f1, 3) != 6 || f2(9i64).len() != 1usize { return 9; }
+
+    // Nested tryPush (no -Wshadow)
+    var lp = List.new!(i32)();
+    let _ = lp.tryPush(1);
+    let _ = lp.tryPush(2);
+
+    // PAT_LIT on cstr
+    let cs = c"hi";
+    var cm = false;
+    match cs {
+        c"hi" => { cm = true; }
+        _ => {}
+    }
+    if !cm { return 10; }
+
+    let _ = checkNeverBranches(false);
+
+    io.printf("ok %d %u %d %d\n", rsum, slen, gv, ov);
+    return 0;
+}

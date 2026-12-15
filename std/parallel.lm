@@ -30,17 +30,19 @@ pub func forRange(start: usize, end: usize, f: func(usize)) {
         runChunkRange(start, end, f);
         return;
     }
-    let chunk = (total + nw - 1usize) / nw;
+    let chunk = (total - 1usize) / nw + 1usize;
     let next_idx = Atomic.new!(usize)(0usize);
     scope {
         spawn {
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkRange(lo, hi, f);
             }
         }
@@ -48,10 +50,12 @@ pub func forRange(start: usize, end: usize, f: func(usize)) {
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkRange(lo, hi, f);
             }
         }
@@ -59,10 +63,12 @@ pub func forRange(start: usize, end: usize, f: func(usize)) {
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkRange(lo, hi, f);
             }
         }
@@ -70,10 +76,12 @@ pub func forRange(start: usize, end: usize, f: func(usize)) {
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkRange(lo, hi, f);
             }
         }
@@ -98,17 +106,19 @@ pub func forRangeCtx!(C: Send)(start: usize, end: usize, ctx: in C, f: func(in C
         runChunkCtx!(C)(start, end, ctx, f);
         return;
     }
-    let chunk = (total + nw - 1usize) / nw;
+    let chunk = (total - 1usize) / nw + 1usize;
     let next_idx = Atomic.new!(usize)(0usize);
     scope {
         spawn {
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkCtx!(C)(lo, hi, ctx, f);
             }
         }
@@ -116,10 +126,12 @@ pub func forRangeCtx!(C: Send)(start: usize, end: usize, ctx: in C, f: func(in C
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkCtx!(C)(lo, hi, ctx, f);
             }
         }
@@ -127,10 +139,12 @@ pub func forRangeCtx!(C: Send)(start: usize, end: usize, ctx: in C, f: func(in C
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkCtx!(C)(lo, hi, ctx, f);
             }
         }
@@ -138,19 +152,16 @@ pub func forRangeCtx!(C: Send)(start: usize, end: usize, ctx: in C, f: func(in C
             while true {
                 let w = next_idx.fetchAdd(1usize);
                 if w >= nw { break; }
-                let lo = start + w * chunk;
-                if lo >= end { break; }
-                var hi = lo + chunk;
-                if hi > end { hi = end; }
+                let offset = w * chunk;
+                if offset >= total { break; }
+                let lo = start + offset;
+                let rem = end - lo;
+                var hi = end;
+                if chunk < rem { hi = lo + chunk; }
                 runChunkCtx!(C)(lo, hi, ctx, f);
             }
         }
     }
-}
-
-struct MapItem!(U: Send) {
-    idx: usize,
-    val: U,
 }
 
 // Applies `f` to every element of `xs` in parallel and collects the results in original input order.

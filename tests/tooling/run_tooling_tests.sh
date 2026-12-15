@@ -783,3 +783,152 @@ if [ "$rc" -ne 0 ]; then
     echo "FAIL: lumen lsp regression test (URI +, completion, field rename) failed (exit $rc)"
     exit 1
 fi
+
+# -------------------------------------------------------------------------
+# 7. Regression tests for `lumen fmt` syntax preservation, `lumen doc` FFI,
+#    `lumen lsp` UTF-8 safety, and multi-TU C11 linking (`lumen_rt.h`)
+# -------------------------------------------------------------------------
+cat > "$TMPDIR_TOOL/fmt_edge.lm" <<'EOF'
+interface Show {
+    func show(self: in Self) -> i32;
+}
+
+func show(self: in *const i32) -> i32 {
+    return 0;
+}
+
+impl Show for *const i32;
+
+func f(a: bool, b: bool) -> (i32, i32) {
+    if !(a && b) {
+        let (x, y) = (1, 2);
+        return (x, y);
+    }
+    return (3, 4);
+}
+EOF
+
+"$LUMEN" fmt < "$TMPDIR_TOOL/fmt_edge.lm" > "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt edge cases"; exit 1; }
+grep -Fq "if !(a && b)" "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt corrupted 'if !(a && b)'"; cat "$TMPDIR_TOOL/fmt_edge_out.lm"; exit 1; }
+grep -Fq "let (x, y) = (1, 2);" "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt corrupted 'let (x, y)'"; cat "$TMPDIR_TOOL/fmt_edge_out.lm"; exit 1; }
+grep -Fq "return (x, y);" "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt corrupted 'return (x, y)'"; cat "$TMPDIR_TOOL/fmt_edge_out.lm"; exit 1; }
+grep -Fq "impl Show for *const i32;" "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt corrupted '*const i32'"; cat "$TMPDIR_TOOL/fmt_edge_out.lm"; exit 1; }
+"$LUMEN" fmt --check "$TMPDIR_TOOL/fmt_edge_out.lm" || { echo "FAIL: lumen fmt edge output not idempotent"; exit 1; }
+if "$LUMEN" fmt -w </dev/null >/dev/null 2>&1; then
+    echo "FAIL: lumen fmt -w with no paths should fail"
+    exit 1
+fi
+
+# Doc test for export "C", @layout(C), and extern "C"
+cat > "$TMPDIR_TOOL/ffi_doc.lm" <<'EOF'
+// FFI documentation module.
+
+// C-compatible point.
+@layout(C)
+pub struct CPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+// Exported sum function.
+pub export "C" func c_sum(p: CPoint) -> i32 {
+    return p.x + p.y;
+}
+
+pub extern "C" {
+    // External C helper.
+    func c_ext_helper(a: i32) -> i32;
+}
+EOF
+
+"$LUMEN" doc "$TMPDIR_TOOL/ffi_doc.lm" -o "$TMPDIR_TOOL/docs_ffi" --format markdown >/dev/null || { echo "FAIL: lumen doc ffi"; exit 1; }
+grep -Fq '@layout(C) pub struct CPoint' "$TMPDIR_TOOL/docs_ffi/ffi_doc.md" || { echo "FAIL: doc missing @layout(C)"; cat "$TMPDIR_TOOL/docs_ffi/ffi_doc.md"; exit 1; }
+grep -Fq 'pub export "C" func c_sum' "$TMPDIR_TOOL/docs_ffi/ffi_doc.md" || { echo "FAIL: doc missing export \"C\""; cat "$TMPDIR_TOOL/docs_ffi/ffi_doc.md"; exit 1; }
+grep -Fq 'pub extern "C" func c_ext_helper' "$TMPDIR_TOOL/docs_ffi/ffi_doc.md" || { echo "FAIL: doc missing extern \"C\""; cat "$TMPDIR_TOOL/docs_ffi/ffi_doc.md"; exit 1; }
+
+# LSP UTF-8 multibyte safety & positionEncoding
+cat > "$TMPDIR_TOOL/utf8_lsp.lm" <<'EOF'
+func main() -> i32 {
+    let msg = "héllo 🌍 world";
+    return cast!(i32)(msg.len());
+}
+EOF
+
+python3 - "$LUMEN" "$TMPDIR_TOOL/utf8_lsp.lm" <<'PY'
+import json, subprocess, sys
+
+lumen_bin, src_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8") as f:
+    src = f.read()
+uri = "file://" + src_path
+
+def send(proc, obj):
+    body = json.dumps(obj).encode("utf-8")
+    proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    proc.stdin.flush()
+
+def recv(proc):
+    clen = None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("EOF from lumen lsp")
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.decode("ascii").split(":", 1)
+        if k.lower() == "content-length":
+            clen = int(v.strip())
+    return json.loads(proc.stdout.read(clen).decode("utf-8"))
+
+proc = subprocess.Popen([lumen_bin, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}})
+r1 = recv(proc)
+assert r1["result"]["capabilities"].get("positionEncoding") == "utf-8", f"missing utf-8 positionEncoding: {r1}"
+send(proc, {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "lumen", "version": 1, "text": src}}})
+d1 = recv(proc)
+assert d1["params"]["diagnostics"] == [], f"unexpected diagnostics: {d1}"
+# Query completion mid-multibyte UTF-8 line (must never panic!)
+send(proc, {"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 17}}})
+r2 = recv(proc)
+assert "result" in r2
+send(proc, {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None})
+recv(proc)
+send(proc, {"jsonrpc": "2.0", "method": "exit", "params": None})
+assert proc.wait(timeout=5) == 0
+PY
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: lumen lsp UTF-8 test failed (exit $rc)"
+    exit 1
+fi
+
+# Multi-TU C11 linking test (`export "C"` + C host including `lumen_rt.h`)
+cat > "$TMPDIR_TOOL/lib_export.lm" <<'EOF'
+pub export "C" func lm_multi_add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+EOF
+
+cat > "$TMPDIR_TOOL/host.c" <<'EOF'
+#include "lumen_rt.h"
+#include <stdio.h>
+extern int32_t lm_multi_add(int32_t a, int32_t b);
+int main(int argc, char **argv) {
+    lm_sys_init_args(argc, argv);
+    lm_conc_init();
+    lm_string s = lm_string_from(lm_str_lit("ok", 2));
+    int32_t sum = lm_multi_add(19, 23);
+    int ok = (sum == 42 && s.len == 2);
+    lm_string_drop(&s);
+    return ok ? 0 : 1;
+}
+EOF
+
+"$LUMEN" build "$TMPDIR_TOOL/lib_export.lm" --emit-c "$TMPDIR_TOOL/lib_export.c" --emit-c-only || { echo "FAIL: multi-TU emit-c"; exit 1; }
+cc -std=c11 -fno-strict-aliasing -O2 -Wall -Wextra -Werror -Iruntime -c "$TMPDIR_TOOL/lib_export.c" -o "$TMPDIR_TOOL/lib_export.o" || { echo "FAIL: multi-TU cc lib"; exit 1; }
+cc -std=c11 -fno-strict-aliasing -O2 -Wall -Wextra -Werror -Iruntime -c "$TMPDIR_TOOL/host.c" -o "$TMPDIR_TOOL/host.o" || { echo "FAIL: multi-TU cc host"; exit 1; }
+cc "$TMPDIR_TOOL/lib_export.o" "$TMPDIR_TOOL/host.o" -o "$TMPDIR_TOOL/multi_tu_bin" -lpthread -lm || { echo "FAIL: multi-TU link"; exit 1; }
+"$TMPDIR_TOOL/multi_tu_bin" || { echo "FAIL: multi-TU run"; exit 1; }

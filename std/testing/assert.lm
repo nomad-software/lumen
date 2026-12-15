@@ -114,9 +114,9 @@ pub func eqStr(a: in str, b: in str, msg: in str) {
     }
 }
 
-// Panics with `msg` if `a` or `b` is `NaN`, or if `|a - b| > eps`.
+// Panics with `msg` if `a`, `b`, or `eps` is `NaN`, if `eps < 0.0`, or if `|a - b| > eps`.
 pub func approxEq(a: f64, b: f64, eps: f64, msg: in str) {
-    if math.isNaN(a) || math.isNaN(b) || math.abs(a - b) > eps {
+    if math.isNaN(a) || math.isNaN(b) || math.isNaN(eps) || eps < 0.0 || !(math.abs(a - b) <= eps) {
         let m = fmt.sprintf("assertion failed (%f != %f within %f): %s", a, b, eps, msg);
         panic(m);
     }

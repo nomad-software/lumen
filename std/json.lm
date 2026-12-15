@@ -119,25 +119,31 @@ pub func addObject(self: inout JsonDoc) -> usize {
 }
 
 // Appends child node ID `elem_id` to the array node `arr_id`.
-// Traps if `arr_id` is out of bounds.
+// Does nothing if `arr_id` is out of bounds or not a `KIND_ARRAY` node.
 pub func arrayPush(self: inout JsonDoc, arr_id: usize, elem_id: usize) {
+    if arr_id >= self.nodes.len() { return; }
     self.nodes.with(arr_id, func(n: inout JsonNode) {
-        n.items.push(elem_id);
+        if n.kind == KIND_ARRAY {
+            n.items.push(elem_id);
+        }
     });
 }
 
 func strEq(a: in str, b: in str) -> bool { return a == b; }
 
 // Inserts or overwrites `key` on object node `obj_id` with child node ID `val_id`.
-// Traps if `obj_id` is out of bounds.
+// Does nothing if `obj_id` is out of bounds or not a `KIND_OBJECT` node.
 pub func objectSet(self: inout JsonDoc, obj_id: usize, key: in str, val_id: usize) {
+    if obj_id >= self.nodes.len() { return; }
     let kstr = String.from(key);
     self.nodes.with(obj_id, func(n: inout JsonNode) {
-        match findKeyInNode(n.keys, kstr) {
-            Some(i) => { n.items[i] = val_id; }
-            None => {
-                n.keys.push(String.from(kstr));
-                n.items.push(val_id);
+        if n.kind == KIND_OBJECT {
+            match findKeyInNode(n.keys, kstr) {
+                Some(i) => { n.items[i] = val_id; }
+                None => {
+                    n.keys.push(String.from(kstr));
+                    n.items.push(val_id);
+                }
             }
         }
     });
@@ -380,6 +386,12 @@ func matchLit(p: inout Parser, lit: in [u8]) -> bool {
     return true;
 }
 
+const MAX_DEPTH: usize = 256usize;
+
+func isFiniteF64(v: f64) -> bool {
+    return (v == v) && ((v - v) == 0.0);
+}
+
 func parseNumber(p: inout Parser) -> Result!(usize, String) {
     let start = p.pos;
     if p.pos < p.src.len() && p.src[p.pos] == 45u8 { p.pos += 1usize; }
@@ -417,7 +429,10 @@ func parseNumber(p: inout Parser) -> Result!(usize, String) {
         }
     }
     match parse.toF64(s) {
-        Ok(fv) => { return Ok(p.doc.addFloat(fv)); }
+        Ok(fv) => {
+            if !isFiniteF64(fv) { return Err(String.from("non-finite JSON number")); }
+            return Ok(p.doc.addFloat(fv));
+        }
         Err(_) => { return Err(String.from("number out of range")); }
     }
 }
@@ -429,7 +444,7 @@ func sliceFromList(bs: in [u8], lo: usize, hi: usize) -> String {
 func parseValue(p: inout Parser) -> Result!(usize, String) {
     skipWs(p);
     if p.pos >= p.src.len() { return Err(String.from("unexpected EOF in JSON")); }
-    if p.depth > 256usize { return Err(String.from("JSON nesting depth exceeded")); }
+    if p.depth > MAX_DEPTH { return Err(String.from("JSON nesting depth exceeded")); }
     let b = p.src[p.pos];
     if b == 110u8 { // null
         if !matchLit(p, "null".bytes()) { return Err(String.from("invalid literal")); }
@@ -588,8 +603,13 @@ func copyStrSlice(xs: in [String], out: inout List!(String)) {
     for j in 0usize..xs.len() { out.push(String.from(xs[j])); }
 }
 
-func stringifyNode(doc: in JsonDoc, id: usize, out: inout String) {
-    if id >= doc.nodes.len() { out.pushStr("null"); return; }
+func stringifyNode(doc: in JsonDoc, id: usize, depth: usize, strict: bool, out: inout String) -> Result!(void, String) {
+    if depth > MAX_DEPTH {
+        if strict { return Err(String.from("JSON nesting depth exceeded")); }
+        out.pushStr("null");
+        return Ok(());
+    }
+    if id >= doc.nodes.len() { out.pushStr("null"); return Ok(()); }
     var k: u8 = KIND_NULL;
     var bv = false;
     var iv: i64 = 0i64;
@@ -613,30 +633,49 @@ func stringifyNode(doc: in JsonDoc, id: usize, out: inout String) {
     if k == KIND_NULL { out.pushStr("null"); }
     else if k == KIND_BOOL { out.pushStr(fmt.boolStr(bv)); }
     else if k == KIND_INT { out.pushStr(fmt.i64Str(iv)); }
-    else if k == KIND_FLOAT { out.pushStr(fmt.f64Str(fv)); }
+    else if k == KIND_FLOAT {
+        if !isFiniteF64(fv) {
+            if strict { return Err(String.from("non-finite float in JSON")); }
+            out.pushStr("null");
+        } else {
+            out.pushStr(fmt.f64Str(fv));
+        }
+    }
     else if k == KIND_STR { writeJsonStr(sv, out); }
     else if k == KIND_ARRAY {
         out.push('[');
         for j in 0usize..item_ids.len() {
             if j > 0usize { out.push(','); }
-            stringifyNode(doc, item_ids[j], out);
+            stringifyNode(doc, item_ids[j], depth + 1usize, strict, out)?;
         }
         out.push(']');
     } else if k == KIND_OBJECT {
         out.push('{');
-        for j in 0usize..item_ids.len() {
+        var pair_len = item_ids.len();
+        if obj_keys.len() < pair_len { pair_len = obj_keys.len(); }
+        for j in 0usize..pair_len {
             if j > 0usize { out.push(','); }
             writeJsonStr(obj_keys[j], out);
             out.push(':');
-            stringifyNode(doc, item_ids[j], out);
+            stringifyNode(doc, item_ids[j], depth + 1usize, strict, out)?;
         }
         out.push('}');
     }
+    return Ok(());
+}
+
+// Serializes the root value of `doc` into compact RFC 8259 JSON text, returning an error
+// if any float node is non-finite (`NaN`/`Inf`/`-Inf`) or nesting depth exceeds 256.
+pub func tryStringify(doc: in JsonDoc) -> Result!(String, String) {
+    var out = String.new();
+    stringifyNode(doc, doc.root_idx, 0usize, true, out)?;
+    return Ok(out);
 }
 
 // Serializes the root value of `doc` into compact RFC 8259 JSON text.
+// Non-finite floats (`NaN`/`Inf`) and nodes exceeding depth 256 are serialized as `null`.
 pub func stringify(doc: in JsonDoc) -> String {
     var out = String.new();
-    stringifyNode(doc, doc.root_idx, out);
+    let _ = stringifyNode(doc, doc.root_idx, 0usize, false, out);
     return out;
 }

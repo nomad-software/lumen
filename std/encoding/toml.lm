@@ -4,6 +4,7 @@
 import std.strings;
 import std.parse;
 import std.fmt;
+import std.utf8;
 
 struct TomlEntry {
     key: String,
@@ -149,45 +150,267 @@ pub func keysWithPrefix(self: in Doc, prefix: in str) -> List!(String) {
 }
 
 func stripCommentBytes(bs: in [u8]) -> String {
-    var in_quote = false;
+    var in_dq = false;
+    var in_sq = false;
     var esc = false;
     for i in 0usize..bs.len() {
         let b = bs[i];
-        if esc { esc = false; continue; }
-        if in_quote {
+        if in_dq {
+            if esc { esc = false; continue; }
             if b == 92u8 { esc = true; }
-            else if b == 34u8 { in_quote = false; }
+            else if b == 34u8 { in_dq = false; }
+        } else if in_sq {
+            if b == 39u8 { in_sq = false; }
         } else {
-            if b == 34u8 { in_quote = true; }
+            if b == 34u8 { in_dq = true; }
+            else if b == 39u8 { in_sq = true; }
             else if b == 35u8 { return String.fromUtf8(bs[0usize..i]).orPanic("toml utf8"); }
         }
     }
     return String.fromUtf8(bs).orPanic("toml utf8");
 }
 
-func parseStrArray(s: in str) -> Result!(List!(String), String) {
-    var out = List.new!(String)();
-    let t = strings.trim(s);
-    if !strings.startsWith(t, "[") || !strings.endsWith(t, "]") {
-        return Err(String.from("invalid TOML array"));
+func isWsByte(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+}
+
+func hexDigit(b: u8) -> Option!(u32) {
+    if b >= 48u8 && b <= 57u8 { return Some(cast!(u32)(b - 48u8)); }
+    if b >= 65u8 && b <= 70u8 { return Some(cast!(u32)(b - 55u8)); }
+    if b >= 97u8 && b <= 102u8 { return Some(cast!(u32)(b - 87u8)); }
+    return None;
+}
+
+func parseHexN(bs: in [u8], pos: inout usize, end: usize, count: usize) -> Result!(u32, String) {
+    if end - pos < count { return Err(String.from("truncated unicode escape in TOML string")); }
+    var acc: u32 = 0u32;
+    for _ in 0usize..count {
+        match hexDigit(bs[pos]) {
+            Some(d) => { acc = (acc << 4u32) | d; }
+            None => { return Err(String.from("invalid hex digit in TOML unicode escape")); }
+        }
+        pos += 1usize;
     }
-    let inner = sliceStr(t.bytes(), 1usize, t.len() - 1usize);
-    let trimmed = strings.trim(inner);
-    if trimmed.len() == 0usize { return Ok(out); }
-    let parts = strings.split(trimmed, ",");
-    for i in 0usize..parts.len() {
-        let item = strings.trim(parts[i]);
-        if item.len() == 0usize { continue; }
-        if strings.startsWith(item, "\"") && strings.endsWith(item, "\"") {
-            match parse.unquote(item) {
-                Ok(u) => { out.push(u); }
-                Err(_) => { return Err(String.from("invalid quoted array item")); }
+    return Ok(acc);
+}
+
+func parseBasicStringAt(bs: in [u8], pos: inout usize, end: usize) -> Result!(String, String) {
+    if pos >= end || bs[pos] != 34u8 { return Err(String.from("expected '\"' in TOML string")); }
+    pos += 1usize;
+    var buf = List.new!(u8)();
+    while pos < end {
+        let b = bs[pos];
+        pos += 1usize;
+        if b == 34u8 {
+            match String.fromUtf8(buf) {
+                Ok(s) => { return Ok(s); }
+                Err(_) => { return Err(String.from("invalid UTF-8 in TOML string")); }
+            }
+        }
+        if (b < 0x20u8 && b != 9u8) || b == 0x7Fu8 {
+            return Err(String.from("unescaped control character in TOML string"));
+        }
+        if b == 92u8 {
+            if pos >= end { return Err(String.from("truncated escape in TOML string")); }
+            let esc = bs[pos];
+            pos += 1usize;
+            if esc == 34u8 { buf.push(34u8); }
+            else if esc == 92u8 { buf.push(92u8); }
+            else if esc == 98u8 { buf.push(8u8); }
+            else if esc == 102u8 { buf.push(12u8); }
+            else if esc == 110u8 { buf.push(10u8); }
+            else if esc == 114u8 { buf.push(13u8); }
+            else if esc == 116u8 { buf.push(9u8); }
+            else if esc == 117u8 || esc == 85u8 {
+                var hlen: usize = 4usize;
+                if esc == 85u8 { hlen = 8usize; }
+                let cp = parseHexN(bs, pos, end, hlen)?;
+                match char.fromU32(cp) {
+                    Some(ch) => {
+                        var enc: [4]u8 = [0u8; 4];
+                        let n = utf8.encodeChar(ch, enc);
+                        for k in 0usize..n { buf.push(enc[k]); }
+                    }
+                    None => { return Err(String.from("invalid unicode scalar in TOML string")); }
+                }
+            } else {
+                return Err(String.from("invalid escape sequence in TOML string"));
             }
         } else {
-            out.push(item);
+            buf.push(b);
         }
     }
+    return Err(String.from("unterminated TOML basic string"));
+}
+
+func parseLiteralStringAt(bs: in [u8], pos: inout usize, end: usize) -> Result!(String, String) {
+    if pos >= end || bs[pos] != 39u8 { return Err(String.from("expected '\\'' in TOML literal string")); }
+    pos += 1usize;
+    let start = pos;
+    while pos < end {
+        let b = bs[pos];
+        if b == 39u8 {
+            let s_end = pos;
+            pos += 1usize;
+            match String.fromUtf8(bs[start..s_end]) {
+                Ok(s) => { return Ok(s); }
+                Err(_) => { return Err(String.from("invalid UTF-8 in TOML literal string")); }
+            }
+        }
+        if (b < 0x20u8 && b != 9u8) || b == 0x7Fu8 {
+            return Err(String.from("control character in TOML literal string"));
+        }
+        pos += 1usize;
+    }
+    return Err(String.from("unterminated TOML literal string"));
+}
+
+func parseFullBasicString(bs: in [u8]) -> Result!(String, String) {
+    var pos: usize = 0usize;
+    let s = parseBasicStringAt(bs, pos, bs.len())?;
+    if pos != bs.len() { return Err(String.from("unexpected trailing characters after TOML string")); }
+    return Ok(s);
+}
+
+func parseFullLiteralString(bs: in [u8]) -> Result!(String, String) {
+    var pos: usize = 0usize;
+    let s = parseLiteralStringAt(bs, pos, bs.len())?;
+    if pos != bs.len() { return Err(String.from("unexpected trailing characters after TOML literal string")); }
+    return Ok(s);
+}
+
+func checkArrayBalance(bs: in [u8]) -> Result!(i32, String) {
+    var in_dq = false;
+    var in_sq = false;
+    var esc = false;
+    var depth: i32 = 0i32;
+    var closed_once = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if in_dq {
+            if esc { esc = false; continue; }
+            if b == 10u8 || b == 13u8 { return Err(String.from("unterminated string in TOML array")); }
+            if b == 92u8 { esc = true; }
+            else if b == 34u8 { in_dq = false; }
+        } else if in_sq {
+            if b == 10u8 || b == 13u8 { return Err(String.from("unterminated literal string in TOML array")); }
+            if b == 39u8 { in_sq = false; }
+        } else {
+            if closed_once {
+                if !isWsByte(b) { return Err(String.from("unexpected trailing characters after TOML array")); }
+                continue;
+            }
+            if b == 34u8 { in_dq = true; }
+            else if b == 39u8 { in_sq = true; }
+            else if b == 91u8 { depth += 1i32; }
+            else if b == 93u8 {
+                depth -= 1i32;
+                if depth < 0i32 { return Err(String.from("unexpected ']' in TOML array")); }
+                if depth == 0i32 { closed_once = true; }
+            }
+        }
+    }
+    if in_dq || in_sq { return Err(String.from("unterminated string in TOML array")); }
+    return Ok(depth);
+}
+
+func parseStrArrayBytes(bs: in [u8]) -> Result!(List!(String), String) {
+    var out = List.new!(String)();
+    var lo: usize = 0usize;
+    var hi = bs.len();
+    while lo < hi && isWsByte(bs[lo]) { lo += 1usize; }
+    while hi > lo && isWsByte(bs[hi - 1usize]) { hi -= 1usize; }
+    if hi - lo < 2usize || bs[lo] != 91u8 || bs[hi - 1usize] != 93u8 {
+        return Err(String.from("invalid TOML array"));
+    }
+    var p = lo + 1usize;
+    let end = hi - 1usize;
+    while p < end {
+        while p < end && isWsByte(bs[p]) { p += 1usize; }
+        if p >= end { break; }
+        if bs[p] == 34u8 {
+            let s = parseBasicStringAt(bs, p, end)?;
+            out.push(s);
+        } else if bs[p] == 39u8 {
+            let s = parseLiteralStringAt(bs, p, end)?;
+            out.push(s);
+        } else {
+            return Err(String.from("expected quoted string item in TOML array"));
+        }
+        while p < end && isWsByte(bs[p]) { p += 1usize; }
+        if p >= end { break; }
+        if bs[p] != 44u8 {
+            return Err(String.from("expected ',' or ']' in TOML array"));
+        }
+        p += 1usize;
+    }
     return Ok(out);
+}
+
+func isBareKeyByte(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) ||
+           (b >= 97u8 && b <= 122u8) ||
+           (b >= 48u8 && b <= 57u8) ||
+           b == 95u8 || b == 45u8;
+}
+
+func isBareKeyBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    for i in 0usize..bs.len() {
+        if !isBareKeyByte(bs[i]) { return false; }
+    }
+    return true;
+}
+
+func parseDottedKeyBytes(bs: in [u8]) -> Result!(String, String) {
+    var pos: usize = 0usize;
+    let end = bs.len();
+    var out = String.new();
+    var seg_idx: usize = 0usize;
+    while true {
+        while pos < end && (bs[pos] == 32u8 || bs[pos] == 9u8) { pos += 1usize; }
+        if pos >= end { return Err(String.from("empty TOML key segment")); }
+        var seg = String.new();
+        if bs[pos] == 34u8 {
+            seg = parseBasicStringAt(bs, pos, end)?;
+        } else if bs[pos] == 39u8 {
+            seg = parseLiteralStringAt(bs, pos, end)?;
+        } else {
+            let start = pos;
+            while pos < end && isBareKeyByte(bs[pos]) { pos += 1usize; }
+            if pos == start { return Err(String.from("invalid character in TOML key")); }
+            seg = sliceStr(bs, start, pos);
+        }
+        if seg_idx > 0usize { out.push('.'); }
+        out.pushStr(seg);
+        seg_idx += 1usize;
+        while pos < end && (bs[pos] == 32u8 || bs[pos] == 9u8) { pos += 1usize; }
+        if pos >= end { break; }
+        if bs[pos] != 46u8 { return Err(String.from("expected '.' in TOML dotted key")); }
+        pos += 1usize;
+    }
+    return Ok(out);
+}
+
+func findEqualsOutsideQuotes(bs: in [u8]) -> Option!(usize) {
+    var in_dq = false;
+    var in_sq = false;
+    var esc = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if in_dq {
+            if esc { esc = false; continue; }
+            if b == 92u8 { esc = true; }
+            else if b == 34u8 { in_dq = false; }
+        } else if in_sq {
+            if b == 39u8 { in_sq = false; }
+        } else {
+            if b == 34u8 { in_dq = true; }
+            else if b == 39u8 { in_sq = true; }
+            else if b == 61u8 { return Some(i); }
+        }
+    }
+    return None;
 }
 
 func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
@@ -195,30 +418,47 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
 }
 
 // Parses TOML text `src` into a `Doc`.
-// Section headers `[name]` prefix subsequent keys with `"name."`.
-// Returns an error message string on malformed key/value lines, invalid literals, or unclosed arrays.
+// Supports `[section]` headers, `#` comments, basic `"..."` strings (with TOML escapes including `\uXXXX`),
+// single-quoted `'...'` literal strings, 64-bit integers, booleans, and single- or multi-line string arrays.
+// Returns an error message string on malformed syntax, empty headers, invalid escapes, or unclosed arrays.
 pub func parseDoc(src: in str) -> Result!(Doc, String) {
     var doc = Doc.new();
     var section = String.new();
     let lines = strings.splitLines(src);
-    for i in 0usize..lines.len() {
+    var i: usize = 0usize;
+    while i < lines.len() {
         let clean = stripCommentBytes(lines[i].bytes());
         let line = strings.trim(clean);
-        if line.len() == 0usize { continue; }
-        if strings.startsWith(line, "[") && strings.endsWith(line, "]") {
-            let inner = sliceStr(line.bytes(), 1usize, line.len() - 1usize);
-            section = strings.trim(inner);
+        if line.len() == 0usize {
+            i += 1usize;
             continue;
         }
-        var lhs = String.new();
-        var rhs = String.new();
-        let has_eq = strings.splitOnce(line, "=", func(a: in str, b: in str) {
-            lhs = strings.trim(a);
-            rhs = strings.trim(b);
-        });
-        if !has_eq || lhs.len() == 0usize {
+        if strings.startsWith(line, "[") {
+            if !strings.endsWith(line, "]") {
+                return Err(String.from("unclosed TOML table header"));
+            }
+            let inner = strings.trim(sliceStr(line.bytes(), 1usize, line.len() - 1usize));
+            if inner.len() == 0usize {
+                return Err(String.from("empty TOML table header"));
+            }
+            if strings.startsWith(inner, "[") || strings.endsWith(inner, "]") {
+                return Err(String.from("invalid TOML table header"));
+            }
+            section = parseDottedKeyBytes(inner.bytes())?;
+            i += 1usize;
+            continue;
+        }
+        var eq_pos: usize = 0usize;
+        match findEqualsOutsideQuotes(line.bytes()) {
+            Some(p) => { eq_pos = p; }
+            None => { return Err(String.from("expected key = value in TOML")); }
+        }
+        let raw_lhs = strings.trim(sliceStr(line.bytes(), 0usize, eq_pos));
+        let rhs = strings.trim(sliceStr(line.bytes(), eq_pos + 1usize, line.len()));
+        if raw_lhs.len() == 0usize {
             return Err(String.from("expected key = value in TOML"));
         }
+        let lhs = parseDottedKeyBytes(raw_lhs.bytes())?;
         var full_key = String.new();
         if section.len() > 0usize {
             full_key.pushStr(section);
@@ -226,13 +466,25 @@ pub func parseDoc(src: in str) -> Result!(Doc, String) {
         }
         full_key.pushStr(lhs);
 
-        if strings.startsWith(rhs, "\"") && strings.endsWith(rhs, "\"") {
-            match parse.unquote(rhs) {
-                Ok(u) => { doc.setStr(full_key, u); }
-                Err(_) => { return Err(String.from("invalid TOML string literal")); }
-            }
+        if strings.startsWith(rhs, "\"") {
+            let u = parseFullBasicString(rhs.bytes())?;
+            doc.setStr(full_key, u);
+        } else if strings.startsWith(rhs, "'") {
+            let u = parseFullLiteralString(rhs.bytes())?;
+            doc.setStr(full_key, u);
         } else if strings.startsWith(rhs, "[") {
-            let arr = parseStrArray(rhs)?;
+            var arr_buf = String.from(rhs);
+            var depth = checkArrayBalance(arr_buf.bytes())?;
+            while depth > 0i32 {
+                i += 1usize;
+                if i >= lines.len() { return Err(String.from("unclosed TOML array")); }
+                let next_clean = stripCommentBytes(lines[i].bytes());
+                arr_buf.push('\n');
+                arr_buf.pushStr(next_clean);
+                depth = checkArrayBalance(arr_buf.bytes())?;
+            }
+            if depth != 0i32 { return Err(String.from("invalid TOML array")); }
+            let arr = parseStrArrayBytes(arr_buf.bytes())?;
             doc.setArray(full_key, arr);
         } else if strEq(rhs, "true") {
             doc.setBool(full_key, true);
@@ -244,15 +496,60 @@ pub func parseDoc(src: in str) -> Result!(Doc, String) {
                 Err(_) => { return Err(String.from("invalid TOML value")); }
             }
         }
+        i += 1usize;
     }
     return Ok(doc);
 }
 
+func hexNibChar(n: u8) -> char {
+    var cp: u32 = 48u32 + cast!(u32)(n);
+    if n >= 10u8 { cp = 55u32 + cast!(u32)(n); }
+    return char.fromU32(cp).orPanic("hex");
+}
+
+func formatTomlStringBytes(bs: in [u8], out: inout String) {
+    out.push('"');
+    var i: usize = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b == 34u8 { out.pushStr("\\\""); i += 1usize; }
+        else if b == 92u8 { out.pushStr("\\\\"); i += 1usize; }
+        else if b == 8u8 { out.pushStr("\\b"); i += 1usize; }
+        else if b == 12u8 { out.pushStr("\\f"); i += 1usize; }
+        else if b == 10u8 { out.pushStr("\\n"); i += 1usize; }
+        else if b == 13u8 { out.pushStr("\\r"); i += 1usize; }
+        else if b == 9u8 { out.pushStr("\\t"); i += 1usize; }
+        else if b < 0x20u8 || b == 0x7Fu8 {
+            out.pushStr("\\u00");
+            out.push(hexNibChar(b >> 4u8));
+            out.push(hexNibChar(b & 0x0Fu8));
+            i += 1usize;
+        } else {
+            let (ch, n) = utf8.decodeChar(bs[i..bs.len()]);
+            out.push(ch);
+            i += n;
+        }
+    }
+    out.push('"');
+}
+
+func formatTomlKey(key: in str, out: inout String) {
+    let parts = strings.split(key, ".");
+    for i in 0usize..parts.len() {
+        if i > 0usize { out.push('.'); }
+        if isBareKeyBytes(parts[i].bytes()) {
+            out.pushStr(parts[i]);
+        } else {
+            formatTomlStringBytes(parts[i].bytes(), out);
+        }
+    }
+}
+
 func formatEntry(e: in TomlEntry, out: inout String) {
-    out.pushStr(e.key);
+    formatTomlKey(e.key, out);
     out.pushStr(" = ");
     if e.kind == 0u8 {
-        out.pushStr(fmt.quote(e.sval));
+        formatTomlStringBytes(e.sval.bytes(), out);
     } else if e.kind == 1u8 {
         out.pushStr(fmt.i64Str(e.ival));
     } else if e.kind == 2u8 {
@@ -261,7 +558,7 @@ func formatEntry(e: in TomlEntry, out: inout String) {
         out.push('[');
         for k in 0usize..e.aval.len() {
             if k > 0usize { out.pushStr(", "); }
-            out.pushStr(fmt.quote(e.aval[k]));
+            formatTomlStringBytes(e.aval[k].bytes(), out);
         }
         out.push(']');
     }

@@ -4,27 +4,13 @@ import std.cmp.{Eq};
 import std.mem.{Clone};
 import std.mem;
 
-func swapSliceAt!(T)(xs: inout [T], i: usize, j: usize) {
-    if i >= xs.len() || j >= xs.len() { panic("mutate.swapSliceAt index out of bounds"); }
-    if i == j { return; }
-    unsafe {
-        let base = __addrOfMut!(T)(xs[0usize]);
-        let pa = base.offset(cast!(isize)(i));
-        let pb = base.offset(cast!(isize)(j));
-        let tmp = __ptrRead!(T)(pa);
-        let vb = __ptrRead!(T)(pb);
-        __ptrWrite!(T)(pa, vb);
-        __ptrWrite!(T)(pb, tmp);
-    }
-}
-
 // Reverses the elements of `self` in place.
 pub func reverse!(T)(self: inout [T]) {
     if self.len() <= 1usize { return; }
     var l: usize = 0usize;
     var r = self.len() - 1usize;
     while l < r {
-        swapSliceAt!(T)(self, l, r);
+        self.swap(l, r);
         l += 1usize;
         r -= 1usize;
     }
@@ -35,7 +21,7 @@ func reverseSub!(T)(xs: inout [T], lo: usize, hi: usize) {
     var l = lo;
     var r = hi - 1usize;
     while l < r {
-        swapSliceAt!(T)(xs, l, r);
+        xs.swap(l, r);
         l += 1usize;
         r -= 1usize;
     }

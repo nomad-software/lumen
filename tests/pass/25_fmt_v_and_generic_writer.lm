@@ -1,0 +1,87 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: (3, 4) | [(3, 4)] | ok | fail | P:(3, 4) | ff ffff ffffffff
+
+import std.fmt;
+import std.io;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+func format!(W: fmt.Writer)(self: in Point, w: inout W) -> Result!(void, fmt.Error) {
+    return fmt.fprintf(w, "(%d, %d)", self.x, self.y);
+}
+
+impl fmt.Format for Point;
+
+struct Box!(T) {
+    val: T,
+}
+
+func format!(T: fmt.Format, W: fmt.Writer)(self: in Box!(T), w: inout W) -> Result!(void, fmt.Error) {
+    w.writeStr("[")?;
+    fmt.fprintf(w, "%v", self.val)?;
+    return w.writeStr("]");
+}
+
+impl!(T: fmt.Format) fmt.Format for Box!(T);
+
+struct PrefixWriter!(T) : fmt.Writer {
+    prefix: T,
+    out: String,
+    fail_on_write: bool,
+}
+
+func writeStr!(T)(self: inout PrefixWriter!(T), s: in str) -> Result!(void, fmt.Error) {
+    if self.fail_on_write {
+        return Err(fmt.Error.WriteFailed);
+    }
+    self.out.pushStr(s);
+    return Ok(());
+}
+
+func showGeneric!(T: fmt.Format)(v: in T) -> String {
+    return fmt.sprintf("%v", v);
+}
+
+func main() -> i32 {
+    let p = Point { x: 3, y: 4 };
+    let b = Box!(Point) { val: Point { x: 3, y: 4 } };
+
+    // 1. sprintf with %v (direct and generic)
+    let s1 = fmt.sprintf("%v", p);
+    let s2 = showGeneric!(Box!(Point))(b);
+
+    // 2. bprintf with %v (happy path & BufferTooSmall overflow)
+    var buf: [16]u8 = [0u8; 16];
+    let n_ok = fmt.bprintf(buf, "%v", p).orPanic("bprintf ok");
+    var b_ok = "bad";
+    if n_ok == 6usize { b_ok = "ok"; }
+
+    var tiny: [3]u8 = [0u8; 3];
+    var b_fail = "bad";
+    match fmt.bprintf(tiny, "%v", p) {
+        Err(fmt.Error.BufferTooSmall) => { b_fail = "fail"; }
+        _ => {}
+    }
+
+    // 3. fprintf with generic Writer!(T) and %v
+    var pw = PrefixWriter!(i32) { prefix: 1, out: String.from("P:"), fail_on_write: false };
+    fmt.fprintf(pw, "%v", p).orPanic("fprintf ok");
+
+    var pw_err = PrefixWriter!(i32) { prefix: 2, out: String.new(), fail_on_write: true };
+    match fmt.fprintf(pw_err, "%v", p) {
+        Err(fmt.Error.WriteFailed) => {}
+        _ => { return 2; }
+    }
+
+    // 4. Signed narrow integer %x formatting (no 64-bit sign extension)
+    let neg8: i8 = -1i8;
+    let neg16: i16 = -1i16;
+    let neg32: i32 = -1i32;
+    let hex_s = fmt.sprintf("%x %x %x", neg8, neg16, neg32);
+
+    io.printf("%s | %s | %s | %s | %s | %s\n", s1, s2, b_ok, b_fail, pw.out, hex_s);
+    return 0;
+}

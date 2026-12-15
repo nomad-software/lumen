@@ -141,3 +141,59 @@ func testSecantRootFinding() {
     let r_zero = assert.isSome!(f64)(secant(1.0, 2.0, 1e-12, 0usize, sq2), "secant 0 iter");
     assert.approxEq(r_zero, 2.0, 1e-15, "secant 0 iter returns x1");
 }
+
+@test
+func testNonFiniteAndMismatchedLengths() {
+    let inf = math.inf();
+    let ninf = math.negInf();
+    let nan = math.nan();
+
+    // sumPrecise with Inf / NaN
+    let s_inf: [3]f64 = [1.0, inf, 2.0];
+    assert.isTrue(math.isInf(sumPrecise(s_inf)) && sumPrecise(s_inf) > 0.0, "sumPrecise +Inf");
+    let s_ninf: [2]f64 = [ninf, 5.0];
+    assert.isTrue(math.isInf(sumPrecise(s_ninf)) && sumPrecise(s_ninf) < 0.0, "sumPrecise -Inf");
+    let s_inf_cancel: [2]f64 = [inf, ninf];
+    assert.isTrue(math.isNaN(sumPrecise(s_inf_cancel)), "sumPrecise +Inf + -Inf is NaN");
+    let s_nan: [2]f64 = [1.0, nan];
+    assert.isTrue(math.isNaN(sumPrecise(s_nan)), "sumPrecise NaN");
+
+    // dotProduct with Inf / NaN
+    let d_a: [2]f64 = [1.0, inf];
+    let d_b: [2]f64 = [2.0, 1.0];
+    assert.isTrue(math.isInf(dotProduct(d_a, d_b)) && dotProduct(d_a, d_b) > 0.0, "dotProduct +Inf");
+    let d_nan: [2]f64 = [1.0, nan];
+    assert.isTrue(math.isNaN(dotProduct(d_nan, d_b)), "dotProduct NaN");
+
+    // cosineSimilarity mismatched lengths -> NaN
+    let c2: [2]f64 = [1.0, 0.0];
+    let c3: [3]f64 = [1.0, 0.0, 100.0];
+    assert.isTrue(math.isNaN(cosineSimilarity(c2, c3)), "cosineSimilarity mismatched len returns NaN");
+
+    // normalize with NaN, Inf, huge finite, tiny finite
+    var v_nan: [2]f64 = [nan, 1.0];
+    assert.isFalse(normalize(v_nan), "normalize rejects NaN");
+    assert.approxEq(v_nan[1usize], 1.0, 1e-15, "normalize NaN leaves slice intact");
+    var v_inf: [2]f64 = [inf, 1.0];
+    assert.isFalse(normalize(v_inf), "normalize rejects Inf");
+    assert.approxEq(v_inf[1usize], 1.0, 1e-15, "normalize Inf leaves slice intact");
+    var v_huge: [2]f64 = [3e200, 4e200];
+    assert.isTrue(normalize(v_huge), "normalize huge finite succeeds without overflow");
+    assert.approxEq(v_huge[0usize], 0.6, 1e-12, "huge normalized x");
+    assert.approxEq(v_huge[1usize], 0.8, 1e-12, "huge normalized y");
+
+    // bisect with NaN/Inf inputs and NaN function output
+    var lin = func(x: f64) -> f64 { return x - 1.0; };
+    assert.isNone!(f64)(bisect(nan, 2.0, 1e-9, 50usize, lin), "bisect NaN lo");
+    assert.isNone!(f64)(bisect(0.0, inf, 1e-9, 50usize, lin), "bisect Inf hi");
+    assert.isNone!(f64)(bisect(0.0, 2.0, nan, 50usize, lin), "bisect NaN tol");
+    assert.isNone!(f64)(bisect(0.0, 2.0, -1.0, 50usize, lin), "bisect neg tol");
+    var ret_nan = func(_x: f64) -> f64 { return math.nan(); };
+    assert.isNone!(f64)(bisect(0.0, 2.0, 1e-9, 50usize, ret_nan), "bisect NaN f(x)");
+
+    // secant with NaN/Inf inputs and NaN/Inf function output
+    assert.isNone!(f64)(secant(nan, 2.0, 1e-9, 50usize, lin), "secant NaN x0");
+    assert.isNone!(f64)(secant(0.0, inf, 1e-9, 50usize, lin), "secant Inf x1");
+    assert.isNone!(f64)(secant(0.0, 2.0, nan, 50usize, lin), "secant NaN tol");
+    assert.isNone!(f64)(secant(0.0, 2.0, 1e-9, 50usize, ret_nan), "secant NaN f(x)");
+}

@@ -70,7 +70,7 @@ func main() -> i32 {
     });
 
     // 2. Typed MPMC `channel!(T)`: `rx.recv()` returns `None` once all senders drop.
-    let(tx1, rx) = channel!(i32)();
+    let (tx1, rx) = channel!(i32)();
     let tx2 = tx1.clone();
 
     scope {

@@ -2,7 +2,7 @@
 
 import common.{strPoolNew, srcMgrNew, diagListNew, diagPrintAll, strClone, strEq, writeAllToFile};
 import ast.{astStoreNew};
-import module.{ModMapping, manifestEmpty, manifestLoad, modGraphNew, modGraphLoadTest, modGraphApplyMappings, isTestFilePath};
+import module.{Manifest, ModMapping, manifestEmpty, manifestLoad, modGraphNew, modGraphLoadTest, modGraphApplyMappings, isTestFilePath};
 import types.{tyCtxNew};
 import sema.{semaNew, semaCheck};
 import borrow.{borrowCheck};
@@ -21,6 +21,118 @@ import std.process;
 import std.process.{arg, env, run, output, success};
 import std.runtime;
 import std.time;
+
+pub struct CcInvokeOpts {
+    pub cc_override: String,
+    pub runtime_dir: String,
+    pub c_file: String,
+    pub force_c_lang: bool,
+    pub out_bin: String,
+    pub release: bool,
+    pub deterministic: bool,
+    pub cflags: List!(String),
+    pub libdirs: List!(String),
+    pub libs: List!(String),
+}
+
+pub func tempPathPrefix(stem: in str) -> String {
+    var base = String.from("/tmp");
+    match os.getenv("TMPDIR") {
+        Some(td) => {
+            if td.len() > 0usize { base = td; }
+        }
+        None => {}
+    }
+    return path.join(base, stem);
+}
+
+pub func invokeCCompiler(opts: in CcInvokeOpts, mf: in Manifest) -> Result!(i32, String) {
+    var cc = String.from(opts.cc_override);
+    if cc.len() == 0usize && mf.cc.len() > 0usize {
+        cc = String.from(mf.cc);
+    }
+    if cc.len() == 0usize {
+        match os.getenv("CC") {
+            Some(env_cc) => {
+                if env_cc.len() > 0usize { cc = env_cc; }
+                else { cc = String.from("cc"); }
+            }
+            None => { cc = String.from("cc"); }
+        }
+    }
+
+    var cc_cmd = process.Command.new(cc);
+    cc_cmd.arg("-std=c11");
+    cc_cmd.arg("-fno-strict-aliasing");
+    if opts.release {
+        cc_cmd.arg("-O2");
+    } else {
+        cc_cmd.arg("-O0");
+        cc_cmd.arg("-g");
+    }
+    if opts.deterministic {
+        cc_cmd.arg("-DLUMEN_DETERMINISTIC");
+    }
+    let inc_flag = fmt.sprintf("-I%s", opts.runtime_dir);
+    cc_cmd.arg(inc_flag);
+    for k in 0usize..mf.cflags.len() {
+        mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+    }
+    for k in 0usize..opts.cflags.len() {
+        opts.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
+    }
+    if opts.force_c_lang || !strings.endsWith(opts.c_file, ".c") {
+        cc_cmd.arg("-x");
+        cc_cmd.arg("c");
+        cc_cmd.arg(opts.c_file);
+    } else {
+        cc_cmd.arg(opts.c_file);
+    }
+    cc_cmd.arg("-o");
+    cc_cmd.arg(opts.out_bin);
+    for k in 0usize..mf.libdirs.len() {
+        mf.libdirs.withRef(k, func(ld: in String) {
+            let fl = fmt.sprintf("-L%s", ld);
+            cc_cmd.arg(fl);
+        });
+    }
+    for k in 0usize..opts.libdirs.len() {
+        opts.libdirs.withRef(k, func(ld: in String) {
+            let fl = fmt.sprintf("-L%s", ld);
+            cc_cmd.arg(fl);
+        });
+    }
+    for k in 0usize..mf.libs.len() {
+        mf.libs.withRef(k, func(lb: in String) {
+            let fl = fmt.sprintf("-l%s", lb);
+            cc_cmd.arg(fl);
+        });
+    }
+    for k in 0usize..opts.libs.len() {
+        opts.libs.withRef(k, func(lb: in String) {
+            let fl = fmt.sprintf("-l%s", lb);
+            cc_cmd.arg(fl);
+        });
+    }
+    cc_cmd.arg("-lpthread");
+    cc_cmd.arg("-lm");
+
+    match cc_cmd.run() {
+        Ok(st) => { return Ok(st.code); }
+        Err(msg) => {
+            let err_s = fmt.sprintf("failed to invoke C compiler '%s': %s", cc, msg);
+            return Err(err_s);
+        }
+    }
+}
+
+func cloneStrList(xs: in List!(String)) -> List!(String) {
+    var out = List.withCap!(String)(xs.len());
+    for i in 0usize..xs.len() {
+        xs.withRef(i, func(s: in String) { out.push(s.clone()); });
+    }
+    return out;
+}
 
 pub struct TestCliOpts {
     pub target_path: String,
@@ -123,15 +235,27 @@ func discoverTestFilesRec(dir: in str, out: inout List!(String)) {
 }
 
 func computeSiblingFile(test_file: in str) -> String {
-    // Strip "_test.lm" (8 bytes) and append ".lm"
+    // Strip "_test.lm" (8 bytes) only when basename has a non-empty prefix before "_test.lm"
+    let fname = path.fileName(test_file);
+    if fname.len() <= 8usize || !strings.endsWith(fname, "_test.lm") { return String.new(); }
     let n = test_file.len();
-    if n <= 8usize { return String.new(); }
     var cand = String.from(test_file[0usize..n - 8usize]);
     cand.pushStr(".lm");
     if fs.isFile(cand) {
         return cand;
     }
     return String.new();
+}
+
+func testFileLabel(test_file: in str) -> String {
+    let stem = path.fileStem(test_file);
+    if strEq(stem, "mod_test") {
+        let pdir = path.fileName(path.parent(test_file));
+        if pdir.len() > 0usize && !strEq(pdir, ".") && !strEq(pdir, "..") {
+            return fmt.sprintf("%s/mod_test", pdir);
+        }
+    }
+    return stem;
 }
 
 func bytesToLossyString(bs: in [u8]) -> String {
@@ -221,15 +345,29 @@ func runJobsParallel(jobs: in List!(TestJob), max_workers: usize) -> List!(TestO
     let next_idx = Atomic.new!(usize)(0usize);
     let results_mu = Mutex.new!(List!(TestOutcome))(List.withCap!(TestOutcome)(total));
 
-    scope {
-        spawn { workerLoop(0usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(1usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(2usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(3usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(4usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(5usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(6usize, nworkers, total, jobs, next_idx, results_mu); }
-        spawn { workerLoop(7usize, nworkers, total, jobs, next_idx, results_mu); }
+    if nworkers <= 2usize {
+        scope {
+            spawn { workerLoop(0usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(1usize, nworkers, total, jobs, next_idx, results_mu); }
+        }
+    } else if nworkers <= 4usize {
+        scope {
+            spawn { workerLoop(0usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(1usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(2usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(3usize, nworkers, total, jobs, next_idx, results_mu); }
+        }
+    } else {
+        scope {
+            spawn { workerLoop(0usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(1usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(2usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(3usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(4usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(5usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(6usize, nworkers, total, jobs, next_idx, results_mu); }
+            spawn { workerLoop(7usize, nworkers, total, jobs, next_idx, results_mu); }
+        }
     }
 
     // Extract outcomes in original job order
@@ -298,13 +436,11 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
     var skipped: usize = 0usize;
     var compile_errors: usize = 0usize;
 
-    let inc_flag = fmt.sprintf("-I%s", opts.runtime_dir);
-
     for fi in 0usize..test_files.len() {
         var tf = String.new();
         test_files.withRef(fi, func(s: in String) { tf = s.clone(); });
         let sibling = computeSiblingFile(tf);
-        let stem = path.fileStem(tf);
+        let stem = testFileLabel(tf);
 
         var mf = manifestEmpty();
         match manifestLoad(tf) {
@@ -350,6 +486,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
 
         // Check if any non-skipped tests match the filter before compiling C
         var matched_runnable: usize = 0usize;
+        var pending_skips = List.new!(String)();
         for ti in 0usize..sema.tests.len() {
             let te = sema.tests[ti];
             let tname = strClone(pool, te.name_id);
@@ -359,13 +496,16 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             }
             if te.skip_reason >= 0 {
                 let reason = strClone(pool, te.skip_reason);
-                io.printf("  SKIP %s (%s)\n", qname, reason);
-                skipped += 1usize;
+                pending_skips.push(fmt.sprintf("  SKIP %s (%s)\n", qname, reason));
             } else {
                 matched_runnable += 1usize;
             }
         }
         if matched_runnable == 0usize {
+            for sk in 0usize..pending_skips.len() {
+                pending_skips.withRef(sk, func(line: in String) { io.printf("%s", line); });
+                skipped += 1usize;
+            }
             continue;
         }
 
@@ -382,7 +522,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
 
         var c_tf_opt: Option!(fs.TempFile) = None;
         var c_file = String.new();
-        match fs.TempFile.create("/tmp/lumen_test_c_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_test_c_")) {
             Ok(tf_c) => {
                 var t = tf_c;
                 if !writeAllToFile(t.file, c_out.bytes()) {
@@ -402,7 +542,7 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
         }
         var bin_tf_opt: Option!(fs.TempFile) = None;
         var bin_path = String.new();
-        match fs.TempFile.create("/tmp/lumen_test_bin_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_test_bin_")) {
             Ok(tf_b) => {
                 var t = tf_b;
                 let _ = fs.close(t.file);
@@ -411,80 +551,31 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             }
             Err(_) => {
                 io.eprintf("error: failed to create temporary test executable path\n");
+                dispose(c_tf_opt);
                 compile_errors += 1usize;
                 continue;
             }
         }
 
-        var cc_bin = String.from(opts.cc);
-        if cc_bin.len() == 0usize && mf.cc.len() > 0usize {
-            cc_bin = String.from(mf.cc);
-        }
-        if cc_bin.len() == 0usize {
-            match os.getenv("CC") {
-                Some(env_cc) => {
-                    if env_cc.len() > 0usize { cc_bin = env_cc; }
-                    else { cc_bin = String.from("cc"); }
-                }
-                None => { cc_bin = String.from("cc"); }
-            }
-        }
-
-        var cc_cmd = process.Command.new(cc_bin);
-        cc_cmd.arg("-std=c11");
-        cc_cmd.arg("-fno-strict-aliasing");
-        if opts.release {
-            cc_cmd.arg("-O2");
-        } else {
-            cc_cmd.arg("-O0");
-            cc_cmd.arg("-g");
-        }
-        if opts.deterministic {
-            cc_cmd.arg("-DLUMEN_DETERMINISTIC");
-        }
-        cc_cmd.arg(inc_flag);
-        for k in 0usize..mf.cflags.len() {
-            mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-        }
-        for k in 0usize..opts.cflags.len() {
-            opts.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-        }
-        cc_cmd.arg("-x");
-        cc_cmd.arg("c");
-        cc_cmd.arg(c_file);
-        cc_cmd.arg("-o");
-        cc_cmd.arg(bin_path);
-        for k in 0usize..mf.libdirs.len() {
-            mf.libdirs.withRef(k, func(ld: in String) {
-                let fl = fmt.sprintf("-L%s", ld);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..opts.libdirs.len() {
-            opts.libdirs.withRef(k, func(ld: in String) {
-                let fl = fmt.sprintf("-L%s", ld);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..mf.libs.len() {
-            mf.libs.withRef(k, func(lb: in String) {
-                let fl = fmt.sprintf("-l%s", lb);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..opts.libs.len() {
-            opts.libs.withRef(k, func(lb: in String) {
-                let fl = fmt.sprintf("-l%s", lb);
-                cc_cmd.arg(fl);
-            });
-        }
-        cc_cmd.arg("-lpthread");
-        cc_cmd.arg("-lm");
-
+        let cc_opts = CcInvokeOpts {
+            cc_override: opts.cc.clone(),
+            runtime_dir: opts.runtime_dir.clone(),
+            c_file: c_file,
+            force_c_lang: true,
+            out_bin: bin_path.clone(),
+            release: opts.release,
+            deterministic: opts.deterministic,
+            cflags: cloneStrList(opts.cflags),
+            libdirs: cloneStrList(opts.libdirs),
+            libs: cloneStrList(opts.libs),
+        };
         var cc_rc = 1;
-        match cc_cmd.run() {
-            Ok(st) => { cc_rc = st.code; }
-            Err(_) => { cc_rc = 1; }
+        match invokeCCompiler(cc_opts, mf) {
+            Ok(rc) => { cc_rc = rc; }
+            Err(msg) => {
+                io.eprintf("error: %s\n", msg);
+                cc_rc = 1;
+            }
         }
         dispose(c_tf_opt);
         if cc_rc != 0 {
@@ -492,6 +583,10 @@ pub func runTestCommand(opts: in TestCliOpts) -> i32 {
             dispose(bin_tf_opt);
             compile_errors += 1usize;
             continue;
+        }
+        for sk in 0usize..pending_skips.len() {
+            pending_skips.withRef(sk, func(line: in String) { io.printf("%s", line); });
+            skipped += 1usize;
         }
 
         match bin_tf_opt {
@@ -611,7 +706,6 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
     var skipped: usize = 0usize;
     var compile_errors: usize = 0usize;
 
-    let inc_flag = fmt.sprintf("-I%s", opts.runtime_dir);
     let release = !opts.debug;
     let time_ms_s = fmt.u64Str(opts.benchtime_ms);
     let count_s = fmt.u64Str(cast!(u64)(opts.count));
@@ -620,7 +714,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
         var tf = String.new();
         test_files.withRef(fi, func(s: in String) { tf = s.clone(); });
         let sibling = computeSiblingFile(tf);
-        let stem = path.fileStem(tf);
+        let stem = testFileLabel(tf);
 
         var mf = manifestEmpty();
         match manifestLoad(tf) {
@@ -665,6 +759,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
         }
 
         var matched_runnable: usize = 0usize;
+        var pending_skips = List.new!(String)();
         for bi in 0usize..sema.benchmarks.len() {
             let be = sema.benchmarks[bi];
             let bname = strClone(pool, be.name_id);
@@ -675,14 +770,21 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             if be.skip_reason >= 0 {
                 let reason = strClone(pool, be.skip_reason);
                 if !is_go_fmt {
-                    io.printf("  SKIP %s (%s)\n", qname, reason);
+                    pending_skips.push(fmt.sprintf("  SKIP %s (%s)\n", qname, reason));
+                } else {
+                    pending_skips.push(String.new());
                 }
-                skipped += 1usize;
             } else {
                 matched_runnable += 1usize;
             }
         }
         if matched_runnable == 0usize {
+            for sk in 0usize..pending_skips.len() {
+                pending_skips.withRef(sk, func(line: in String) {
+                    if line.len() > 0usize { io.printf("%s", line); }
+                });
+                skipped += 1usize;
+            }
             continue;
         }
 
@@ -699,7 +801,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
 
         var c_tf_opt: Option!(fs.TempFile) = None;
         var c_file = String.new();
-        match fs.TempFile.create("/tmp/lumen_bench_c_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_bench_c_")) {
             Ok(tf_c) => {
                 var t = tf_c;
                 if !writeAllToFile(t.file, c_out.bytes()) {
@@ -719,7 +821,7 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
         }
         var bin_tf_opt: Option!(fs.TempFile) = None;
         var bin_path = String.new();
-        match fs.TempFile.create("/tmp/lumen_bench_bin_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_bench_bin_")) {
             Ok(tf_b) => {
                 var t = tf_b;
                 let _ = fs.close(t.file);
@@ -734,72 +836,25 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             }
         }
 
-        var cc_bin = String.from(opts.cc);
-        if cc_bin.len() == 0usize && mf.cc.len() > 0usize {
-            cc_bin = String.from(mf.cc);
-        }
-        if cc_bin.len() == 0usize {
-            match os.getenv("CC") {
-                Some(env_cc) => {
-                    if env_cc.len() > 0usize { cc_bin = env_cc; }
-                    else { cc_bin = String.from("cc"); }
-                }
-                None => { cc_bin = String.from("cc"); }
-            }
-        }
-
-        var cc_cmd = process.Command.new(cc_bin);
-        cc_cmd.arg("-std=c11");
-        cc_cmd.arg("-fno-strict-aliasing");
-        if release {
-            cc_cmd.arg("-O2");
-        } else {
-            cc_cmd.arg("-O0");
-            cc_cmd.arg("-g");
-        }
-        cc_cmd.arg(inc_flag);
-        for k in 0usize..mf.cflags.len() {
-            mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-        }
-        for k in 0usize..opts.cflags.len() {
-            opts.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-        }
-        cc_cmd.arg("-x");
-        cc_cmd.arg("c");
-        cc_cmd.arg(c_file);
-        cc_cmd.arg("-o");
-        cc_cmd.arg(bin_path);
-        for k in 0usize..mf.libdirs.len() {
-            mf.libdirs.withRef(k, func(ld: in String) {
-                let fl = fmt.sprintf("-L%s", ld);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..opts.libdirs.len() {
-            opts.libdirs.withRef(k, func(ld: in String) {
-                let fl = fmt.sprintf("-L%s", ld);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..mf.libs.len() {
-            mf.libs.withRef(k, func(lb: in String) {
-                let fl = fmt.sprintf("-l%s", lb);
-                cc_cmd.arg(fl);
-            });
-        }
-        for k in 0usize..opts.libs.len() {
-            opts.libs.withRef(k, func(lb: in String) {
-                let fl = fmt.sprintf("-l%s", lb);
-                cc_cmd.arg(fl);
-            });
-        }
-        cc_cmd.arg("-lpthread");
-        cc_cmd.arg("-lm");
-
+        let cc_opts = CcInvokeOpts {
+            cc_override: opts.cc.clone(),
+            runtime_dir: opts.runtime_dir.clone(),
+            c_file: c_file,
+            force_c_lang: true,
+            out_bin: bin_path.clone(),
+            release: release,
+            deterministic: false,
+            cflags: cloneStrList(opts.cflags),
+            libdirs: cloneStrList(opts.libdirs),
+            libs: cloneStrList(opts.libs),
+        };
         var cc_rc = 1;
-        match cc_cmd.run() {
-            Ok(st) => { cc_rc = st.code; }
-            Err(_) => { cc_rc = 1; }
+        match invokeCCompiler(cc_opts, mf) {
+            Ok(rc) => { cc_rc = rc; }
+            Err(msg) => {
+                io.eprintf("error: %s\n", msg);
+                cc_rc = 1;
+            }
         }
         dispose(c_tf_opt);
         if cc_rc != 0 {
@@ -807,6 +862,12 @@ pub func runBenchCommand(opts: in BenchCliOpts) -> i32 {
             dispose(bin_tf_opt);
             compile_errors += 1usize;
             continue;
+        }
+        for sk in 0usize..pending_skips.len() {
+            pending_skips.withRef(sk, func(line: in String) {
+                if line.len() > 0usize { io.printf("%s", line); }
+            });
+            skipped += 1usize;
         }
 
         // Execute benchmarks serially (1 worker) for clean timing without cross-core contention

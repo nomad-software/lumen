@@ -101,4 +101,24 @@ func testCorruptionAndOffsetErrors() {
     // Truncated extended match length (1 literal, valid offset 1, match nibble 15, missing extra byte)
     let trunc_match_ext: [4]u8 = [0x1Fu8, 0x41u8, 0x01u8, 0x00u8];
     assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_match_ext, 1024usize), "trunc match ext")), "trunc match ext");
+
+    // Truncated final match token (1 literal 'A', low nibble 5 expecting a match, then EOF)
+    let trunc_final_match: [2]u8 = [0x15u8, 0x41u8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(trunc_final_match, 1024usize), "trunc final match")), "trunc final match");
+
+    // Extended literal length 0xFF run exceeding remaining src length fails early inside loop
+    var lit_ff = List.withCap!(u8)(32usize);
+    lit_ff.push(0xF0u8);
+    for _ in 0usize..16usize { lit_ff.push(0xFFu8); }
+    lit_ff.push(0x00u8);
+    assert.isTrue(isUnexpectedEof(assert.isErr(decompress(lit_ff, 1024usize), "lit 0xFF overflow guard")), "lit 0xFF overflow guard");
+
+    // Extended match length 0xFF run exceeding maxOutputBytes fails early inside loop
+    var match_ff = List.withCap!(u8)(32usize);
+    match_ff.push(0x1Fu8); // 1 literal, 15+4 match
+    match_ff.push(0x41u8); // 'A'
+    match_ff.push(0x01u8); match_ff.push(0x00u8); // offset 1
+    for _ in 0usize..16usize { match_ff.push(0xFFu8); }
+    match_ff.push(0x00u8);
+    assert.isTrue(isOutputLimitExceeded(assert.isErr(decompress(match_ff, 500usize), "match 0xFF overflow guard")), "match 0xFF overflow guard");
 }

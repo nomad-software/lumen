@@ -1,6 +1,8 @@
 // Unit tests for std.math.big (BigInt construction, arithmetic, shifts, divRem, modPow, gcd, decimal parsing/formatting).
 
-import std.cmp.{Ordering, isLess, isEqual, isGreater};
+import std.algorithm.sort;
+import std.cmp.{Eq, Ord, Ordering, isLess, isEqual, isGreater};
+import std.mem.{Clone};
 import std.testing.assert;
 
 @test
@@ -222,4 +224,36 @@ func test_from_str_and_to_str_edge_cases() {
 
     let pos = assert.isSome(BigInt.fromStr("+00012345678901234567890123456789"), "+leading zeros");
     assert.eqStr(pos.toStr(), "12345678901234567890123456789", "canonical decimal string");
+}
+
+func genericEq!(T: Eq)(a: in T, b: in T) -> bool { return a.eq(b); }
+func genericCmp!(T: Ord)(a: in T, b: in T) -> Ordering { return a.cmp(b); }
+func genericClone!(T: Clone)(a: in T) -> T { return a.clone(); }
+
+@test
+func test_eq_ord_clone_conformances() {
+    let a = BigInt.fromI64(-100i64);
+    let b = BigInt.fromI64(-100i64);
+    let c = BigInt.fromI64(50i64);
+
+    assert.isTrue(genericEq!(BigInt)(a, b), "BigInt Eq true");
+    assert.isFalse(genericEq!(BigInt)(a, c), "BigInt Eq false");
+    assert.isTrue(genericCmp!(BigInt)(a, c).isLess(), "BigInt Ord less");
+    assert.isTrue(genericCmp!(BigInt)(c, a).isGreater(), "BigInt Ord greater");
+    assert.isTrue(genericCmp!(BigInt)(a, b).isEqual(), "BigInt Ord equal");
+
+    let dup = genericClone!(BigInt)(a);
+    assert.isTrue(genericEq!(BigInt)(a, dup), "BigInt Clone equals original");
+
+    // Verify BigInt works with generic Ord algorithms (sort.ascending)
+    var nums = List.new!(BigInt)();
+    nums.push(BigInt.fromI64(42i64));
+    nums.push(BigInt.fromI64(-999i64));
+    nums.push(BigInt.zero());
+    nums.push(BigInt.fromI64(7i64));
+    sort.ascending!(BigInt)(nums);
+    assert.eqStr(nums[0usize].toStr(), "-999", "sorted[0]");
+    assert.eqStr(nums[1usize].toStr(), "0", "sorted[1]");
+    assert.eqStr(nums[2usize].toStr(), "7", "sorted[2]");
+    assert.eqStr(nums[3usize].toStr(), "42", "sorted[3]");
 }

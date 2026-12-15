@@ -107,7 +107,7 @@ func testHashesMacsKdfs() {
 
     // RFC 6070 PBKDF2-HMAC-SHA256 ("password", "salt", 1, 32)
     var dk: [32]u8 = [0u8; 32];
-    pbkdf2.deriveSha256("password".bytes(), "salt".bytes(), 1u32, dk);
+    assert.isTrue(pbkdf2.deriveSha256("password".bytes(), "salt".bytes(), 1u32, dk), "pbkdf2 ok");
     assert.eqStr(hex.encode(dk),
         "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b", "pbkdf2 rfc6070");
 
@@ -232,7 +232,7 @@ func testMimeIpUrlHttpWsNetDb() {
     let qp = url.parseQuery(u.query).orPanic("query");
     assert.eqStr(qp[0usize].value, "hello world", "url decodeQuery");
     let res_u = url.resolve(u, "../c").orPanic("resolve");
-    assert.eqStr(res_u.path, "/a/../c", "url resolve");
+    assert.eqStr(res_u.path, "/c", "url resolve");
 
     // HTTP router + ResponseRecorder + chunked decoding
     var router = http.Router.new();

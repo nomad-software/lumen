@@ -79,6 +79,26 @@ func testComparatorCombinators() {
     assert.isTrue(cmp.isGreater(thenBy!(Item)(a, c, byGroup, byRank)), "thenBy tie-break >");
     assert.isTrue(cmp.isLess(thenBy!(Item)(c, a, byGroup, byRank)), "thenBy tie-break <");
     assert.isTrue(cmp.isEqual(thenBy!(Item)(a, a, byGroup, byRank)), "thenBy equal");
+
+    // Verify thenBy short-circuits: secondary is NOT called when primary returns Less or Greater
+    var sec_calls: i64 = 0i64;
+    assert.isTrue(cmp.isLess(thenBy!(Item)(a, b, byGroup, func(x: in Item, y: in Item) -> Ordering {
+        sec_calls += 1i64;
+        return cmp.ofI64(x.rank, y.rank);
+    })), "thenBy short-circuit Less");
+    assert.eqI64(sec_calls, 0i64, "secondary not called on primary Less");
+
+    assert.isTrue(cmp.isGreater(thenBy!(Item)(b, a, byGroup, func(x: in Item, y: in Item) -> Ordering {
+        sec_calls += 1i64;
+        return cmp.ofI64(x.rank, y.rank);
+    })), "thenBy short-circuit Greater");
+    assert.eqI64(sec_calls, 0i64, "secondary not called on primary Greater");
+
+    assert.isTrue(cmp.isGreater(thenBy!(Item)(a, c, byGroup, func(x: in Item, y: in Item) -> Ordering {
+        sec_calls += 1i64;
+        return cmp.ofI64(x.rank, y.rank);
+    })), "thenBy invokes secondary on primary Equal");
+    assert.eqI64(sec_calls, 1i64, "secondary called once on primary Equal");
 }
 
 @test

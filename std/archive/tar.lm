@@ -1,6 +1,7 @@
 // USTAR / pax / GNU tar archive reader & writer with zip-slip & symlink traversal protection.
 
 import std.strings;
+import std.parse;
 
 // Errors returned while reading or writing TAR archives.
 pub enum Error {
@@ -49,6 +50,7 @@ func isSafePathBytes(bs: in [u8]) -> bool {
     if bs[0usize] == 47u8 || bs[0usize] == 92u8 { return false; }
     if bs.len() >= 2usize && bs[1usize] == 58u8 { return false; } // C:...
     var seg_start: usize = 0usize;
+    var seen_non_dot = false;
     for i in 0usize..bs.len() {
         let b = bs[i];
         if b == 0u8 || b == 92u8 { return false; }
@@ -57,12 +59,23 @@ func isSafePathBytes(bs: in [u8]) -> bool {
             if slen == 2usize && bs[seg_start] == 46u8 && bs[seg_start + 1usize] == 46u8 {
                 return false;
             }
+            if slen > 0usize && !(slen == 1usize && bs[seg_start] == 46u8) {
+                if !seen_non_dot && slen >= 2usize && bs[seg_start + 1usize] == 58u8 {
+                    return false;
+                }
+                seen_non_dot = true;
+            }
             seg_start = i + 1usize;
         }
     }
     let tail = bs.len() - seg_start;
     if tail == 2usize && bs[seg_start] == 46u8 && bs[seg_start + 1usize] == 46u8 {
         return false;
+    }
+    if tail > 0usize && !(tail == 1usize && bs[seg_start] == 46u8) {
+        if !seen_non_dot && tail >= 2usize && bs[seg_start + 1usize] == 58u8 {
+            return false;
+        }
     }
     return true;
 }
@@ -72,20 +85,50 @@ pub func isSafePath(path: in str) -> bool {
     return isSafePathBytes(path.bytes());
 }
 
+func isValidRelativeTargetBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    if bs[0usize] == 47u8 || bs[0usize] == 92u8 { return false; }
+    if bs.len() >= 2usize && bs[1usize] == 58u8 { return false; } // C:...
+    var seg_start: usize = 0usize;
+    var seen_non_dot = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 0u8 || b == 92u8 { return false; }
+        if b == 47u8 {
+            let slen = i - seg_start;
+            if slen > 0usize && !(slen == 1usize && bs[seg_start] == 46u8) {
+                if !seen_non_dot && slen >= 2usize && bs[seg_start + 1usize] == 58u8 {
+                    return false;
+                }
+                seen_non_dot = true;
+            }
+            seg_start = i + 1usize;
+        }
+    }
+    let tail = bs.len() - seg_start;
+    if tail > 0usize && !(tail == 1usize && bs[seg_start] == 46u8) {
+        if !seen_non_dot && tail >= 2usize && bs[seg_start + 1usize] == 58u8 {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Verifies that resolving `target` relative to `entry_path` never escapes the archive root.
 pub func isSafeLinkTarget(entry_path: in str, target: in str) -> bool {
     if !isSafePath(entry_path) { return false; }
-    if target.len() == 0usize { return false; }
-    if strings.startsWith(target, "/") || strings.startsWith(target, "\\") { return false; }
-    // Compute directory depth of entry_path
+    if !isValidRelativeTargetBytes(target.bytes()) { return false; }
+    // Compute directory depth of entry_path (ignoring trailing slashes and '.' segments)
     let eparts = strings.split(entry_path, "/");
-    var depth: isize = 0isize;
-    if eparts.len() > 1usize {
-        for i in 0usize..(eparts.len() - 1usize) {
-            if eparts[i].len() > 0usize && !(eparts[i].len() == 1usize && strings.startsWith(eparts[i], ".")) {
-                depth += 1isize;
-            }
+    var seg_count: usize = 0usize;
+    for i in 0usize..eparts.len() {
+        if eparts[i].len() > 0usize && !(eparts[i].len() == 1usize && strings.startsWith(eparts[i], ".")) {
+            seg_count += 1usize;
         }
+    }
+    var depth: isize = 0isize;
+    if seg_count > 1usize {
+        depth = cast!(isize)(seg_count - 1usize);
     }
     let tparts = strings.split(target, "/");
     for i in 0usize..tparts.len() {
@@ -113,23 +156,130 @@ func writeOctal(dst: inout [u8], val_in: u64) {
     }
 }
 
-func readOctal(bs: in [u8]) -> u64 {
+func readOctal(bs: in [u8]) -> Result!(u64, Error) {
     var acc: u64 = 0u64;
-    for i in 0usize..bs.len() {
+    var i: usize = 0usize;
+    while i < bs.len() && bs[i] == 32u8 { i += 1usize; }
+    var seen_digit = false;
+    var seen_trail_space = false;
+    while i < bs.len() {
         let b = bs[i];
+        i += 1usize;
         if b == 0u8 { break; }
-        if b == 32u8 { continue; }
+        if b == 32u8 {
+            if seen_digit { seen_trail_space = true; }
+            continue;
+        }
+        if seen_trail_space { return Err(Error.InvalidHeader); }
         if b >= 48u8 && b <= 55u8 {
+            if acc > 0x1FFFFFFFFFFFFFFFu64 { return Err(Error.InvalidHeader); }
             acc = (acc << 3u64) | cast!(u64)(b - 48u8);
+            seen_digit = true;
+        } else {
+            return Err(Error.InvalidHeader);
         }
     }
-    return acc;
+    return Ok(acc);
 }
 
-func readCString(bs: in [u8]) -> String {
+func readCString(bs: in [u8]) -> Result!(String, Error) {
     var end: usize = 0usize;
     while end < bs.len() && bs[end] != 0u8 { end += 1usize; }
-    return String.fromUtf8(bs[0usize..end]).orPanic("tar utf8");
+    match String.fromUtf8(bs[0usize..end]) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(Error.InvalidHeader); }
+    }
+}
+
+func readLongString(bs: in [u8]) -> Result!(String, Error) {
+    var end = bs.len();
+    while end > 0usize && bs[end - 1usize] == 0u8 { end -= 1usize; }
+    match String.fromUtf8(bs[0usize..end]) {
+        Ok(s) => { return Ok(s); }
+        Err(_) => { return Err(Error.InvalidHeader); }
+    }
+}
+
+func isUstarMagic(hdr: in [u8]) -> bool {
+    return hdr[257usize] == 117u8 &&
+           hdr[258usize] == 115u8 &&
+           hdr[259usize] == 116u8 &&
+           hdr[260usize] == 97u8 &&
+           hdr[261usize] == 114u8 &&
+           hdr[262usize] == 0u8;
+}
+
+func bytesEq(a: in [u8], b: in [u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+func parsePaxRecords(
+    bs: in [u8],
+    pax_path: inout Option!(String),
+    pax_linkpath: inout Option!(String),
+    pax_size: inout Option!(u64),
+) -> Result!(void, Error) {
+    var p: usize = 0usize;
+    while p < bs.len() {
+        var sp = p;
+        var rec_len_u64: u64 = 0u64;
+        var has_digit = false;
+        while sp < bs.len() && bs[sp] != 32u8 {
+            let b = bs[sp];
+            if b < 48u8 || b > 57u8 { return Err(Error.InvalidHeader); }
+            let d = cast!(u64)(b - 48u8);
+            if rec_len_u64 > 1844674407370955161u64 || (rec_len_u64 == 1844674407370955161u64 && d > 5u64) {
+                return Err(Error.InvalidHeader);
+            }
+            rec_len_u64 = rec_len_u64 * 10u64 + d;
+            has_digit = true;
+            sp += 1usize;
+        }
+        if !has_digit || sp >= bs.len() || bs[sp] != 32u8 {
+            return Err(Error.InvalidHeader);
+        }
+        let rem = bs.len() - p;
+        if rec_len_u64 > cast!(u64)(rem) { return Err(Error.InvalidHeader); }
+        let rec_len = cast!(usize)(rec_len_u64);
+        let prefix_len = (sp - p) + 1usize;
+        if rec_len <= prefix_len + 1usize { return Err(Error.InvalidHeader); }
+        let rec_end = p + rec_len;
+        if bs[rec_end - 1usize] != 10u8 { return Err(Error.InvalidHeader); }
+
+        let body_start = sp + 1usize;
+        let body_end = rec_end - 1usize;
+        var eq_pos = body_start;
+        while eq_pos < body_end && bs[eq_pos] != 61u8 { eq_pos += 1usize; }
+        if eq_pos >= body_end { return Err(Error.InvalidHeader); }
+
+        if bytesEq(bs[body_start..eq_pos], "path".bytes()) {
+            match String.fromUtf8(bs[(eq_pos + 1usize)..body_end]) {
+                Ok(s) => { pax_path = Some(s); }
+                Err(_) => { return Err(Error.InvalidHeader); }
+            }
+        } else if bytesEq(bs[body_start..eq_pos], "linkpath".bytes()) {
+            match String.fromUtf8(bs[(eq_pos + 1usize)..body_end]) {
+                Ok(s) => { pax_linkpath = Some(s); }
+                Err(_) => { return Err(Error.InvalidHeader); }
+            }
+        } else if bytesEq(bs[body_start..eq_pos], "size".bytes()) {
+            match String.fromUtf8(bs[(eq_pos + 1usize)..body_end]) {
+                Ok(s) => {
+                    match parse.toU64(s) {
+                        Ok(sz) => { pax_size = Some(sz); }
+                        Err(_) => { return Err(Error.InvalidHeader); }
+                    }
+                }
+                Err(_) => { return Err(Error.InvalidHeader); }
+            }
+        }
+        p = rec_end;
+    }
+    return Ok(());
 }
 
 func copyBytes(dst: inout [u8], src: in [u8]) {
@@ -228,57 +378,107 @@ func isZeroBlock(bs: in [u8]) -> bool {
 }
 
 func readEntryAt(data: in [u8], pos: inout usize) -> Result!(Option!(Entry), Error) {
-    var long_name = String.new();
+    var long_name: Option!(String) = None;
+    var long_link: Option!(String) = None;
+    var pax_path: Option!(String) = None;
+    var pax_linkpath: Option!(String) = None;
+    var pax_size: Option!(u64) = None;
     while true {
-        if pos + 512usize > data.len() {
-            if pos == data.len() { return Ok(None); }
+        if data.len() - pos < 512usize {
+            if pos == data.len() {
+                if long_name.isSome() || long_link.isSome() || pax_path.isSome() || pax_linkpath.isSome() || pax_size.isSome() {
+                    return Err(Error.Truncated);
+                }
+                return Ok(None);
+            }
             return Err(Error.Truncated);
         }
         if isZeroBlock(data[pos..(pos + 512usize)]) {
             pos += 512usize;
+            if long_name.isSome() || long_link.isSome() || pax_path.isSome() || pax_linkpath.isSome() || pax_size.isSome() {
+                return Err(Error.Truncated);
+            }
             return Ok(None);
         }
-        let stored_sum = readOctal(data[(pos + 148usize)..(pos + 156usize)]);
+        let stored_sum = readOctal(data[(pos + 148usize)..(pos + 156usize)])?;
         let calc_sum = headerChecksum(data[pos..(pos + 512usize)]);
         if stored_sum != calc_sum { return Err(Error.ChecksumMismatch); }
 
-        var name = readCString(data[pos..(pos + 100usize)]);
-        let prefix = readCString(data[(pos + 345usize)..(pos + 500usize)]);
-        if prefix.len() > 0usize {
-            var full = String.from(prefix);
-            full.push('/');
-            full.pushStr(name);
-            name = full;
+        var name = readCString(data[pos..(pos + 100usize)])?;
+        if isUstarMagic(data[pos..(pos + 512usize)]) {
+            let prefix = readCString(data[(pos + 345usize)..(pos + 500usize)])?;
+            if prefix.len() > 0usize {
+                var full = String.from(prefix);
+                full.push('/');
+                full.pushStr(name);
+                name = full;
+            }
         }
-        let mode = cast!(u32)(readOctal(data[(pos + 100usize)..(pos + 108usize)]));
-        let size = readOctal(data[(pos + 124usize)..(pos + 136usize)]);
-        let mtime = readOctal(data[(pos + 136usize)..(pos + 148usize)]);
+        let mode = cast!(u32)(readOctal(data[(pos + 100usize)..(pos + 108usize)])?);
+        var size = readOctal(data[(pos + 124usize)..(pos + 136usize)])?;
+        let mtime = readOctal(data[(pos + 136usize)..(pos + 148usize)])?;
         let typeflag = data[pos + 156usize];
-        let linkname = readCString(data[(pos + 157usize)..(pos + 257usize)]);
+        var linkname = readCString(data[(pos + 157usize)..(pos + 257usize)])?;
         pos += 512usize;
 
+        let is_meta = typeflag == 76u8 || typeflag == 75u8 || typeflag == 120u8;
+        if !is_meta {
+            match pax_size {
+                Some(psz) => { size = psz; pax_size = None; }
+                None => {}
+            }
+        }
+
+        let rem = data.len() - pos;
+        if size > cast!(u64)(rem) { return Err(Error.Truncated); }
         let sz = cast!(usize)(size);
-        let padded = ((sz + 511usize) / 512usize) * 512usize;
-        if pos + padded > data.len() { return Err(Error.Truncated); }
+        let pad_rem = sz % 512usize;
+        var pad_extra: usize = 0usize;
+        if pad_rem != 0usize { pad_extra = 512usize - pad_rem; }
+        if pad_extra > rem - sz { return Err(Error.Truncated); }
+        let padded = sz + pad_extra;
 
         // Handle GNU LongName ('L')
         if typeflag == 76u8 {
-            long_name = readCString(data[pos..(pos + sz)]);
+            long_name = Some(readLongString(data[pos..(pos + sz)])?);
+            pos += padded;
+            continue;
+        }
+        // Handle GNU LongLink ('K')
+        if typeflag == 75u8 {
+            long_link = Some(readLongString(data[pos..(pos + sz)])?);
             pos += padded;
             continue;
         }
         // Handle PAX extended header ('x')
         if typeflag == 120u8 {
+            parsePaxRecords(data[pos..(pos + sz)], pax_path, pax_linkpath, pax_size)?;
             pos += padded;
             continue;
         }
 
-        if long_name.len() > 0usize {
-            name = long_name;
-            long_name = String.new();
+        match long_name {
+            Some(ln) => { name = ln; long_name = None; }
+            None => {}
         }
+        match long_link {
+            Some(ll) => { linkname = ll; long_link = None; }
+            None => {}
+        }
+        match pax_path {
+            Some(pp) => { name = pp; pax_path = None; }
+            None => {}
+        }
+        match pax_linkpath {
+            Some(pl) => { linkname = pl; pax_linkpath = None; }
+            None => {}
+        }
+
         if !isSafePath(name) { return Err(Error.UnsafePath); }
-        if (typeflag == TYPE_SYMLINK || typeflag == TYPE_LINK) && !isSafeLinkTarget(name, linkname) {
+        if typeflag == TYPE_SYMLINK && !isSafeLinkTarget(name, linkname) {
+            return Err(Error.UnsafePath);
+        }
+        if typeflag == TYPE_LINK && !isSafePath(linkname) {
             return Err(Error.UnsafePath);
         }
 

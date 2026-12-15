@@ -122,6 +122,38 @@ func testMaybeUninitInitializedPaths() {
     let p6 = m6.asMutPtr();
     ptr.write!(i64)(p6, 200i64);
     assert.eqI64(m6.assumeInit(), 200i64, "asMutPtr mutate existing");
+
+    // uninit String -> asMutPtr -> drop without init must not crash or double-free
+    {
+        var uninit_str = MaybeUninit.uninit!(String)();
+        let _ = uninit_str.asMutPtr();
+    }
+
+    // uninit DropProbe -> asMutPtr -> drop without init must NOT run DropProbe.drop
+    var raw_drops: i32 = 0;
+    let p_raw_drops = unsafe(__addrOfMut!(i32)(raw_drops));
+    {
+        var uninit_probe = MaybeUninit.uninit!(DropProbe)();
+        let _ = uninit_probe.asMutPtr();
+    }
+    assert.eqI64(cast!(i64)(raw_drops), 0i64, "uninit MaybeUninit after asMutPtr does not run drop");
+
+    // uninit String -> asMutPtr -> write via ptr -> assumeInit
+    var m7 = MaybeUninit.uninit!(String)();
+    let p7 = m7.asMutPtr();
+    ptr.write!(String)(p7, String.from("via-ptr"));
+    let s7 = m7.assumeInit();
+    assert.eqStr(s7, "via-ptr", "asMutPtr init String via ptr.write");
+
+    // uninit DropProbe -> asMutPtr -> write via ptr -> assumeInit -> drops once
+    {
+        var m8 = MaybeUninit.uninit!(DropProbe)();
+        let p8 = m8.asMutPtr();
+        ptr.write!(DropProbe)(p8, DropProbe { drops: p_raw_drops });
+        let probe8 = m8.assumeInit();
+        let _ = probe8;
+    }
+    assert.eqI64(cast!(i64)(raw_drops), 1i64, "asMutPtr init DropProbe drops exactly once");
 }
 
 @test(shouldPanic)

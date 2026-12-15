@@ -26,13 +26,22 @@ func test_match_dns_pattern() {
     assert.isTrue(matchDnsPattern("*.Example.COM", "API.example.com"), "wildcard case-insensitive");
     assert.isTrue(matchDnsPattern("*.a.b.com", "x.a.b.com"), "wildcard on deeper domain");
 
-    // Wildcard rejections
+    // Wildcard rejections (including TLD wildcards, bare *, and non-ASCII UTF-8 safety)
     assert.isFalse(matchDnsPattern("*.example.com", "example.com"), "wildcard does not match apex");
     assert.isFalse(matchDnsPattern("*.example.com", ".example.com"), "wildcard does not match empty label");
     assert.isFalse(matchDnsPattern("*.example.com", "a.b.example.com"), "wildcard does not cross dots");
     assert.isFalse(matchDnsPattern("*.example.com", "api.notexample.com"), "suffix mismatch");
     assert.isFalse(matchDnsPattern("*.", "a."), "bare '*.' rejected");
+    assert.isFalse(matchDnsPattern("*", "example.com"), "bare '*' rejected");
+    assert.isFalse(matchDnsPattern("*", "*"), "bare '*' does not even match literal '*'");
+    assert.isFalse(matchDnsPattern("*.com", "example.com"), "TLD wildcard '*.com' rejected");
+    assert.isFalse(matchDnsPattern("*.com.", "example.com."), "TLD wildcard '*.com.' rejected");
+    assert.isFalse(matchDnsPattern("*..com", "a..com"), "empty label in wildcard rejected");
+    assert.isFalse(matchDnsPattern("*.*.example.com", "a.b.example.com"), "multiple wildcards rejected");
     assert.isFalse(matchDnsPattern("a.*.example.com", "a.b.example.com"), "non-leftmost wildcard rejected");
+    // UTF-8 multi-byte characters in host/pattern must not panic on byte slicing
+    assert.isFalse(matchDnsPattern("*.example.com", "café.other"), "UTF-8 host mismatch does not panic");
+    assert.isTrue(matchDnsPattern("*.example.com", "café.example.com"), "UTF-8 left label matches safely");
 
     // Empty inputs
     assert.isFalse(matchDnsPattern("", "example.com"), "empty pattern");
@@ -146,7 +155,159 @@ func test_x509_error_paths() {
     let bad_pem = pem.encode("CERTIFICATE", wrong_tag);
     assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parsePem(bad_pem), "pem with bad der"))), 1i64, "valid pem bad der -> InvalidDer");
 
+    // Wrong PEM block type (e.g. PRIVATE KEY) -> InvalidPem
+    let wrong_type_pem = pem.encode("PRIVATE KEY", cert.der);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parsePem(wrong_type_pem), "wrong pem type"))), 2i64, "wrong pem block type -> InvalidPem");
+
+    // Trailing DER garbage -> InvalidDer
+    var trailing = List.withCap!(u8)(cert.der.len() + 2usize);
+    for i in 0usize..cert.der.len() { trailing.push(cert.der[i]); }
+    trailing.push(0x00u8);
+    trailing.push(0x00u8);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(trailing), "trailing der garbage"))), 1i64, "trailing DER -> InvalidDer");
+
     // Touch all Error variants for coverage
     assert.eqI64(cast!(i64)(errTag(Error.UnsupportedAlgorithm)), 3i64, "UnsupportedAlgorithm variant");
     assert.eqI64(cast!(i64)(errTag(Error.InvalidSignature)), 4i64, "InvalidSignature variant");
+}
+
+func buildCustomCert(
+    seed: in [u8],
+    outer_oid: in [u8],
+    inner_oid: in [u8],
+    sig_unused_bits: u8,
+    pk_unused_bits: u8,
+    name_der: in [u8],
+    san_bytes: in [u8],
+    has_san: bool
+) -> List!(u8) {
+    let pk = ed25519.publicKeyFromSeed(seed);
+    var outer_alg_body = List.new!(u8)();
+    asn1.appendTlv(outer_alg_body, 0x06u8, outer_oid);
+    var outer_alg_der = List.new!(u8)();
+    asn1.appendTlv(outer_alg_der, 0x30u8, outer_alg_body);
+
+    var inner_alg_body = List.new!(u8)();
+    asn1.appendTlv(inner_alg_body, 0x06u8, inner_oid);
+    var inner_alg_der = List.new!(u8)();
+    asn1.appendTlv(inner_alg_der, 0x30u8, inner_alg_body);
+
+    var tbs_body = List.new!(u8)();
+    var ver_int = List.new!(u8)();
+    let v2: [1]u8 = [2u8];
+    asn1.appendTlv(ver_int, 0x02u8, v2);
+    asn1.appendTlv(tbs_body, 0xA0u8, ver_int);
+    let ser: [1]u8 = [1u8];
+    asn1.appendTlv(tbs_body, 0x02u8, ser);
+    for i in 0usize..inner_alg_der.len() { tbs_body.push(inner_alg_der[i]); }
+    for i in 0usize..name_der.len() { tbs_body.push(name_der[i]); }
+    var val_body = List.new!(u8)();
+    asn1.appendTlv(val_body, 0x17u8, "250101000000Z".bytes());
+    asn1.appendTlv(val_body, 0x17u8, "350101000000Z".bytes());
+    asn1.appendTlv(tbs_body, 0x30u8, val_body);
+    for i in 0usize..name_der.len() { tbs_body.push(name_der[i]); }
+
+    var spki_body = List.new!(u8)();
+    for i in 0usize..inner_alg_der.len() { spki_body.push(inner_alg_der[i]); }
+    var pk_bits = List.withCap!(u8)(33usize);
+    pk_bits.push(pk_unused_bits);
+    for i in 0usize..32usize { pk_bits.push(pk[i]); }
+    asn1.appendTlv(spki_body, 0x03u8, pk_bits);
+    asn1.appendTlv(tbs_body, 0x30u8, spki_body);
+
+    if has_san {
+        var gn_body = List.new!(u8)();
+        asn1.appendTlv(gn_body, 0x82u8, san_bytes);
+        var gn_seq = List.new!(u8)();
+        asn1.appendTlv(gn_seq, 0x30u8, gn_body);
+        var ext_body = List.new!(u8)();
+        let san_oid: [3]u8 = [0x55u8, 0x1Du8, 0x11u8];
+        asn1.appendTlv(ext_body, 0x06u8, san_oid);
+        asn1.appendTlv(ext_body, 0x04u8, gn_seq);
+        var ext_seq = List.new!(u8)();
+        asn1.appendTlv(ext_seq, 0x30u8, ext_body);
+        var exts = List.new!(u8)();
+        asn1.appendTlv(exts, 0x30u8, ext_seq);
+        asn1.appendTlv(tbs_body, 0xA3u8, exts);
+    }
+
+    var tbs_der = List.new!(u8)();
+    asn1.appendTlv(tbs_der, 0x30u8, tbs_body);
+    let sig = ed25519.sign(seed, tbs_der);
+
+    var cert_body = List.new!(u8)();
+    for i in 0usize..tbs_der.len() { cert_body.push(tbs_der[i]); }
+    for i in 0usize..outer_alg_der.len() { cert_body.push(outer_alg_der[i]); }
+    var sig_bits = List.withCap!(u8)(65usize);
+    sig_bits.push(sig_unused_bits);
+    for i in 0usize..64usize { sig_bits.push(sig[i]); }
+    asn1.appendTlv(cert_body, 0x03u8, sig_bits);
+
+    var cert_der = List.new!(u8)();
+    asn1.appendTlv(cert_der, 0x30u8, cert_body);
+    return cert_der;
+}
+
+@test
+func test_x509_hardening_oid_bitstring_utf8_and_multivalued_rdn() {
+    let seed: [32]u8 = [0x44u8; 32];
+    let pk = ed25519.publicKeyFromSeed(seed);
+    let ed_oid: [3]u8 = [0x2Bu8, 0x65u8, 0x70u8];
+    let other_oid: [3]u8 = [0x2Bu8, 0x65u8, 0x71u8]; // Ed448 OID
+    let good_name = buildNameDer("ok.example");
+    let empty_san: [0]u8 = [];
+
+    // 1. Mismatched outer vs inner signatureAlgorithm OID -> InvalidDer
+    let mismatch_der = buildCustomCert(seed, ed_oid, other_oid, 0u8, 0u8, good_name, empty_san, false);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(mismatch_der), "mismatched sig oid"))), 1i64, "oid mismatch -> InvalidDer");
+
+    // 2. Matching non-Ed25519 OID parses, but verifyEd25519 rejects it!
+    let non_ed_der = buildCustomCert(seed, other_oid, other_oid, 0u8, 0u8, good_name, empty_san, false);
+    let non_ed_cert = assert.isOk(Certificate.parseDer(non_ed_der), "non-Ed25519 cert parses");
+    assert.isFalse(verifyEd25519(non_ed_cert, pk), "verifyEd25519 rejects non-Ed25519 OID");
+
+    // 3. Non-zero BIT STRING unused bits in signatureValue or subjectPublicKey -> InvalidDer
+    let bad_sig_bits = buildCustomCert(seed, ed_oid, ed_oid, 3u8, 0u8, good_name, empty_san, false);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(bad_sig_bits), "nonzero sig unused bits"))), 1i64, "sig unused bits -> InvalidDer");
+    let bad_pk_bits = buildCustomCert(seed, ed_oid, ed_oid, 0u8, 1u8, good_name, empty_san, false);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(bad_pk_bits), "nonzero pk unused bits"))), 1i64, "pk unused bits -> InvalidDer");
+
+    // 4. Non-UTF-8 CN -> InvalidDer (no panic!)
+    var bad_cn_atv = List.new!(u8)();
+    let cn_oid: [3]u8 = [0x55u8, 0x04u8, 0x03u8];
+    let bad_utf8: [2]u8 = [0xFFu8, 0xFEu8];
+    asn1.appendTlv(bad_cn_atv, 0x06u8, cn_oid);
+    asn1.appendTlv(bad_cn_atv, 0x0Cu8, bad_utf8);
+    var bad_cn_seq = List.new!(u8)();
+    asn1.appendTlv(bad_cn_seq, 0x30u8, bad_cn_atv);
+    var bad_cn_rdn = List.new!(u8)();
+    asn1.appendTlv(bad_cn_rdn, 0x31u8, bad_cn_seq);
+    var bad_cn_name = List.new!(u8)();
+    asn1.appendTlv(bad_cn_name, 0x30u8, bad_cn_rdn);
+    let bad_cn_der = buildCustomCert(seed, ed_oid, ed_oid, 0u8, 0u8, bad_cn_name, empty_san, false);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(bad_cn_der), "non-utf8 cn"))), 1i64, "non-UTF-8 CN -> InvalidDer");
+
+    // 5. Non-UTF-8 SAN -> InvalidDer (no panic!)
+    let bad_san_der = buildCustomCert(seed, ed_oid, ed_oid, 0u8, 0u8, good_name, bad_utf8, true);
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(Certificate.parseDer(bad_san_der), "non-utf8 san"))), 1i64, "non-UTF-8 SAN -> InvalidDer");
+
+    // 6. Multi-valued RDN (SET containing O=Acme + CN=multi.example) extracts CN properly!
+    var org_atv = List.new!(u8)();
+    let org_oid: [3]u8 = [0x55u8, 0x04u8, 0x0Au8]; // 2.5.4.10 organizationName
+    asn1.appendTlv(org_atv, 0x06u8, org_oid);
+    asn1.appendTlv(org_atv, 0x0Cu8, "Acme".bytes());
+    var cn_atv = List.new!(u8)();
+    asn1.appendTlv(cn_atv, 0x06u8, cn_oid);
+    asn1.appendTlv(cn_atv, 0x0Cu8, "multi.example".bytes());
+    var rdn_set_body = List.new!(u8)();
+    asn1.appendTlv(rdn_set_body, 0x30u8, org_atv);
+    asn1.appendTlv(rdn_set_body, 0x30u8, cn_atv);
+    var rdn_set = List.new!(u8)();
+    asn1.appendTlv(rdn_set, 0x31u8, rdn_set_body);
+    var mv_name = List.new!(u8)();
+    asn1.appendTlv(mv_name, 0x30u8, rdn_set);
+    let mv_der = buildCustomCert(seed, ed_oid, ed_oid, 0u8, 0u8, mv_name, empty_san, false);
+    let mv_cert = assert.isOk(Certificate.parseDer(mv_der), "multi-valued RDN cert");
+    assert.eqStr(mv_cert.subject_cn, "multi.example", "extracted CN from multi-valued RDN");
+    assert.isTrue(verifyEd25519(mv_cert, pk), "multi-valued RDN cert verifies");
 }

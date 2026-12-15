@@ -113,6 +113,33 @@ func testRangeUsizeAndRangeI64() {
         if v > 0i64 { saw_pos = true; }
     }
     assert.isTrue(saw_neg && saw_pos, "rangeI64 full span covers both signs");
+
+    // Verify nextBool uses bit 63 (top bit) of nextU64
+    var r_bit1 = Rng.fromSeed(13579u64);
+    var r_bit2 = Rng.fromSeed(13579u64);
+    for _ in 0..32 {
+        let expected_top = (r_bit1.nextU64() >> 63u64) != 0u64;
+        assert.isTrue(r_bit2.nextBool() == expected_top, "nextBool matches bit 63 of nextU64");
+    }
+
+    // Full usize span [0, usize::MAX) must not overflow
+    let usize_max = ~0usize;
+    for _ in 0..50 {
+        let vu = rng.rangeUsize(0usize, usize_max);
+        assert.isTrue(vu < usize_max, "rangeUsize full span < usize::MAX");
+    }
+
+    // Large non-power-of-two span exercises rejection sampling cleanly (span = (2^63) + 1)
+    let big_span: usize = (1usize << 63usize) + 1usize;
+    var below_half: i64 = 0i64;
+    var above_half: i64 = 0i64;
+    for _ in 0..500 {
+        let v = rng.rangeUsize(0usize, big_span);
+        assert.isTrue(v < big_span, "rejection sampled value in range");
+        if v < (1usize << 62usize) { below_half += 1i64; }
+        else { above_half += 1i64; }
+    }
+    assert.isTrue(below_half > 150i64 && above_half > 150i64, "unbiased distribution for span 2^63 + 1");
 }
 
 @test

@@ -217,3 +217,54 @@ func testComplexUfcsChaining() {
     let total = s5.sumI64!(IntersperseIter!(i64, TakeIter!(i64, DedupIter!(i64, MapIter!(i64, i64, FilterIter!(i64, RangeIter))))))();
     assert.eqI64(total, 60i64, "UFCS pipeline sum");
 }
+
+struct FlakyIter {
+    step: i64,
+    first_none: bool,
+}
+
+func next(self: inout FlakyIter) -> Option!(i64) {
+    let s = self.step;
+    self.step += 1i64;
+    if self.first_none {
+        if s == 0i64 { return None; }
+        return Some(s * 10i64);
+    }
+    if s == 0i64 { return Some(1i64); }
+    if s == 1i64 { return None; }
+    return Some(99i64);
+}
+
+impl PullIter!(i64) for FlakyIter;
+
+func stopOnNegative(st: inout i64, x: own i64) -> Option!(i64) {
+    st += 1i64;
+    if x < 0i64 { return None; }
+    return Some(x * 2i64);
+}
+
+@test
+func testIntersperseAndScanAreFused() {
+    // IntersperseIter: None on first poll must stay fused and never emit a leading separator
+    var it1 = intersperse!(i64, FlakyIter)(FlakyIter { step: 0i64, first_none: true }, 999i64);
+    assert.isNone!(i64)(it1.next(), "intersperse first None");
+    assert.isNone!(i64)(it1.next(), "intersperse stays None after initial None");
+    assert.isNone!(i64)(it1.next(), "intersperse stays None on third poll");
+
+    // IntersperseIter: None after yielding stays fused
+    var it2 = intersperse!(i64, FlakyIter)(FlakyIter { step: 0i64, first_none: false }, 999i64);
+    assert.eqI64(assert.isSome!(i64)(it2.next(), "intersperse item 1"), 1i64, "item 1");
+    assert.isNone!(i64)(it2.next(), "intersperse ends on inner None");
+    assert.isNone!(i64)(it2.next(), "intersperse stays fused after None");
+
+    // ScanIter: stays fused after closure returns None early
+    var sc = scan!(i64, i64, i64, ListIntoIter!(i64))(
+        listOf([5i64, -1i64, 7i64, 8i64]).intoIter(),
+        0i64,
+        stopOnNegative
+    );
+    assert.eqI64(assert.isSome!(i64)(sc.next(), "scan item 1"), 10i64, "scan 5*2");
+    assert.isNone!(i64)(sc.next(), "scan stops on -1");
+    assert.isNone!(i64)(sc.next(), "scan stays fused after early None (would have seen 7)");
+    assert.isNone!(i64)(sc.next(), "scan stays fused on further polls (would have seen 8)");
+}

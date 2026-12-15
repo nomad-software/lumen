@@ -20,6 +20,7 @@ import token.{
     SUF_NONE, SUF_I8, SUF_I16, SUF_I32, SUF_I64, SUF_ISIZE,
     SUF_U8, SUF_U16, SUF_U32, SUF_U64, SUF_USIZE, SUF_F32, SUF_F64
 };
+import std.math;
 import std.parse;
 
 struct LexState {
@@ -135,6 +136,16 @@ func decodeEscape(st: inout LexState, bs: in [u8], sp: Span, pool: inout StrPool
         diagError(diags, pool, sp, "unknown escape sequence");
         return (false, 0u32);
     }
+    let b0 = bs[st.pos];
+    if b0 >= 128u8 {
+        // Consume full UTF-8 scalar so continuation bytes do not trigger a second error
+        let _ = advanceByte(st, bs);
+        while st.pos < bs.len() && (bs[st.pos] & 0xC0u8) == 0x80u8 {
+            let _ = advanceByte(st, bs);
+        }
+        diagError(diags, pool, sp, "unknown escape sequence");
+        return (false, 0u32);
+    }
     let c = advanceByte(st, bs);
     if c == 110u8 { return (true, 10u32); }  // \n
     if c == 114u8 { return (true, 13u32); }  // \r
@@ -145,6 +156,84 @@ func decodeEscape(st: inout LexState, bs: in [u8], sp: Span, pool: inout StrPool
     if c == 48u8  { return (true, 0u32); }   // \0
     diagError(diags, pool, sp, "unknown escape sequence");
     return (false, 0u32);
+}
+
+func lexStringLiteral(st: inout LexState, bs: in [u8], sp: Span, is_cstr: bool,
+                      pool: inout StrPool, diags: inout DiagList) -> Token {
+    let start = st.pos;
+    if is_cstr {
+        let _ = advanceByte(st, bs); // 'c'
+    }
+    let _ = advanceByte(st, bs); // '"'
+    var sbuf = String.new();
+    var closed = false;
+    while st.pos < bs.len() {
+        let ch = bs[st.pos];
+        if ch == 34u8 {
+            let _ = advanceByte(st, bs);
+            closed = true;
+            break;
+        }
+        if ch == 10u8 || ch == 13u8 { break; }
+        if ch == 92u8 {
+            let _ = advanceByte(st, bs);
+            let (ok, cp) = decodeEscape(st, bs, sp, pool, diags);
+            if ok {
+                if is_cstr && cp == 0u32 {
+                    diagError(diags, pool, sp, "C string literal cannot contain NUL byte");
+                } else {
+                    match char.fromU32(cp) {
+                        Some(cc) => { sbuf.push(cc); }
+                        None => {}
+                    }
+                }
+            }
+        } else {
+            let (ok, cp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
+            if ok {
+                if is_cstr && cp == 0u32 {
+                    diagError(diags, pool, sp, "C string literal cannot contain NUL byte");
+                } else {
+                    match char.fromU32(cp) {
+                        Some(cc) => { sbuf.push(cc); }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    if !closed {
+        if is_cstr {
+            diagError(diags, pool, sp, "unterminated C string literal");
+        } else {
+            diagError(diags, pool, sp, "unterminated string literal");
+        }
+        var err_tok = tokenZero(TOK_ERROR, sp);
+        err_tok.span.len = cast!(i32)(st.pos - start);
+        return err_tok;
+    }
+    var kind = TOK_STRING;
+    if is_cstr { kind = TOK_CSTRING; }
+    var tok = tokenZero(kind, sp);
+    tok.text_id = storeRawStr(pool, sbuf);
+    tok.span.len = cast!(i32)(st.pos - start);
+    return tok;
+}
+
+func lexIntSuffix(st: inout LexState, src: in str, bs: in [u8], sp: Span,
+                  pool: inout StrPool, diags: inout DiagList) -> i32 {
+    if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
+        let s0 = st.pos;
+        while st.pos < bs.len() && isIdentCont(bs[st.pos]) {
+            let _ = advanceByte(st, bs);
+        }
+        let suf = parseIntSuffix(src[s0..st.pos]);
+        if suf == SUF_NONE {
+            diagError(diags, pool, sp, "invalid integer literal suffix");
+        }
+        return suf;
+    }
+    return SUF_NONE;
 }
 
 func decodeUtf8Scalar(st: inout LexState, bs: in [u8], sp: Span, pool: inout StrPool, diags: inout DiagList) -> (bool, u32) {
@@ -277,47 +366,7 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
 
         // C string literal c"..."
         if c == 99u8 && peekByte(bs, st.pos, 1usize) == 34u8 {
-            let start = st.pos;
-            let _ = advanceByte(st, bs);
-            let _ = advanceByte(st, bs);
-            var sbuf = String.new();
-            var closed = false;
-            while st.pos < bs.len() {
-                let ch = bs[st.pos];
-                if ch == 34u8 {
-                    let _ = advanceByte(st, bs);
-                    closed = true;
-                    break;
-                }
-                if ch == 10u8 || ch == 13u8 { break; }
-                if ch == 92u8 {
-                    let _ = advanceByte(st, bs);
-                    let (ok, cp) = decodeEscape(st, bs, sp, pool, diags);
-                    if ok {
-                        match char.fromU32(cp) {
-                            Some(cc) => { sbuf.push(cc); }
-                            None => {}
-                        }
-                    }
-                } else {
-                    let (ok, cp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
-                    if ok {
-                        match char.fromU32(cp) {
-                            Some(cc) => { sbuf.push(cc); }
-                            None => {}
-                        }
-                    }
-                }
-            }
-            if !closed {
-                diagError(diags, pool, sp, "unterminated C string literal");
-                out.push(tokenZero(TOK_ERROR, sp));
-            } else {
-                var tok = tokenZero(TOK_CSTRING, sp);
-                tok.text_id = storeRawStr(pool, sbuf);
-                tok.span.len = cast!(i32)(st.pos - start);
-                out.push(tok);
-            }
+            out.push(lexStringLiteral(st, bs, sp, true, pool, diags));
             continue;
         }
 
@@ -361,16 +410,13 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                 }
                 if digits == 0usize {
                     diagError(diags, pool, sp, "hexadecimal literal requires at least one digit");
-                    out.push(tokenZero(TOK_ERROR, sp));
+                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                    var err_tok = tokenZero(TOK_ERROR, sp);
+                    err_tok.span.len = cast!(i32)(st.pos - start);
+                    out.push(err_tok);
                     continue;
                 }
-                var suf = SUF_NONE;
-                if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
-                    let s0 = st.pos;
-                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
-                    suf = parseIntSuffix(src[s0..st.pos]);
-                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid integer literal suffix"); }
-                }
+                let suf = lexIntSuffix(st, src, bs, sp, pool, diags);
                 var tok = tokenZero(TOK_INT, sp);
                 tok.int_val = val;
                 tok.int_overflow = ov;
@@ -385,6 +431,7 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                 var val: u64 = 0u64;
                 var ov = false;
                 var digits: usize = 0usize;
+                var bad_bin_digit = false;
                 while st.pos < bs.len() {
                     let ch = bs[st.pos];
                     if ch == 48u8 || ch == 49u8 {
@@ -395,22 +442,30 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                         let _ = advanceByte(st, bs);
                     } else if ch == 95u8 && digits > 0usize {
                         let _ = advanceByte(st, bs);
+                    } else if isDigit(ch) {
+                        bad_bin_digit = true;
+                        break;
                     } else {
                         break;
                     }
                 }
-                if digits == 0usize {
-                    diagError(diags, pool, sp, "binary literal requires at least one digit");
-                    out.push(tokenZero(TOK_ERROR, sp));
+                if bad_bin_digit {
+                    while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
+                    diagError(diags, pool, sp, "invalid digit in binary literal");
+                    var err_tok = tokenZero(TOK_ERROR, sp);
+                    err_tok.span.len = cast!(i32)(st.pos - start);
+                    out.push(err_tok);
                     continue;
                 }
-                var suf = SUF_NONE;
-                if st.pos < bs.len() && isIdentStart(bs[st.pos]) {
-                    let s0 = st.pos;
+                if digits == 0usize {
+                    diagError(diags, pool, sp, "binary literal requires at least one digit");
                     while st.pos < bs.len() && isIdentCont(bs[st.pos]) { let _ = advanceByte(st, bs); }
-                    suf = parseIntSuffix(src[s0..st.pos]);
-                    if suf == SUF_NONE { diagError(diags, pool, sp, "invalid integer literal suffix"); }
+                    var err_tok = tokenZero(TOK_ERROR, sp);
+                    err_tok.span.len = cast!(i32)(st.pos - start);
+                    out.push(err_tok);
+                    continue;
                 }
+                let suf = lexIntSuffix(st, src, bs, sp, pool, diags);
                 var tok = tokenZero(TOK_INT, sp);
                 tok.int_val = val;
                 tok.int_overflow = ov;
@@ -502,7 +557,14 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
             if is_float {
                 var tok = tokenZero(TOK_FLOAT, sp);
                 match parse.toF64(clean) {
-                    Ok(fv) => { tok.float_val = fv; }
+                    Ok(fv) => {
+                        if !math.isFinite(fv) || (suf == SUF_F32 && !math.isFinite(cast!(f64)(cast!(f32)(fv)))) {
+                            diagError(diags, pool, sp, "float literal out of range");
+                            tok.float_val = 0.0;
+                        } else {
+                            tok.float_val = fv;
+                        }
+                    }
                     Err(_) => {
                         diagError(diags, pool, sp, "invalid float literal");
                         tok.float_val = 0.0;
@@ -531,7 +593,9 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                     let _ = advanceByte(st, bs);
                 }
                 diagError(diags, pool, sp, "empty or unterminated char literal");
-                out.push(tokenZero(TOK_ERROR, sp));
+                var err_tok = tokenZero(TOK_ERROR, sp);
+                err_tok.span.len = cast!(i32)(st.pos - start);
+                out.push(err_tok);
                 continue;
             }
             var ok = false;
@@ -552,7 +616,9 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
                     let _ = advanceByte(st, bs);
                 }
                 if peekByte(bs, st.pos, 0usize) == 39u8 { let _ = advanceByte(st, bs); }
-                out.push(tokenZero(TOK_ERROR, sp));
+                var err_tok = tokenZero(TOK_ERROR, sp);
+                err_tok.span.len = cast!(i32)(st.pos - start);
+                out.push(err_tok);
                 continue;
             }
             let _ = advanceByte(st, bs);
@@ -567,47 +633,7 @@ func lexBytes(file_id: i32, src: in str, bs: in [u8], pool: inout StrPool, diags
 
         // String literal
         if c == 34u8 {
-            let start = st.pos;
-            let _ = advanceByte(st, bs);
-            var sbuf = String.new();
-            var closed = false;
-            while st.pos < bs.len() {
-                let ch = bs[st.pos];
-                if ch == 34u8 {
-                    let _ = advanceByte(st, bs);
-                    closed = true;
-                    break;
-                }
-                if ch == 10u8 || ch == 13u8 { break; }
-                if ch == 92u8 {
-                    let _ = advanceByte(st, bs);
-                    let (ok, cp) = decodeEscape(st, bs, sp, pool, diags);
-                    if ok {
-                        match char.fromU32(cp) {
-                            Some(cc) => { sbuf.push(cc); }
-                            None => {}
-                        }
-                    }
-                } else {
-                    // Copy raw UTF-8 scalar cleanly
-                    let (ok, cp) = decodeUtf8Scalar(st, bs, sp, pool, diags);
-                    if ok {
-                        match char.fromU32(cp) {
-                            Some(cc) => { sbuf.push(cc); }
-                            None => {}
-                        }
-                    }
-                }
-            }
-            if !closed {
-                diagError(diags, pool, sp, "unterminated string literal");
-                out.push(tokenZero(TOK_ERROR, sp));
-            } else {
-                var tok = tokenZero(TOK_STRING, sp);
-                tok.text_id = storeRawStr(pool, sbuf);
-                tok.span.len = cast!(i32)(st.pos - start);
-                out.push(tok);
-            }
+            out.push(lexStringLiteral(st, bs, sp, false, pool, diags));
             continue;
         }
 

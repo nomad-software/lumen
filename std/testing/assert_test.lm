@@ -81,6 +81,9 @@ func testEqualityOrderingAndApproxEq() {
     panics(func() { approxEq(1.0, 1.02, 0.01, "approxEq outside"); }, "approxEq outside panics");
     panics(func() { approxEq(math.nan(), 1.0, 0.1, "approxEq NaN a"); }, "approxEq NaN a panics");
     panics(func() { approxEq(1.0, math.nan(), 0.1, "approxEq NaN b"); }, "approxEq NaN b panics");
+    panics(func() { approxEq(1.0, 1.0, math.nan(), "approxEq NaN eps"); }, "approxEq NaN eps panics");
+    panics(func() { approxEq(1.0, 100.0, math.nan(), "approxEq NaN eps mismatch"); }, "approxEq NaN eps mismatch panics");
+    panics(func() { approxEq(1.0, 1.0, -0.01, "approxEq negative eps"); }, "approxEq negative eps panics");
 
     lt(1i64, 2i64, "lt");
     le(2i64, 2i64, "le eq");

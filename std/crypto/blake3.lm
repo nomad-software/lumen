@@ -99,14 +99,15 @@ func parentOutput(left: [8]u32, right: [8]u32) -> Output {
     return Output { input_cv: iv(), block_words: bw, counter: 0u64, block_len: 64u32, flags: PARENT };
 }
 
-// Streaming BLAKE3 Merkle-tree hash state supporting arbitrary-length input and XOF output.
+// Streaming BLAKE3 Merkle-tree hash state supporting arbitrary-length input and XOF output (freestanding, no heap allocation).
 pub struct Blake3 {
     cv: [8]u32,
     chunk_counter: u64,
     block: [64]u8,
     block_len: usize,
     blocks_compressed: u8,
-    cv_stack: List!([8]u32),
+    cv_stack: [54][8]u32,
+    cv_stack_len: usize,
 }
 
 // Creates a new BLAKE3 hasher in standard hashing mode.
@@ -117,7 +118,8 @@ pub func Blake3.new() -> Blake3 {
         block: [0u8; 64],
         block_len: 0usize,
         blocks_compressed: 0u8,
-        cv_stack: List.new!([8]u32)(),
+        cv_stack: [[0u32; 8]; 54],
+        cv_stack_len: 0usize,
     };
 }
 
@@ -139,13 +141,16 @@ func pushChunkCv(self: inout Blake3, new_cv_in: [8]u32, total_chunks_in: u64) {
     var new_cv = new_cv_in;
     var total_chunks = total_chunks_in;
     while (total_chunks & 1u64) == 0u64 {
-        match self.cv_stack.pop() {
-            Some(left) => { new_cv = outputCv(parentOutput(left, new_cv)); }
-            None => { break; }
-        }
+        if self.cv_stack_len == 0usize { break; }
+        self.cv_stack_len -= 1usize;
+        let left = self.cv_stack[self.cv_stack_len];
+        new_cv = outputCv(parentOutput(left, new_cv));
         total_chunks = total_chunks >> 1u64;
     }
-    self.cv_stack.push(new_cv);
+    if self.cv_stack_len < 54usize {
+        self.cv_stack[self.cv_stack_len] = new_cv;
+        self.cv_stack_len += 1usize;
+    }
 }
 
 // Feeds `data` into the BLAKE3 hasher; may be called repeatedly with arbitrary chunk sizes.
@@ -181,7 +186,7 @@ pub func write(self: inout Blake3, data: in [u8]) {
 
 func rootOutput(self: in Blake3) -> Output {
     var out = chunkOutput(self);
-    var i = self.cv_stack.len();
+    var i = self.cv_stack_len;
     while i > 0usize {
         i -= 1usize;
         out = parentOutput(self.cv_stack[i], outputCv(out));

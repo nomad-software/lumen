@@ -64,11 +64,30 @@ pub func v4ToU32(self: V4) -> u32 {
            cast!(u32)(self.octets[3usize]);
 }
 
-// Returns `true` if `self` is a loopback address (`127.0.0.0/8` for IPv4 or `::1` for IPv6).
+func v6ToMappedV4(a: V6) -> Option!(V4) {
+    for i in 0usize..5usize {
+        if a.segments[i] != 0u16 { return None; }
+    }
+    if a.segments[5usize] != 0xFFFFu16 { return None; }
+    let s6 = a.segments[6usize];
+    let s7 = a.segments[7usize];
+    return Some(V4.new(
+        cast!(u8)(s6 >> 8u16),
+        cast!(u8)(s6 & 0xFFu16),
+        cast!(u8)(s7 >> 8u16),
+        cast!(u8)(s7 & 0xFFu16)
+    ));
+}
+
+// Returns `true` if `self` is a loopback address (`127.0.0.0/8` for IPv4, `::1` for IPv6, or an IPv4-mapped loopback such as `::ffff:127.0.0.1`).
 pub func isLoopback(self: Addr) -> bool {
     match self {
         Addr.V4(a) => { return a.octets[0usize] == 127u8; }
         Addr.V6(a) => {
+            match v6ToMappedV4(a) {
+                Some(v4) => { return Addr.V4(v4).isLoopback(); }
+                None => {}
+            }
             for i in 0usize..7usize { if a.segments[i] != 0u16 { return false; } }
             return a.segments[7usize] == 1u16;
         }
@@ -76,7 +95,7 @@ pub func isLoopback(self: Addr) -> bool {
 }
 
 // Returns `true` if `self` is a private/unique-local address
-// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` for IPv4, or `fc00::/7` for IPv6).
+// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` for IPv4, `fc00::/7` for IPv6, or an IPv4-mapped private address).
 pub func isPrivate(self: Addr) -> bool {
     match self {
         Addr.V4(a) => {
@@ -86,6 +105,10 @@ pub func isPrivate(self: Addr) -> bool {
             return false;
         }
         Addr.V6(a) => {
+            match v6ToMappedV4(a) {
+                Some(v4) => { return Addr.V4(v4).isPrivate(); }
+                None => {}
+            }
             return (a.segments[0usize] & 0xFE00u16) == 0xFC00u16; // fc00::/7
         }
     }
@@ -97,6 +120,7 @@ func parseV4Bytes(bs: in [u8]) -> Result!(V4, Error) {
     var pos: usize = 0usize;
     while part < 4usize {
         if pos >= bs.len() { return Err(Error.InvalidAddr); }
+        let start = pos;
         var val: u32 = 0u32;
         var digits: usize = 0usize;
         while pos < bs.len() && bs[pos] >= 48u8 && bs[pos] <= 57u8 {
@@ -106,6 +130,7 @@ func parseV4Bytes(bs: in [u8]) -> Result!(V4, Error) {
             pos += 1usize;
         }
         if digits == 0usize { return Err(Error.InvalidAddr); }
+        if digits > 1usize && bs[start] == 48u8 { return Err(Error.InvalidAddr); }
         octs[part] = cast!(u8)(val);
         part += 1usize;
         if part < 4usize {
@@ -149,7 +174,30 @@ func parseV6Bytes(bs: in [u8]) -> Result!(V6, Error) {
 
     while pos < bs.len() {
         let start = pos;
-        while pos < bs.len() && bs[pos] != 58u8 { pos += 1usize; }
+        var has_dot = false;
+        while pos < bs.len() && bs[pos] != 58u8 {
+            if bs[pos] == 46u8 { has_dot = true; }
+            pos += 1usize;
+        }
+        if has_dot {
+            // Embedded IPv4 suffix must be the final component of the IPv6 address.
+            if pos != bs.len() { return Err(Error.InvalidAddr); }
+            let v4 = parseV4Bytes(bs[start..pos])?;
+            let hi = (cast!(u16)(v4.octets[0usize]) << 8u16) | cast!(u16)(v4.octets[1usize]);
+            let lo = (cast!(u16)(v4.octets[2usize]) << 8u16) | cast!(u16)(v4.octets[3usize]);
+            if !seen_dc {
+                if left_n + 2usize > 8usize { return Err(Error.InvalidAddr); }
+                left[left_n] = hi;
+                left[left_n + 1usize] = lo;
+                left_n += 2usize;
+            } else {
+                if right_n + 2usize > 8usize { return Err(Error.InvalidAddr); }
+                right[right_n] = hi;
+                right[right_n + 1usize] = lo;
+                right_n += 2usize;
+            }
+            break;
+        }
         var seg: u16 = 0u16;
         match parseHex16(bs[start..pos]) {
             Some(v) => { seg = v; }
@@ -207,6 +255,7 @@ pub func Addr.parse(s: in str) -> Result!(Addr, Error) {
 
 func parseU16Dec(bs: in [u8]) -> Result!(u16, Error) {
     if bs.len() == 0usize || bs.len() > 5usize { return Err(Error.InvalidPort); }
+    if bs.len() > 1usize && bs[0usize] == 48u8 { return Err(Error.InvalidPort); }
     var acc: u32 = 0u32;
     for i in 0usize..bs.len() {
         if bs[i] < 48u8 || bs[i] > 57u8 { return Err(Error.InvalidPort); }

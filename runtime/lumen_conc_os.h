@@ -17,10 +17,21 @@ static inline void lm_mutex_init(lm_mutex_base *m) {
     pthread_mutex_t *p = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
     pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
-    pthread_mutex_init(p, &attr);
+    if (pthread_mutexattr_init(&attr) != 0) {
+        free(p);
+        lm_trap_at("pthread_mutexattr_init failed", __FILE__, __LINE__);
+    }
+    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0) {
+        pthread_mutexattr_destroy(&attr);
+        free(p);
+        lm_trap_at("pthread_mutexattr_settype failed", __FILE__, __LINE__);
+    }
+    int rc = pthread_mutex_init(p, &attr);
     pthread_mutexattr_destroy(&attr);
+    if (rc != 0) {
+        free(p);
+        lm_trap_at("pthread_mutex_init failed", __FILE__, __LINE__);
+    }
     m->mu = p;
 }
 
@@ -44,13 +55,6 @@ static inline void lm_mutex_destroy(lm_mutex_base *m) {
 }
 
 /* Built-in Channel (unbounded synchronized MPMC queue) */
-typedef struct lm_chan_node {
-    struct lm_chan_node *next;
-    _Alignas(max_align_t) uint8_t data[];
-} lm_chan_node;
-
-typedef void (*lm_drop_fn)(void *);
-
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -65,8 +69,15 @@ typedef struct {
 static inline lm_chan_state *lm_chan_create(size_t elem_size, lm_drop_fn elem_drop) {
     lm_chan_state *ch = (lm_chan_state *)malloc(sizeof(lm_chan_state));
     if (!ch) lm_trap_at("out of memory", __FILE__, __LINE__);
-    pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->cv, NULL);
+    if (pthread_mutex_init(&ch->mu, NULL) != 0) {
+        free(ch);
+        lm_trap_at("pthread_mutex_init failed", __FILE__, __LINE__);
+    }
+    if (pthread_cond_init(&ch->cv, NULL) != 0) {
+        pthread_mutex_destroy(&ch->mu);
+        free(ch);
+        lm_trap_at("pthread_cond_init failed", __FILE__, __LINE__);
+    }
     ch->head = NULL;
     ch->tail = NULL;
     ch->elem_size = elem_size;
@@ -180,7 +191,9 @@ static inline void lm_scope_init(lm_scope *sc) {
 
 static inline void lm_scope_spawn(lm_scope *sc, void *(*fn)(void *), void *arg) {
     if (sc->count == sc->cap) {
+        if (sc->cap > SIZE_MAX / 2) lm_trap_at("scope capacity overflow", __FILE__, __LINE__);
         size_t ncap = sc->cap ? sc->cap * 2 : 4;
+        if (ncap > SIZE_MAX / sizeof(pthread_t)) lm_trap_at("scope capacity overflow", __FILE__, __LINE__);
         pthread_t *nt = (pthread_t *)realloc(sc->threads, ncap * sizeof(pthread_t));
         if (!nt) lm_trap_at("out of memory", __FILE__, __LINE__);
         sc->threads = nt;

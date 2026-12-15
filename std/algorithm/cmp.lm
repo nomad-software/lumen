@@ -1,6 +1,7 @@
 // Comparison helpers, lexicographical slice comparisons, and Levenshtein edit distance.
 
 import std.cmp.{Eq, Ord, Ordering, isLess, isGreater, isEqual};
+import std.mem;
 import std.utf8;
 
 // Returns the smaller of `a` and `b` according to `Ord`.
@@ -99,9 +100,7 @@ pub func editDistance(a: in str, b: in str) -> usize {
             if sub < best { best = sub; }
             curr[j + 1usize] = best;
         }
-        for j in 0usize..(n + 1usize) {
-            prev[j] = curr[j];
-        }
+        mem.swap!(List!(usize))(prev, curr);
     }
     return prev[n];
 }

@@ -117,9 +117,17 @@ func testFormattingFunctions() {
     assert.eqStr(dt.formatPattern("%Y/%m/%d %H:%M:%S %% %Q"), "2026/03/05 07:08:09 % %Q", "formatPattern all specs");
     assert.eqStr(dt.formatPattern("trailing%"), "trailing%", "formatPattern trailing %");
 
-    // Negative year padding
+    // Negative year, 5-digit year, and i32::MIN year padding
     let bce = DateTime { year: -44, month: 3u8, day: 15u8, hour: 0u8, minute: 0u8, second: 0u8 };
     assert.eqStr(bce.formatIsoDate(), "-0044-03-15", "negative year ISO date");
+    let big_y = DateTime { year: 12345, month: 1u8, day: 2u8, hour: 0u8, minute: 0u8, second: 0u8 };
+    assert.eqStr(big_y.formatIsoDate(), "12345-01-02", "5-digit year ISO date");
+    let min_y = DateTime { year: -2147483647 - 1, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8 };
+    assert.eqStr(min_y.formatIsoDate(), "-2147483648-01-01", "i32::MIN year ISO date");
+
+    // Non-ASCII UTF-8 preserved in formatPattern (including after unknown % specifier)
+    assert.eqStr(dt.formatPattern("%Y年%m月%d日 — %H:%M"), "2026年03月05日 — 07:08", "UTF-8 pattern");
+    assert.eqStr(dt.formatPattern("%日%Y"), "%日2026", "unknown UTF-8 spec preserved");
 }
 
 @test
@@ -140,9 +148,13 @@ func testParseRfc3339ValidAndInvalid() {
     let p4 = assert.isOk(DateTime.parseRfc3339("2025-12-31T22:15:00-04:00"), "negative offset");
     assertDt(p4, 2026, 1u8, 1u8, 2u8, 15u8, 0u8, "p4 UTC adjusted");
 
-    // Leap second (60)
-    let p5 = assert.isOk(DateTime.parseRfc3339("2016-12-31T23:59:60Z"), "leap second");
+    // Leap second (60) with Z and with timezone offset
+    let p5 = assert.isOk(DateTime.parseRfc3339("2016-12-31T23:59:60Z"), "leap second Z");
     assertDt(p5, 2016, 12u8, 31u8, 23u8, 59u8, 60u8, "p5");
+    let p6 = assert.isOk(DateTime.parseRfc3339("2016-12-31T18:59:60-05:00"), "leap second -05:00");
+    assertDt(p6, 2016, 12u8, 31u8, 23u8, 59u8, 60u8, "p6 leap second preserved across offset");
+    let p7 = assert.isOk(DateTime.parseRfc3339("2016-12-31T23:59:60+00:00"), "leap second +00:00");
+    assertDt(p7, 2016, 12u8, 31u8, 23u8, 59u8, 60u8, "p7 leap second +00:00");
 
     // Invalid inputs
     let _ = assert.isErr(DateTime.parseRfc3339(""), "empty");
@@ -162,4 +174,20 @@ func testParseRfc3339ValidAndInvalid() {
     let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00Zextra"), "trailing chars");
     let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00+25:00"), "offset hour > 23");
     let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00-00:60"), "offset minute > 59");
+
+    // Non-ASCII UTF-8 bytes must return Err instead of panicking on mid-UTF-8 slicing
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:éZ"), "non-ASCII at seconds boundary");
+    let _ = assert.isErr(DateTime.parseRfc3339("éééé-01-01T00:00:00Z"), "non-ASCII in year");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00+é:00"), "non-ASCII in offset");
+
+    // Embedded +/- signs in fixed-width digit fields must be rejected
+    let _ = assert.isErr(DateTime.parseRfc3339("+026-01-01T00:00:00Z"), "plus sign in year");
+    let _ = assert.isErr(DateTime.parseRfc3339("-026-01-01T00:00:00Z"), "minus sign in year");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-+1-01T00:00:00Z"), "plus sign in month");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-+1T00:00:00Z"), "plus sign in day");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T+1:00:00Z"), "plus sign in hour");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:+1:00Z"), "plus sign in minute");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:+1Z"), "plus sign in second");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00++1:00"), "plus sign in offset hour");
+    let _ = assert.isErr(DateTime.parseRfc3339("2026-01-01T00:00:00+00:-5"), "minus sign in offset min");
 }

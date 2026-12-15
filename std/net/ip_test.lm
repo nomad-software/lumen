@@ -56,7 +56,7 @@ func test_parse_ipv4_valid_and_format_roundtrip() {
 
 @test
 func test_parse_ipv4_invalid() {
-    let bad: [12]str = [
+    let bad: [16]str = [
         "",
         "1.2.3",
         "1.2.3.4.5",
@@ -69,8 +69,12 @@ func test_parse_ipv4_invalid() {
         "1.2.3.a",
         " 1.2.3.4",
         "1.2.3.4 ",
+        "010.0.0.1",
+        "127.00.0.1",
+        "192.168.01.1",
+        "00.0.0.0",
     ];
-    for i in 0usize..12usize {
+    for i in 0usize..16usize {
         let e = assert.isErr(Addr.parse(bad[i]), "invalid IPv4 rejected");
         assert.isTrue(isInvalidAddr(e), "error is InvalidAddr");
     }
@@ -274,4 +278,33 @@ func test_socket_addr_struct_and_error_variants() {
         _ => {}
     }
     assert.isTrue(port_seen, "Error.InvalidPort variant");
+}
+
+@test
+func test_ipv4_mapped_ipv6_and_cidr_leading_zeros() {
+    // Parse IPv4-mapped IPv6
+    let mapped = assert.isOk(Addr.parse("::ffff:192.0.2.1"), "parse ::ffff:192.0.2.1");
+    assert.eqStr(mapped.format(), "0:0:0:0:0:ffff:c000:201", "mapped format");
+
+    let full_mapped = assert.isOk(Addr.parse("0:0:0:0:0:ffff:192.0.2.1"), "full mapped v6");
+    assert.eqStr(full_mapped.format(), "0:0:0:0:0:ffff:c000:201", "full mapped format");
+
+    // IPv4-mapped loopback & private classification
+    assert.isTrue(assert.isOk(Addr.parse("::ffff:127.0.0.1"), "mapped loopback").isLoopback(), "::ffff:127.0.0.1 isLoopback");
+    assert.isFalse(assert.isOk(Addr.parse("::ffff:8.8.8.8"), "mapped public").isLoopback(), "::ffff:8.8.8.8 not loopback");
+
+    assert.isTrue(assert.isOk(Addr.parse("::ffff:10.0.0.1"), "mapped 10/8").isPrivate(), "::ffff:10.0.0.1 isPrivate");
+    assert.isTrue(assert.isOk(Addr.parse("::ffff:172.16.5.1"), "mapped 172.16/12").isPrivate(), "::ffff:172.16.5.1 isPrivate");
+    assert.isTrue(assert.isOk(Addr.parse("::ffff:192.168.1.1"), "mapped 192.168/16").isPrivate(), "::ffff:192.168.1.1 isPrivate");
+    assert.isFalse(assert.isOk(Addr.parse("::ffff:8.8.8.8"), "mapped public").isPrivate(), "::ffff:8.8.8.8 not private");
+
+    // Invalid IPv4-mapped IPv6
+    assert.isTrue(isInvalidAddr(assert.isErr(Addr.parse("::ffff:010.0.0.1"), "leading zero in mapped v4")), "leading zero rejected");
+    assert.isTrue(isInvalidAddr(assert.isErr(Addr.parse("::ffff:192.0.2.1:1"), "trailing segment after v4")), "trailing after v4 rejected");
+    assert.isTrue(isInvalidAddr(assert.isErr(Addr.parse("1:2:3:4:5:6:7:1.2.3.4"), "too many segments with v4")), "too many segments rejected");
+
+    // CIDR prefix leading zeros rejected
+    assert.isTrue(isInvalidPrefix(assert.isErr(Net.parse("10.0.0.0/08"), "leading zero prefix /08")), "/08 rejected");
+    assert.isTrue(isInvalidPrefix(assert.isErr(Net.parse("10.0.0.0/00"), "leading zero prefix /00")), "/00 rejected");
+    assert.isTrue(isInvalidPrefix(assert.isErr(Net.parse("::/064"), "v6 leading zero /064")), "/064 rejected");
 }

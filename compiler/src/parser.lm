@@ -47,14 +47,14 @@ struct ParseState {
 func curTok(toks: in List!(Token), ps: in ParseState) -> Token {
     if ps.pos < toks.len() { return toks[ps.pos]; }
     if toks.len() == 0usize { return tokenZero(TOK_EOF, spanZero()); }
-    return toks[toks.len() - 1usize];
+    return tokenZero(TOK_EOF, toks[toks.len() - 1usize].span);
 }
 
 func peekTok(toks: in List!(Token), ps: in ParseState, off: usize) -> Token {
     let idx = ps.pos + off;
     if idx < toks.len() { return toks[idx]; }
     if toks.len() == 0usize { return tokenZero(TOK_EOF, spanZero()); }
-    return toks[toks.len() - 1usize];
+    return tokenZero(TOK_EOF, toks[toks.len() - 1usize].span);
 }
 
 func atTok(toks: in List!(Token), ps: in ParseState, k: i32) -> bool {
@@ -63,7 +63,7 @@ func atTok(toks: in List!(Token), ps: in ParseState, k: i32) -> bool {
 
 func bumpTok(toks: in List!(Token), ps: inout ParseState) -> Token {
     let t = curTok(toks, ps);
-    if ps.pos + 1usize < toks.len() {
+    if ps.pos < toks.len() {
         ps.pos += 1usize;
     }
     return t;
@@ -1135,7 +1135,7 @@ func parseAttr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     if eatTok(toks, ps, TOK_LPAREN) {
         while !atTok(toks, ps, TOK_RPAREN) && !atTok(toks, ps, TOK_EOF) {
             let asp = curTok(toks, ps).span;
-            var a = AttrArg { name_id: 0, has_val: false, val_kind: 0, val_str: 0, span: asp };
+            var a = AttrArg { name_id: 0, has_val: false, val_kind: 0, val_str: 0, val_int: 0u64, val_float: 0.0, val_char: 0u32, span: asp };
             if atTok(toks, ps, TOK_IDENT) {
                 let id = bumpTok(toks, ps);
                 a.name_id = id.text_id;
@@ -1143,6 +1143,7 @@ func parseAttr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
                     if isLitTok(curTok(toks, ps).kind) {
                         let v = bumpTok(toks, ps);
                         a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id;
+                        a.val_int = v.int_val; a.val_float = v.float_val; a.val_char = v.char_val;
                     } else {
                         diagError(diags, pool, curTok(toks, ps).span, "expected literal in attribute argument");
                     }
@@ -1150,6 +1151,7 @@ func parseAttr(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
             } else if isLitTok(curTok(toks, ps).kind) {
                 let v = bumpTok(toks, ps);
                 a.has_val = true; a.val_kind = v.kind; a.val_str = v.text_id;
+                a.val_int = v.int_val; a.val_float = v.float_val; a.val_char = v.char_val;
             } else {
                 diagError(diags, pool, asp, "expected attribute argument");
                 let _ = bumpTok(toks, ps);
@@ -1204,10 +1206,14 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
     while atTok(toks, ps, TOK_AT) {
         attrs.push(parseAttr(toks, ps, ast, pool, diags));
     }
-    let sp = curTok(toks, ps).span;
+    var sp = curTok(toks, ps).span;
+    if attrs.len() > 0usize {
+        sp = attrs[0usize].span;
+    }
     let is_pub = eatTok(toks, ps, TOK_KW_PUB);
 
     var layout_c = false;
+    var layout_bad = false;
     var has_layout_attr = false;
     var layout_sp = sp;
     let astart = cast!(i32)(ast.attrs.len());
@@ -1222,13 +1228,18 @@ func parseDecl(toks: in List!(Token), ps: inout ParseState, ast: inout AstStore,
                 if !arg0.has_val && strIs(pool, arg0.name_id, "C") {
                     layout_c = true;
                 } else {
+                    layout_bad = true;
                     diagError(diags, pool, a.span, "invalid @layout attribute; expected @layout(C)");
                 }
             } else {
+                layout_bad = true;
                 diagError(diags, pool, a.span, "invalid @layout attribute; expected @layout(C)");
             }
         }
         ast.attrs.push(a);
+    }
+    if layout_bad {
+        layout_c = false;
     }
     let arange = SliceRange { start: astart, count: acnt };
     if has_layout_attr && !atTok(toks, ps, TOK_KW_STRUCT) {

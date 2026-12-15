@@ -365,3 +365,56 @@ func testSortOwnedStringsAndLowCardinality() {
     ascending!(i64)(saw);
     assert.isTrue(isSorted!(i64)(saw), "sawtooth sorted");
 }
+
+struct CyclicOrd {
+    val: i64,
+}
+
+// Intentionally non-transitive / non-total Ord (rock-paper-scissors + always-less corner)
+func cmp(self: in CyclicOrd, other: in CyclicOrd) -> Ordering {
+    let diff = (self.val - other.val + 3i64) % 3i64;
+    if diff == 1i64 { return Ordering.Less; }
+    if diff == 2i64 { return Ordering.Greater; }
+    return Ordering.Equal;
+}
+
+impl Ord for CyclicOrd;
+
+struct AlwaysLess {
+    val: i64,
+}
+
+func cmp(self: in AlwaysLess, _other: in AlwaysLess) -> Ordering {
+    return Ordering.Less;
+}
+
+impl Ord for AlwaysLess;
+
+@test
+func testNonTotalOrdDoesNotUnderflowOrCrash() {
+    // Enough elements (> 16) to trigger pdqsort partitioning and non-leftmost smallSortOrd
+    var cyclic = List.withCap!(CyclicOrd)(40usize);
+    var sum_before: i64 = 0i64;
+    for i in 0usize..40usize {
+        let v = cast!(i64)(i % 3usize);
+        cyclic.push(CyclicOrd { val: v });
+        sum_before += v;
+    }
+    ascending!(CyclicOrd)(cyclic);
+    assert.eqUsize(cyclic.len(), 40usize, "cyclic len preserved");
+    var sum_after: i64 = 0i64;
+    for i in 0usize..cyclic.len() { sum_after += cyclic[i].val; }
+    assert.eqI64(sum_after, sum_before, "cyclic elements preserved");
+
+    // AlwaysLess Ord stresses insertion sort hole > lo guard
+    var al = List.withCap!(AlwaysLess)(32usize);
+    var al_sum: i64 = 0i64;
+    for i in 0usize..32usize {
+        al.push(AlwaysLess { val: cast!(i64)(i) });
+        al_sum += cast!(i64)(i);
+    }
+    ascending!(AlwaysLess)(al);
+    var al_sum_after: i64 = 0i64;
+    for i in 0usize..al.len() { al_sum_after += al[i].val; }
+    assert.eqI64(al_sum_after, al_sum, "AlwaysLess elements preserved without OOB");
+}

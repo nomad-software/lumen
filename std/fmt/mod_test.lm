@@ -88,6 +88,15 @@ func testFloatFormatting() {
     var buf: [64]u8 = [0u8; 64];
     let nf = assert.isOk!(usize, Error)(f64Into(-12.25, buf), "f64Into ok");
     assert.eqBytes(buf[0usize..nf], s2.bytes(), "f64Into matches f64Str");
+
+    var b0: [0]u8 = [];
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(f64Into(0.0, b0), "f64Into 0-len")), "f64Into 0-len BufferTooSmall");
+    var exact6: [6]u8 = [0u8; 6];
+    let n6 = assert.isOk!(usize, Error)(f64Into(-12.25, exact6), "f64Into exact 6 bytes");
+    assert.eqUsize(n6, 6usize, "f64Into exact len 6");
+    assert.eqBytes(exact6[0usize..n6], "-12.25".bytes(), "f64Into exact bytes");
+    var short5: [5]u8 = [0u8; 5];
+    assert.isTrue(isBufTooSmall(assert.isErr!(usize, Error)(f64Into(-12.25, short5), "f64Into 5 bytes too small")), "f64Into 5 bytes BufferTooSmall");
 }
 
 @test

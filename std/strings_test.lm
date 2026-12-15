@@ -344,3 +344,12 @@ func testStringBuilder() {
     sb.writeStr("reused");
     assert.eqStr(sb.toString(), "reused", "reuse after clear");
 }
+
+@test
+func testRepeatEmptyAndOverflow() {
+    assert.eqStr(repeat("", ~0usize), "", "repeat empty string huge n returns empty");
+    assert.eqStr(repeat("abc", 0usize), "", "repeat 0 times returns empty");
+    assert.panics(func() {
+        let _ = repeat("ab", (~0usize / 2usize) + 1usize);
+    }, "repeat overflows usize capacity");
+}

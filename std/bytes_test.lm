@@ -287,3 +287,16 @@ func testFastPathEdgeCasesAndNullSlices() {
     assert.eqUsize(assert.isSome!(usize)(findLast(bin, bin), "findLast exact self"), 0usize, "findLast exact self");
     assert.eqUsize(count(bin, n2), 2usize, "count 2-byte across embedded NUL");
 }
+
+@test
+func testRepeatEmptyAndOverflow() {
+    let empty: [0]u8 = [];
+    let r_empty = repeat(empty, ~0usize);
+    assert.eqUsize(r_empty.len(), 0usize, "repeat empty slice huge n returns empty");
+    let ab: [2]u8 = [1u8, 2u8];
+    let r_zero = repeat(ab, 0usize);
+    assert.eqUsize(r_zero.len(), 0usize, "repeat 0 times returns empty");
+    assert.panics(func() {
+        let _ = repeat(ab, (~0usize / 2usize) + 1usize);
+    }, "bytes.repeat overflows usize capacity");
+}

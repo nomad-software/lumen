@@ -288,10 +288,10 @@ pub func allocator(self: in FreeListAllocator) -> Allocator
 - Workloads that repeatedly allocate and drop containers of **uniform or very similar sizes** within a scoped subsystem, where you want to recycle freed blocks without hitting `malloc`/`free` on every cycle and without doing a full `Arena.reset()`.
 
 **Current implementation caveats (important):**
-- **Linear first-fit scan:** Allocation walks the free list linearly (`O(n)` in the number of cached free blocks) under a mutex and returns the first block with `block.size >= need`, falling back to `malloc(need)`.
-- **No splitting or coalescing:** If a large freed block (e.g., 4096 bytes) is reused for a small request (e.g., 32 bytes), the excess bytes are not split off, and when that block is later freed its tracked size becomes `32` bytes. Avoid mixing widely varying allocation sizes in the same `FreeListAllocator`.
-- **Alignment:** Does not enforce alignment stricter than `malloc` (wrap with `AlignedAllocator` if over-alignment is needed).
-- **`initial_cap` parameter:** Accepted by `FreeListAllocator.new(initial_cap)` for API compatibility, though the current runtime allocates blocks on demand via `malloc`.
+- **Linear first-fit scan:** Allocation walks the free list linearly (`O(n)` in the number of cached free blocks) under a mutex and returns the first block with `block.capacity >= need` that also satisfies the requested alignment, falling back to a fresh over-aligned heap allocation.
+- **No splitting or coalescing:** If a large freed block (e.g., 4096 bytes) is reused for a small request (e.g., 32 bytes), its full original capacity is preserved when returned to the free list (never shrunk), though excess bytes are not split off for concurrent smaller requests. Avoid mixing widely varying allocation sizes in the same `FreeListAllocator`.
+- **Alignment:** Honors arbitrary power-of-two alignments (including alignments stricter than `max_align_t`).
+- **`initial_cap` parameter:** Accepted by `FreeListAllocator.new(initial_cap)` for API compatibility, though the current runtime allocates blocks on demand.
 
 **Example:**
 ```lumen

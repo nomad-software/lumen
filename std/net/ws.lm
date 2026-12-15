@@ -21,7 +21,7 @@ pub enum Opcode {
     Pong,
 }
 
-// Errors returned when decoding a WebSocket frame from wire bytes.
+// Errors returned when decoding a WebSocket frame or building an upgrade handshake.
 pub enum Error {
     // Input buffer ended before the frame header, mask key, or payload completed.
     UnexpectedEof,
@@ -29,6 +29,8 @@ pub enum Error {
     InvalidOpcode,
     // The decoded 64-bit payload length exceeded the 64 MiB decoder limit.
     PayloadTooLarge,
+    // RFC 6455 protocol violation (non-zero RSV bits, fragmented/oversized control frame, 1-byte Close payload, non-minimal length encoding, or CRLF in upgrade headers/path).
+    ProtocolError,
 }
 
 // A single decoded or ready-to-encode WebSocket frame.
@@ -75,8 +77,29 @@ pub func acceptKey(client_key: in str) -> String {
     return base64.encodeStd(h);
 }
 
+func hasCrlfBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 { return true; }
+    }
+    return false;
+}
+
+func hasWhitespaceOrCtl(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] <= 32u8 || bs[i] == 127u8 { return true; }
+    }
+    return false;
+}
+
 // Builds an HTTP/1.1 WebSocket client upgrade request for `host` and `path` using `client_key`.
-pub func buildUpgradeRequest(host: in str, path: in str, client_key: in str) -> String {
+// Returns `Err(Error.ProtocolError)` if `host`, `path`, or `client_key` contains CR/LF (or whitespace/control chars in `path`).
+pub func buildUpgradeRequest(host: in str, path: in str, client_key: in str) -> Result!(String, Error) {
+    if host.len() == 0usize || path.len() == 0usize || client_key.len() == 0usize {
+        return Err(Error.ProtocolError);
+    }
+    if hasCrlfBytes(host.bytes()) || hasCrlfBytes(client_key.bytes()) || hasWhitespaceOrCtl(path.bytes()) {
+        return Err(Error.ProtocolError);
+    }
     var out = String.from("GET ");
     out.pushStr(path);
     out.pushStr(" HTTP/1.1\r\nHost: ");
@@ -84,7 +107,7 @@ pub func buildUpgradeRequest(host: in str, path: in str, client_key: in str) -> 
     out.pushStr("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
     out.pushStr(client_key);
     out.pushStr("\r\nSec-WebSocket-Version: 13\r\n\r\n");
-    return out;
+    return Ok(out);
 }
 
 // Builds an HTTP/1.1 `101 Switching Protocols` server upgrade response for `client_key`.
@@ -166,14 +189,18 @@ pub func encodeFrame(f: in Frame) -> List!(u8) {
 
 // Decodes a single WebSocket frame from the start of `src`, returning `(frame, bytes_consumed)`.
 // Unmasks the payload automatically if the wire MASK bit is set.
-// Returns `Err(Error.UnexpectedEof)` on truncated input, `Err(Error.InvalidOpcode)` on unknown
-// opcodes, or `Err(Error.PayloadTooLarge)` if a 64-bit length exceeds 64 MiB.
+// Enforces RFC 6455 framing rules: rejects non-zero RSV bits, fragmented or >125-byte control frames,
+// 1-byte Close payloads, and non-minimal payload length encodings.
 pub func decodeFrame(src: in [u8]) -> Result!((Frame, usize), Error) {
     if src.len() < 2usize { return Err(Error.UnexpectedEof); }
     let b0 = src[0usize];
     let b1 = src[1usize];
+    if (b0 & 0x70u8) != 0u8 { return Err(Error.ProtocolError); }
     let fin = (b0 & 0x80u8) != 0u8;
-    let op = byteToOpcode(b0 & 0x0Fu8)?;
+    let raw_op = b0 & 0x0Fu8;
+    let op = byteToOpcode(raw_op)?;
+    let is_control = (raw_op & 0x08u8) != 0u8;
+    if is_control && !fin { return Err(Error.ProtocolError); }
     let masked = (b1 & 0x80u8) != 0u8;
     let len7 = cast!(usize)(b1 & 0x7Fu8);
     var pos: usize = 2usize;
@@ -181,6 +208,7 @@ pub func decodeFrame(src: in [u8]) -> Result!((Frame, usize), Error) {
     if len7 == 126usize {
         if pos + 2usize > src.len() { return Err(Error.UnexpectedEof); }
         plen = (cast!(usize)(src[pos]) << 8usize) | cast!(usize)(src[pos + 1usize]);
+        if plen < 126usize { return Err(Error.ProtocolError); }
         pos += 2usize;
     } else if len7 == 127usize {
         if pos + 8usize > src.len() { return Err(Error.UnexpectedEof); }
@@ -188,10 +216,14 @@ pub func decodeFrame(src: in [u8]) -> Result!((Frame, usize), Error) {
         for i in 0usize..8usize {
             p64 = (p64 << 8u64) | cast!(u64)(src[pos + i]);
         }
+        if (p64 & 0x8000000000000000u64) != 0u64 { return Err(Error.ProtocolError); }
+        if p64 < 65536u64 { return Err(Error.ProtocolError); }
         if p64 > 67108864u64 { return Err(Error.PayloadTooLarge); }
         plen = cast!(usize)(p64);
         pos += 8usize;
     }
+    if is_control && plen > 125usize { return Err(Error.ProtocolError); }
+    if raw_op == 0x8u8 && plen == 1usize { return Err(Error.ProtocolError); }
     var mkey: [4]u8 = [0u8; 4];
     if masked {
         if pos + 4usize > src.len() { return Err(Error.UnexpectedEof); }

@@ -121,4 +121,50 @@ func testStartPipesTryWaitKillAndWait() {
     let st2 = assert.isOk(ch2.wait(), "wait killed sleeper");
     assert.isFalse(st2.success(), "killed child did not succeed");
     assert.eqI64(cast!(i64)(st2.signal), 9i64, "killed by SIGKILL (9)");
+
+    // Repeated wait / tryWait / kill on already-reaped child must not reap or kill recycled PID
+    let st2_again = assert.isOk(ch2.wait(), "second wait returns cached status");
+    assert.eqI64(cast!(i64)(st2_again.signal), 9i64, "cached signal 9");
+    let tw_again = assert.isSome(assert.isOk(ch2.tryWait(), "tryWait after wait"), "cached tryWait Some");
+    assert.eqI64(cast!(i64)(tw_again.signal), 9i64, "cached tryWait signal 9");
+    let _ = assert.isErr(ch2.kill(), "kill on already-reaped child returns Err");
+}
+
+@test
+func testOutputLargeStderrNoDeadlockAndInteriorNulRejected() {
+    // Child writes >128KB to stderr BEFORE writing to stdout (would deadlock without concurrent poll!)
+    // Also set stdinPipe() and cat stdin to confirm output() closes stdin_fd immediately!
+    var cmd = Command.new("/bin/sh");
+    cmd.arg("-c");
+    cmd.arg("dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'E' >&2; cat; printf 'DONE'");
+    cmd.stdinPipe();
+    let out = assert.isOk(cmd.output(), "large stderr + stdinPipe output completes without deadlock");
+    assert.isTrue(out.status.success(), "large stderr command succeeded");
+    assert.eqUsize(out.stderr.len(), 131072usize, "captured full 128KB stderr");
+    assert.eqBytes(out.stdout[0usize..out.stdout.len()], "DONE".bytes(), "captured stdout after stdin EOF");
+
+    // Reject interior NUL bytes in program, arg, env key, env val, and cwd
+    let c_prog = Command.new("sh\0bad");
+    let _ = assert.isErr(c_prog.start(), "NUL in program rejected");
+
+    var c_arg = Command.new("true");
+    c_arg.arg("a\0b");
+    let _ = assert.isErr(c_arg.start(), "NUL in arg rejected");
+
+    var c_envk = Command.new("true");
+    c_envk.env("K\0EY", "val");
+    let _ = assert.isErr(c_envk.start(), "NUL in env key rejected");
+
+    var c_envv = Command.new("true");
+    c_envv.env("KEY", "v\0al");
+    let _ = assert.isErr(c_envv.start(), "NUL in env val rejected");
+
+    // envClear clears prior bad env
+    c_envv.envClear();
+    let st_cleared = assert.isOk(c_envv.run(), "envClear clears prior bad env NUL");
+    assert.isTrue(st_cleared.success(), "cleared env command ran");
+
+    var c_cwd = Command.new("true");
+    c_cwd.cwd("/tmp\0bad");
+    let _ = assert.isErr(c_cwd.start(), "NUL in cwd rejected");
 }

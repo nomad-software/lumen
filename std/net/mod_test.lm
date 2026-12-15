@@ -125,3 +125,55 @@ func testHttpGetAndHttpRequestLoopback() {
     assert.contains(resp_str, "200 OK", "httpGet received 200 OK");
     assert.endsWith(resp_str, "\r\n\r\nok", "httpGet received body");
 }
+
+@test
+func testHttpRequestHardening() {
+    // Reject https:// plaintext downgrade
+    let e_https = assert.isErr!(List!(u8), String)(httpGet("https://127.0.0.1/secret"), "https rejected");
+    assert.contains(e_https, "https", "https error msg");
+
+    // Reject invalid ports (0, >65535, non-numeric)
+    let _ = assert.isErr!(List!(u8), String)(httpGet("http://127.0.0.1:0/"), "port 0 rejected");
+    let _ = assert.isErr!(List!(u8), String)(httpGet("http://127.0.0.1:65536/"), "port 65536 rejected");
+    let _ = assert.isErr!(List!(u8), String)(httpGet("http://127.0.0.1:70000/"), "port 70000 rejected");
+
+    // Reject CRLF injection in method
+    let _ = assert.isErr!(List!(u8), String)(httpRequest("GET\r\nEvil: 1", "http://127.0.0.1:80/", "".bytes()), "CRLF in method rejected");
+
+    // stripIpv6Brackets helper
+    assert.eqStr(stripIpv6Brackets("[::1]"), "::1", "brackets stripped");
+    assert.eqStr(stripIpv6Brackets("127.0.0.1"), "127.0.0.1", "v4 unchanged");
+
+    // Verify POST sends Content-Length and Host: 127.0.0.1:<port> over loopback
+    let listener = TcpListener.bind("127.0.0.1", 0u16).orPanic("bind post");
+    let port = listener.localPort();
+    let url_str = fmt.sprintf("http://127.0.0.1:%u/submit", cast!(u64)(port));
+    var req_seen = String.new();
+
+    scope {
+        spawn {
+            var conn = listener.accept().orPanic("accept post");
+            conn.setTimeoutMs(3000u64).orPanic("timeout");
+            var buf: [1024]u8 = [0u8; 1024];
+            var total = List.new!(u8)();
+            while total.len() < 1024usize {
+                let n = conn.read(buf).orPanic("read post");
+                if n == 0usize { break; }
+                for i in 0usize..n { total.push(buf[i]); }
+                let cur = String.fromUtf8(total).orPanic("utf8");
+                if strings.contains(cur, "hello-body") { break; }
+            }
+            req_seen = String.fromUtf8(total).orPanic("req utf8");
+            conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".bytes()).orPanic("write resp");
+            conn.close();
+        }
+        spawn {
+            let _ = httpRequest("POST", url_str, "hello-body".bytes()).orPanic("httpRequest POST");
+        }
+    }
+
+    let expected_host = fmt.sprintf("Host: 127.0.0.1:%u\r\n", cast!(u64)(port));
+    assert.contains(req_seen, expected_host, "Host header includes non-default port");
+    assert.contains(req_seen, "Content-Length: 10\r\n", "Content-Length sent for non-empty body");
+    assert.endsWith(req_seen, "\r\n\r\nhello-body", "POST body delivered");
+}

@@ -35,8 +35,9 @@ func sliceEqStr(bs: in [u8], s: in [u8]) -> bool {
 }
 
 func parseHexU32(bs: in [u8]) -> Option!(u32) {
-    if bs.len() == 0usize || bs.len() > 6usize { return None; }
+    if bs.len() == 0usize { return None; }
     var acc: u32 = 0u32;
+    var overflow = false;
     for i in 0usize..bs.len() {
         let b = bs[i];
         var d: u32 = 0u32;
@@ -44,19 +45,33 @@ func parseHexU32(bs: in [u8]) -> Option!(u32) {
         else if b >= 65u8 && b <= 70u8 { d = cast!(u32)(b - 65u8 + 10u8); }
         else if b >= 97u8 && b <= 102u8 { d = cast!(u32)(b - 97u8 + 10u8); }
         else { return None; }
-        acc = acc * 16u32 + d;
+        if acc > 0x10FFFFu32 {
+            overflow = true;
+        } else {
+            acc = acc * 16u32 + d;
+            if acc > 0x10FFFFu32 { overflow = true; }
+        }
     }
+    if overflow { return None; }
     return Some(acc);
 }
 
 func parseDecU32(bs: in [u8]) -> Option!(u32) {
-    if bs.len() == 0usize || bs.len() > 7usize { return None; }
+    if bs.len() == 0usize { return None; }
     var acc: u32 = 0u32;
+    var overflow = false;
     for i in 0usize..bs.len() {
         let b = bs[i];
         if b < 48u8 || b > 57u8 { return None; }
-        acc = acc * 10u32 + cast!(u32)(b - 48u8);
+        let d = cast!(u32)(b - 48u8);
+        if acc > 0x10FFFFu32 {
+            overflow = true;
+        } else {
+            acc = acc * 10u32 + d;
+            if acc > 0x10FFFFu32 { overflow = true; }
+        }
     }
+    if overflow { return None; }
     return Some(acc);
 }
 
@@ -97,13 +112,19 @@ func decodeEntity(ent: in [u8], out: inout List!(u8)) -> bool {
     return false;
 }
 
+func isEntityChar(b: u8) -> bool {
+    return (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) ||
+           (b >= 97u8 && b <= 122u8) || b == 35u8;
+}
+
 func unescapeBytes(bs: in [u8]) -> String {
     var out = List.withCap!(u8)(bs.len());
     var i: usize = 0usize;
     while i < bs.len() {
         if bs[i] == 38u8 { // '&'
             var semi = i + 1usize;
-            while semi < bs.len() && semi < i + 12usize && bs[semi] != 59u8 {
+            let limit = i + 64usize;
+            while semi < bs.len() && semi < limit && bs[semi] != 59u8 && isEntityChar(bs[semi]) {
                 semi += 1usize;
             }
             if semi < bs.len() && bs[semi] == 59u8 {

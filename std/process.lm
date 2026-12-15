@@ -9,6 +9,7 @@ extern "C" {
     func lm_rt_proc_kill(pid: i64, sig: i32) -> i32;
     func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
     func lm_rt_fd_close(fd: i32) -> i32;
+    func lm_rt_poll_two_fds(fd1: i32, fd2: i32) -> i32;
     func lm_rt_errno() -> i32;
     func lm_rt_strerror(err: i32, out: inout String);
 }
@@ -54,6 +55,7 @@ pub struct Child {
     // Readable pipe file descriptor connected to child stderr, or `-1` if not piped.
     pub stderr_fd: i32,
     waited: bool,
+    last_status: ExitStatus,
 }
 
 func drop(self: inout Child) {
@@ -68,33 +70,56 @@ pub func pid(self: in Child) -> i64 {
 }
 
 // Blocks until the child process exits and returns its `ExitStatus`.
+// If the child was already reaped, returns the cached `ExitStatus` without calling `waitpid` again.
 pub func wait(self: inout Child) -> Result!(ExitStatus, String) {
+    if self.waited {
+        return Ok(self.last_status);
+    }
     var code = 0;
     var sig = 0;
     if unsafe(lm_rt_proc_wait(self.child_pid, code, sig)) != 0 {
         return Err(lastErrStr());
     }
+    let st = ExitStatus { code: code, signal: sig };
     self.waited = true;
-    return Ok(ExitStatus { code: code, signal: sig });
+    self.last_status = st;
+    return Ok(st);
 }
 
 // Polls whether the child has exited without blocking (`Ok(None)` if still running).
+// If the child was already reaped, returns `Ok(Some(status))` without calling `waitpid` again.
 pub func tryWait(self: inout Child) -> Result!(Option!(ExitStatus), String) {
+    if self.waited {
+        return Ok(Some(self.last_status));
+    }
     var code = 0;
     var sig = 0;
     let rc = unsafe(lm_rt_proc_try_wait(self.child_pid, code, sig));
     if rc < 0 { return Err(lastErrStr()); }
     if rc == 0 { return Ok(None); }
+    let st = ExitStatus { code: code, signal: sig };
     self.waited = true;
-    return Ok(Some(ExitStatus { code: code, signal: sig }));
+    self.last_status = st;
+    return Ok(Some(st));
 }
 
 // Forces termination of the child process by sending `SIGKILL` (signal 9).
+// Returns an error if the child has already been waited/reaped (avoiding signaling a recycled PID).
 pub func kill(self: inout Child) -> Result!(void, String) {
+    if self.waited {
+        return Err(String.from("process already exited"));
+    }
     if unsafe(lm_rt_proc_kill(self.child_pid, 9)) != 0 {
         return Err(lastErrStr());
     }
     return Ok(());
+}
+
+func hasNulBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 0u8 { return true; }
+    }
+    return false;
 }
 
 // Builder for configuring and spawning an external subprocess.
@@ -106,10 +131,14 @@ pub struct Command {
     pipe_in: bool,
     pipe_out: bool,
     pipe_err: bool,
+    invalid_arg_nul: bool,
+    invalid_env_nul: bool,
+    invalid_cwd_nul: bool,
 }
 
 // Creates a new `Command` configured to execute `program`.
 pub func Command.new(program: in str) -> Command {
+    let bad = hasNulBytes(program.bytes());
     var a = String.from(program);
     a.push('\0');
     return Command {
@@ -120,11 +149,15 @@ pub func Command.new(program: in str) -> Command {
         pipe_in: false,
         pipe_out: false,
         pipe_err: false,
+        invalid_arg_nul: bad,
+        invalid_env_nul: false,
+        invalid_cwd_nul: false,
     };
 }
 
 // Appends a single command-line argument `a` to the command.
 pub func arg(self: inout Command, a: in str) {
+    if hasNulBytes(a.bytes()) { self.invalid_arg_nul = true; }
     self.args_nul.pushStr(a);
     self.args_nul.push('\0');
 }
@@ -132,6 +165,7 @@ pub func arg(self: inout Command, a: in str) {
 // Appends each string in `xs` as a command-line argument.
 pub func args(self: inout Command, xs: in [String]) {
     for i in 0usize..xs.len() {
+        if hasNulBytes(xs[i].bytes()) { self.invalid_arg_nul = true; }
         self.args_nul.pushStr(xs[i]);
         self.args_nul.push('\0');
     }
@@ -139,6 +173,9 @@ pub func args(self: inout Command, xs: in [String]) {
 
 // Sets environment variable `key` to `val` for the spawned child process.
 pub func env(self: inout Command, key: in str, val: in str) {
+    if hasNulBytes(key.bytes()) || hasNulBytes(val.bytes()) {
+        self.invalid_env_nul = true;
+    }
     self.env_nul.pushStr(key);
     self.env_nul.push('\0');
     self.env_nul.pushStr(val);
@@ -149,10 +186,12 @@ pub func env(self: inout Command, key: in str, val: in str) {
 pub func envClear(self: inout Command) {
     self.clear_env = true;
     self.env_nul.clear();
+    self.invalid_env_nul = false;
 }
 
 // Sets the working directory for the spawned child process.
 pub func cwd(self: inout Command, dir: in str) {
+    self.invalid_cwd_nul = hasNulBytes(dir.bytes());
     self.cwd_str = String.from(dir);
 }
 
@@ -167,6 +206,9 @@ pub func stderrPipe(self: inout Command) { self.pipe_err = true; }
 
 // Spawns the configured command asynchronously and returns a `Child` handle.
 pub func start(self: in Command) -> Result!(Child, String) {
+    if self.invalid_arg_nul || self.invalid_env_nul || self.invalid_cwd_nul {
+        return Err(String.from("interior NUL byte in process argument, environment, or working directory"));
+    }
     var in_fd = -1;
     var out_fd = -1;
     var err_fd = -1;
@@ -182,6 +224,7 @@ pub func start(self: in Command) -> Result!(Child, String) {
         stdout_fd: out_fd,
         stderr_fd: err_fd,
         waited: false,
+        last_status: ExitStatus { code: 0, signal: 0 },
     });
 }
 
@@ -197,15 +240,21 @@ func readAllFd(fd: i32) -> List!(u8) {
     var buf: [4096]u8 = [0u8; 4096];
     while true {
         let n = unsafe(lm_rt_fd_read(fd, buf));
-        if n <= 0i64 { break; }
-        for i in 0usize..cast!(usize)(n) {
-            out.push(buf[i]);
+        if n > 0i64 {
+            for i in 0usize..cast!(usize)(n) {
+                out.push(buf[i]);
+            }
+        } else if n < 0i64 && unsafe(lm_rt_errno()) == 4 {
+            continue;
+        } else {
+            break;
         }
     }
     return out;
 }
 
-// Spawns the command with piped stdout/stderr, collects both streams to EOF, waits, and returns `ProcessOutput`.
+// Spawns the command with piped stdout/stderr, closes stdin if piped, drains both streams concurrently
+// to EOF (preventing pipe-buffer deadlocks), waits, and returns `ProcessOutput`.
 pub func output(self: inout Command) -> Result!(ProcessOutput, String) {
     let saved_out = self.pipe_out;
     let saved_err = self.pipe_err;
@@ -215,8 +264,43 @@ pub func output(self: inout Command) -> Result!(ProcessOutput, String) {
     self.pipe_out = saved_out;
     self.pipe_err = saved_err;
     var ch = ch_res?;
-    let out_bytes = readAllFd(ch.stdout_fd);
-    let err_bytes = readAllFd(ch.stderr_fd);
+    if ch.stdin_fd >= 0 {
+        let _ = unsafe(lm_rt_fd_close(ch.stdin_fd));
+        ch.stdin_fd = -1;
+    }
+    var out_bytes = List.new!(u8)();
+    var err_bytes = List.new!(u8)();
+    var out_fd = ch.stdout_fd;
+    var err_fd = ch.stderr_fd;
+    var buf: [4096]u8 = [0u8; 4096];
+    while out_fd >= 0 || err_fd >= 0 {
+        let mask = unsafe(lm_rt_poll_two_fds(out_fd, err_fd));
+        if mask <= 0 { break; }
+        if (mask & 1) != 0 && out_fd >= 0 {
+            let n = unsafe(lm_rt_fd_read(out_fd, buf));
+            if n > 0i64 {
+                for i in 0usize..cast!(usize)(n) { out_bytes.push(buf[i]); }
+            } else if n < 0i64 && unsafe(lm_rt_errno()) == 4 {
+                // Retry after EINTR
+            } else {
+                let _ = unsafe(lm_rt_fd_close(out_fd));
+                ch.stdout_fd = -1;
+                out_fd = -1;
+            }
+        }
+        if (mask & 2) != 0 && err_fd >= 0 {
+            let n = unsafe(lm_rt_fd_read(err_fd, buf));
+            if n > 0i64 {
+                for i in 0usize..cast!(usize)(n) { err_bytes.push(buf[i]); }
+            } else if n < 0i64 && unsafe(lm_rt_errno()) == 4 {
+                // Retry after EINTR
+            } else {
+                let _ = unsafe(lm_rt_fd_close(err_fd));
+                ch.stderr_fd = -1;
+                err_fd = -1;
+            }
+        }
+    }
     let st = ch.wait()?;
     return Ok(ProcessOutput { status: st, stdout: out_bytes, stderr: err_bytes });
 }

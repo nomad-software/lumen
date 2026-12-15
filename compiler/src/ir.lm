@@ -20,10 +20,11 @@ import types.{
     typeContainsGeneric, typeSubst, typeSubstRange, typeResolveDefault, typeMangle, mangleIdentId,
     TY_ERROR, TY_VOID, TY_NEVER, TY_BOOL, TY_CHAR, TY_I8, TY_F64, TY_STR, TY_CSTR, TY_RANGE,
     TY_ARRAY, TY_SLICE, TY_PTR, TY_TUPLE, TY_FUNC, TY_STRUCT, TY_ENUM, TY_IFACE,
-    BTY_STRING, BTY_LIST, BTY_ALLOCATOR, BTY_ARENA, BTY_RECEIVER,
+    BTY_STRING, BTY_LIST, BTY_ALLOC, BTY_RC, BTY_ALLOCATOR, BTY_ARENA, BTY_SENDER, BTY_RECEIVER,
+    BTY_FMT_STR_WRITER, BTY_FMT_BUF_WRITER, BTY_FMT_FILE_WRITER,
     SYM_FUNC
 };
-import sema.{Sema, semaFindConformanceMethod, semaResolveIfaceMethod};
+import sema.{Sema, semaResolveIfaceMethod};
 import std.fmt;
 
 pub struct IrFunc {
@@ -74,6 +75,9 @@ pub struct IrProgram {
     pub bench_fns: List!(i32),
     pub next_closure_id: i32,
     pub next_spawn_id: i32,
+    visiting_types: List!(TypeId),
+    deferred_types: List!(TypeId),
+    pending_drop_types: List!(TypeId),
 }
 
 pub func irProgramNew() -> IrProgram {
@@ -89,6 +93,9 @@ pub func irProgramNew() -> IrProgram {
         bench_fns: List.new!(i32)(),
         next_closure_id: 0,
         next_spawn_id: 0,
+        visiting_types: List.new!(TypeId)(),
+        deferred_types: List.new!(TypeId)(),
+        pending_drop_types: List.new!(TypeId)(),
     };
 }
 
@@ -126,8 +133,15 @@ func irHasType(prog: in IrProgram, tc: in TypeCtx, tid: TypeId) -> bool {
     return false;
 }
 
-pub func irRegisterType(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
-                        ast: in AstStore, pool: inout StrPool, raw_tid: TypeId) {
+func irIsVisitingType(prog: in IrProgram, tc: in TypeCtx, tid: TypeId) -> bool {
+    for i in 0usize..prog.visiting_types.len() {
+        if typeEq(tc, prog.visiting_types[i], tid) { return true; }
+    }
+    return false;
+}
+
+func irRegisterTypeRec(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
+                       ast: in AstStore, pool: inout StrPool, raw_tid: TypeId) {
     if raw_tid < 0 { return; }
     let tid = typeResolveDefault(tc, raw_tid);
     if typeContainsGeneric(tc, tid) { return; }
@@ -135,49 +149,76 @@ pub func irRegisterType(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
     if t.kind == TY_ERROR || t.kind == TY_VOID || t.kind == TY_NEVER ||
        t.kind == TY_BOOL || t.kind == TY_CHAR ||
        (t.kind >= TY_I8 && t.kind <= TY_F64) ||
-       t.kind == TY_STR || t.kind == TY_CSTR || t.kind == TY_RANGE ||
+       t.kind == TY_STR || t.kind == TY_CSTR ||
        t.kind == TY_IFACE {
         return;
     }
-    if irHasType(prog, tc, tid) { return; }
+    if irHasType(prog, tc, tid) || irIsVisitingType(prog, tc, tid) { return; }
 
+    // Pointer-only / indirect types have no C by-value dependency on their inner types:
+    // emit them immediately (using forward typedefs) and defer inner types so by-value
+    // structs/enums always finish in strict topological order even for recursive types.
     if t.kind == TY_PTR {
-        irRegisterType(prog, s, tc, ast, pool, t.elem);
+        prog.deferred_types.push(t.elem);
         return;
     }
-    if t.kind == TY_SLICE || t.kind == TY_ARRAY {
-        irRegisterType(prog, s, tc, ast, pool, t.elem);
+    if t.kind == TY_SLICE {
+        prog.types.push(tid);
+        prog.deferred_types.push(t.elem);
+        return;
+    }
+    if t.kind == TY_FUNC {
+        prog.types.push(tid);
+        for i in 0..t.items.count {
+            prog.deferred_types.push(tc.ints[cast!(usize)(t.items.start + i)]);
+        }
+        prog.deferred_types.push(t.elem);
+        return;
+    }
+    if t.kind == TY_STRUCT {
+        let sym = tc.syms[cast!(usize)(t.sym)];
+        if sym.is_builtin {
+            let bid = sym.builtin_id;
+            if bid == BTY_STRING || bid == BTY_ALLOCATOR || bid == BTY_ARENA ||
+               bid == BTY_FMT_STR_WRITER || bid == BTY_FMT_BUF_WRITER || bid == BTY_FMT_FILE_WRITER {
+                return;
+            }
+            if bid == BTY_LIST || bid == BTY_ALLOC || bid == BTY_RC ||
+               bid == BTY_SENDER || bid == BTY_RECEIVER {
+                prog.types.push(tid);
+                for i in 0..t.items.count {
+                    prog.deferred_types.push(tc.ints[cast!(usize)(t.items.start + i)]);
+                }
+                if bid == BTY_LIST || bid == BTY_RECEIVER {
+                    var oa = List.new!(TypeId)();
+                    oa.push(tc.ints[cast!(usize)(t.items.start)]);
+                    let opt = tyEnum(tc, s.sym_option, oa);
+                    prog.deferred_types.push(opt);
+                }
+                if bid == BTY_LIST {
+                    let el0 = tc.ints[cast!(usize)(t.items.start)];
+                    let sl = tySlice(tc, el0);
+                    prog.deferred_types.push(sl);
+                }
+                return;
+            }
+        }
+    }
+
+    prog.visiting_types.push(tid);
+    if t.kind == TY_ARRAY || t.kind == TY_RANGE {
+        irRegisterTypeRec(prog, s, tc, ast, pool, t.elem);
     } else if t.kind == TY_TUPLE {
         for i in 0..t.items.count {
             let e = tc.ints[cast!(usize)(t.items.start + i)];
-            irRegisterType(prog, s, tc, ast, pool, e);
+            irRegisterTypeRec(prog, s, tc, ast, pool, e);
         }
-    } else if t.kind == TY_FUNC {
-        for i in 0..t.items.count {
-            let p = tc.ints[cast!(usize)(t.items.start + i)];
-            irRegisterType(prog, s, tc, ast, pool, p);
-        }
-        irRegisterType(prog, s, tc, ast, pool, t.elem);
     } else if t.kind == TY_STRUCT {
         let sym = tc.syms[cast!(usize)(t.sym)];
         if sym.is_builtin {
             for i in 0..t.items.count {
                 let ta = tc.ints[cast!(usize)(t.items.start + i)];
-                irRegisterType(prog, s, tc, ast, pool, ta);
-            }
-            if sym.builtin_id == BTY_LIST || sym.builtin_id == BTY_RECEIVER {
-                var oa = List.new!(TypeId)();
-                oa.push(tc.ints[cast!(usize)(t.items.start)]);
-                let opt = tyEnum(tc, s.sym_option, oa);
-                irRegisterType(prog, s, tc, ast, pool, opt);
-            }
-            if sym.builtin_id == BTY_LIST {
-                let el0 = tc.ints[cast!(usize)(t.items.start)];
-                let sl = tySlice(tc, el0);
-                irRegisterType(prog, s, tc, ast, pool, sl);
-            }
-            if sym.builtin_id == BTY_STRING || sym.builtin_id == BTY_ALLOCATOR || sym.builtin_id == BTY_ARENA {
-                return;
+                irRegisterTypeRec(prog, s, tc, ast, pool, ta);
             }
         } else {
             for i in 0..sym.fields.count {
@@ -185,7 +226,7 @@ pub func irRegisterType(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
                 if sym.type_params.count > 0 {
                     ft = typeSubstRange(tc, ft, sym.type_params, t.items);
                 }
-                irRegisterType(prog, s, tc, ast, pool, ft);
+                irRegisterTypeRec(prog, s, tc, ast, pool, ft);
             }
         }
     } else if t.kind == TY_ENUM {
@@ -197,22 +238,43 @@ pub func irRegisterType(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
                 if sym.type_params.count > 0 {
                     pt = typeSubstRange(tc, pt, sym.type_params, t.items);
                 }
-                irRegisterType(prog, s, tc, ast, pool, pt);
+                irRegisterTypeRec(prog, s, tc, ast, pool, pt);
             }
         }
     }
+    let _ = prog.visiting_types.pop();
 
     if !irHasType(prog, tc, tid) {
         prog.types.push(tid);
     }
 
-    // Register user drop_fn after tid is already in prog.types
     if (t.kind == TY_STRUCT || t.kind == TY_ENUM) && t.sym >= 0 {
         let sym = tc.syms[cast!(usize)(t.sym)];
         if sym.drop_fn >= 0 {
-            var ta = List.new!(TypeId)();
-            for i in 0..t.items.count { ta.push(tc.ints[cast!(usize)(t.items.start + i)]); }
-            let _ = irFindOrAddFunc(prog, s, tc, ast, pool, sym.drop_fn, ta);
+            prog.pending_drop_types.push(tid);
+        }
+    }
+}
+
+pub func irRegisterType(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
+                        ast: in AstStore, pool: inout StrPool, raw_tid: TypeId) {
+    let was_top = (prog.visiting_types.len() == 0usize);
+    irRegisterTypeRec(prog, s, tc, ast, pool, raw_tid);
+    if !was_top { return; }
+
+    while prog.deferred_types.len() > 0usize || prog.pending_drop_types.len() > 0usize {
+        if prog.deferred_types.len() > 0usize {
+            let next_tid = prog.deferred_types.pop().orPanic("deferred_types");
+            irRegisterTypeRec(prog, s, tc, ast, pool, next_tid);
+        } else {
+            let dtid = prog.pending_drop_types.pop().orPanic("pending_drop_types");
+            let dt = tc.types[cast!(usize)(dtid)];
+            let sym = tc.syms[cast!(usize)(dt.sym)];
+            if sym.drop_fn >= 0 {
+                var ta = List.new!(TypeId)();
+                for i in 0..dt.items.count { ta.push(tc.ints[cast!(usize)(dt.items.start + i)]); }
+                let _ = irFindOrAddFunc(prog, s, tc, ast, pool, sym.drop_fn, ta);
+            }
         }
     }
 }
@@ -252,13 +314,17 @@ pub func irFindOrAddFunc(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
                          ast: in AstStore, pool: inout StrPool,
                          sym_id: SymId, raw_targs: in List!(TypeId)) -> i32 {
     if sym_id < 0 || tc.syms[cast!(usize)(sym_id)].kind != SYM_FUNC { return -1; }
-    let tcnt = cast!(i32)(raw_targs.len());
+    var resolved_targs = List.new!(TypeId)();
+    for i in 0usize..raw_targs.len() {
+        resolved_targs.push(typeResolveDefault(tc, raw_targs[i]));
+    }
+    let tcnt = cast!(i32)(resolved_targs.len());
     for i in 0usize..prog.funcs.len() {
         let f = prog.funcs[i];
         if f.sym == sym_id && f.targs.count == tcnt {
             var same = true;
             for j in 0..tcnt {
-                if !typeEq(tc, prog.ints[cast!(usize)(f.targs.start + j)], raw_targs[cast!(usize)(j)]) {
+                if !typeEq(tc, prog.ints[cast!(usize)(f.targs.start + j)], resolved_targs[cast!(usize)(j)]) {
                     same = false; break;
                 }
             }
@@ -266,11 +332,8 @@ pub func irFindOrAddFunc(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
         }
     }
 
-    var resolved_targs = List.new!(TypeId)();
-    for i in 0usize..raw_targs.len() {
-        let rt = typeResolveDefault(tc, raw_targs[i]);
-        resolved_targs.push(rt);
-        irRegisterType(prog, s, tc, ast, pool, rt);
+    for i in 0usize..resolved_targs.len() {
+        irRegisterType(prog, s, tc, ast, pool, resolved_targs[i]);
     }
 
     let si = tc.syms[cast!(usize)(sym_id)];
@@ -486,6 +549,14 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
     }
     if e.kind == EXPR_GENERIC_INST {
         scanExpr(prog, s, tc, ast, pool, fn_id, e.a);
+        if e.resolved_sym >= 0 && tc.syms[cast!(usize)(e.resolved_sym)].kind == SYM_FUNC {
+            var sub = List.new!(TypeId)();
+            for i in 0..e.inferred_targs.count {
+                let raw_t = tc.ints[cast!(usize)(e.inferred_targs.start + i)];
+                sub.push(irSubstInFn(prog, tc, fn_id, raw_t));
+            }
+            let _ = irFindOrAddFunc(prog, s, tc, ast, pool, e.resolved_sym, sub);
+        }
         return;
     }
     if e.kind == EXPR_CALL {
@@ -582,13 +653,20 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
                 irRegisterType(prog, s, tc, ast, pool, ct);
             }
         } else if e.call_kind == CALL_FMT_BUILTIN && e.builtin_name > 0 {
+            var w_ty: TypeId = -1;
             if strIs(pool, e.builtin_name, "fmt.fprintf") && e.list1.count >= 1 {
                 let a0 = ast.ints[cast!(usize)(e.list1.start)];
-                let wty = irSubstInFn(prog, tc, fn_id, ast.exprs[cast!(usize)(a0)].resolved_ty);
-                let emp = List.new!(TypeId)();
+                w_ty = irSubstInFn(prog, tc, fn_id, ast.exprs[cast!(usize)(a0)].resolved_ty);
                 let ws_name = intern(pool, "writeStr");
-                let ws = semaFindConformanceMethod(s, tc, wty, s.sym_fmt_writer_iface, emp, ws_name);
-                if ws >= 0 { let _ = irFindOrAddFunc(prog, s, tc, ast, pool, ws, emp); }
+                var ws_binds = List.new!(TypeId)();
+                let ws = semaResolveIfaceMethod(s, tc, w_ty, s.sym_fmt_writer_iface, 0, ws_name, ws_binds);
+                if ws >= 0 { let _ = irFindOrAddFunc(prog, s, tc, ast, pool, ws, ws_binds); }
+            } else if strIs(pool, e.builtin_name, "fmt.sprintf") {
+                w_ty = tc.syms[cast!(usize)(s.sym_fmt_str_writer)].ty;
+            } else if strIs(pool, e.builtin_name, "fmt.bprintf") {
+                w_ty = tc.syms[cast!(usize)(s.sym_fmt_buf_writer)].ty;
+            } else {
+                w_ty = tc.syms[cast!(usize)(s.sym_fmt_file_writer)].ty;
             }
             var fidx = 0;
             if strIs(pool, e.builtin_name, "fmt.fprintf") || strIs(pool, e.builtin_name, "fmt.bprintf") {
@@ -601,16 +679,29 @@ func scanExpr(prog: inout IrProgram, s: in Sema, tc: inout TypeCtx,
                     let fstr = strClone(pool, fe.text_id);
                     var v_offs = List.new!(i32)();
                     scanFmtVSpecsBytes(fstr.bytes(), v_offs);
-                    let emp = List.new!(TypeId)();
-                    let fmt_name = intern(pool, "format");
-                    for vi in 0usize..v_offs.len() {
-                        let ai = fidx + 1 + v_offs[vi];
-                        if ai < e.list1.count {
-                            let ae_id = ast.ints[cast!(usize)(e.list1.start + ai)];
-                            let aty = irSubstInFn(prog, tc, fn_id, ast.exprs[cast!(usize)(ae_id)].resolved_ty);
-                            let fm = semaFindConformanceMethod(s, tc, aty, s.sym_format_iface, emp, fmt_name);
-                            if fm >= 0 && tc.syms[cast!(usize)(fm)].type_params.count == 0 {
-                                let _ = irFindOrAddFunc(prog, s, tc, ast, pool, fm, emp);
+                    if v_offs.len() > 0usize && w_ty >= 0 {
+                        var ra = List.new!(TypeId)();
+                        ra.push(tc.ty_void);
+                        ra.push(tc.syms[cast!(usize)(s.sym_fmt_error)].ty);
+                        let fmt_res_ty = tyEnum(tc, s.sym_result, ra);
+                        irRegisterType(prog, s, tc, ast, pool, fmt_res_ty);
+                        let fmt_name = intern(pool, "format");
+                        for vi in 0usize..v_offs.len() {
+                            let ai = fidx + 1 + v_offs[vi];
+                            if ai < e.list1.count {
+                                let ae_id = ast.ints[cast!(usize)(e.list1.start + ai)];
+                                let aty = irSubstInFn(prog, tc, fn_id, ast.exprs[cast!(usize)(ae_id)].resolved_ty);
+                                var impl_binds = List.new!(TypeId)();
+                                let fm = semaResolveIfaceMethod(s, tc, aty, s.sym_format_iface, 0, fmt_name, impl_binds);
+                                if fm >= 0 {
+                                    var targs = List.new!(TypeId)();
+                                    let need_tp = tc.syms[cast!(usize)(fm)].type_params.count;
+                                    if need_tp > 0 {
+                                        for k in 0usize..impl_binds.len() { targs.push(impl_binds[k]); }
+                                        if cast!(i32)(targs.len()) < need_tp { targs.push(w_ty); }
+                                    }
+                                    let _ = irFindOrAddFunc(prog, s, tc, ast, pool, fm, targs);
+                                }
                             }
                         }
                     }

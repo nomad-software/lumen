@@ -34,7 +34,12 @@ pub func FixedBufferAllocator.owned(cap: usize) -> FixedBufferAllocator {
 pub func withFixedBuffer(buf: inout [u8], f: inout func(inout FixedBufferAllocator)) {
     let p = unsafe(__sliceMutPtr!(u8)(buf));
     var fba = FixedBufferAllocator { handle: unsafe(lm_alloc_fixed_new(p, buf.len())) };
+    let orig_ctrl = unsafe(__ptrRead!(usize)(cast!(*const usize)(__addrOf!(Allocator)(fba.handle))));
     f(fba);
+    let cur_ctrl = unsafe(__ptrRead!(usize)(cast!(*const usize)(__addrOf!(Allocator)(fba.handle))));
+    if cur_ctrl != orig_ctrl {
+        panic("FixedBufferAllocator handle or allocation escaped withFixedBuffer scope");
+    }
     unsafe(lm_alloc_fixed_check_unique(fba.handle));
 }
 

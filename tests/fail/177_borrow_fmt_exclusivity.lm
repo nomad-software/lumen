@@ -1,0 +1,13 @@
+// EXPECT_ERROR: exclusivity
+import std.fmt;
+
+func mutStr(s: inout String) -> i32 {
+    s.clear();
+    return 1;
+}
+
+func main() -> i32 {
+    var s = String.from("hello");
+    let _ = fmt.sprintf("%s %d", s, mutStr(s));
+    return 0;
+}

@@ -25,25 +25,30 @@ pub func lcm(a: u64, b: u64) -> u64 {
 }
 
 // Computes the sum of `xs` using Kahan-Neumaier compensated summation to reduce floating-point cancellation error.
-// Returns `0.0` for an empty slice.
+// Returns `0.0` for an empty slice. Preserves IEEE-754 `±Inf` and `NaN` semantics without spurious `NaN` from `Inf - Inf`.
 pub func sumPrecise(xs: in [f64]) -> f64 {
     var sum = 0.0;
     var c = 0.0;
     for i in 0usize..xs.len() {
         let x = xs[i];
         let t = sum + x;
-        if math.abs(sum) >= math.abs(x) {
+        if !math.isFinite(t) {
+            sum = t;
+            c = 0.0;
+        } else if math.abs(sum) >= math.abs(x) {
             c += (sum - t) + x;
+            sum = t;
         } else {
             c += (x - t) + sum;
+            sum = t;
         }
-        sum = t;
     }
     return sum + c;
 }
 
 // Computes the inner (dot) product of `a` and `b` using Kahan-Neumaier compensated summation.
 // If the slices differ in length, iterates up to `min(a.len(), b.len())`.
+// Preserves IEEE-754 `±Inf` and `NaN` semantics without spurious `NaN` from `Inf - Inf`.
 pub func dotProduct(a: in [f64], b: in [f64]) -> f64 {
     var n = a.len();
     if b.len() < n { n = b.len(); }
@@ -52,12 +57,16 @@ pub func dotProduct(a: in [f64], b: in [f64]) -> f64 {
     for i in 0usize..n {
         let p = a[i] * b[i];
         let t = sum + p;
-        if math.abs(sum) >= math.abs(p) {
+        if !math.isFinite(t) {
+            sum = t;
+            c = 0.0;
+        } else if math.abs(sum) >= math.abs(p) {
             c += (sum - t) + p;
+            sum = t;
         } else {
             c += (p - t) + sum;
+            sum = t;
         }
-        sum = t;
     }
     return sum + c;
 }
@@ -76,8 +85,10 @@ pub func euclideanDistance(a: in [f64], b: in [f64]) -> f64 {
 }
 
 // Computes the cosine similarity `dot(a, b) / (||a|| * ||b||)` in `[-1.0, 1.0]`.
+// Returns `NaN` if `a` and `b` have different lengths.
 // Returns `0.0` if either vector has zero Euclidean norm (including empty slices).
 pub func cosineSimilarity(a: in [f64], b: in [f64]) -> f64 {
+    if a.len() != b.len() { return math.nan(); }
     let dot = dotProduct(a, b);
     let na = math.sqrtF64(dotProduct(a, a));
     let nb = math.sqrtF64(dotProduct(b, b));
@@ -86,35 +97,58 @@ pub func cosineSimilarity(a: in [f64], b: in [f64]) -> f64 {
 }
 
 // Normalizes `xs` in place to unit L2 norm (`||xs|| == 1.0`).
-// Returns `true` on success, or `false` (leaving `xs` unchanged) if the vector has zero norm or is empty.
+// Returns `true` on success, or `false` (leaving `xs` unchanged) if `xs` is empty,
+// has zero norm, or contains any `NaN` or infinite element.
 pub func normalize(xs: inout [f64]) -> bool {
+    var max_abs = 0.0;
+    for i in 0usize..xs.len() {
+        let v = xs[i];
+        if !math.isFinite(v) { return false; }
+        let av = math.abs(v);
+        if av > max_abs { max_abs = av; }
+    }
+    if max_abs == 0.0 { return false; }
     var sum_sq = 0.0;
     for i in 0usize..xs.len() {
-        sum_sq += xs[i] * xs[i];
+        let s = xs[i] / max_abs;
+        sum_sq += s * s;
     }
-    let norm = math.sqrtF64(sum_sq);
-    if norm == 0.0 { return false; }
+    let scale = math.sqrtF64(sum_sq);
+    if !math.isFinite(scale) || scale == 0.0 { return false; }
     for i in 0usize..xs.len() {
-        xs[i] = xs[i] / norm;
+        xs[i] = (xs[i] / max_abs) / scale;
     }
     return true;
 }
 
 // Finds a root of `f` bracketed between `lo` and `hi` using the bisection method.
 // Stops when `|f(mid)| <= tol`, half the bracket width is `<= tol`, or `max_iter` iterations elapse.
-// Returns `None` if `f(lo)` and `f(hi)` are non-zero with the same sign (root not bracketed).
+// Returns `None` if inputs/evaluations are non-finite (`NaN`/`Inf`), `tol < 0`, or `f(lo)` and `f(hi)` have the same sign.
 pub func bisect(lo: f64, hi: f64, tol: f64, max_iter: usize, f: inout func(f64) -> f64) -> Option!(f64) {
+    if !math.isFinite(lo) || !math.isFinite(hi) || math.isNaN(tol) || tol < 0.0 {
+        return None;
+    }
     var a = lo;
     var b = hi;
     var fa = f(a);
     let fb = f(b);
+    if math.isNaN(fa) || math.isNaN(fb) { return None; }
     if fa == 0.0 { return Some(a); }
     if fb == 0.0 { return Some(b); }
     if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) { return None; }
     for _ in 0usize..max_iter {
-        let mid = a + (b - a) * 0.5;
+        let diff = b - a;
+        var mid = a * 0.5 + b * 0.5;
+        if math.isFinite(diff) {
+            mid = a + diff * 0.5;
+        }
         let fm = f(mid);
-        if math.abs(fm) <= tol || math.abs(b - a) * 0.5 <= tol {
+        if math.isNaN(fm) { return None; }
+        var half_width = math.abs(mid - a);
+        if math.isFinite(diff) {
+            half_width = math.abs(diff) * 0.5;
+        }
+        if math.abs(fm) <= tol || half_width <= tol {
             return Some(mid);
         }
         if (fa < 0.0 && fm < 0.0) || (fa > 0.0 && fm > 0.0) {
@@ -124,26 +158,36 @@ pub func bisect(lo: f64, hi: f64, tol: f64, max_iter: usize, f: inout func(f64) 
             b = mid;
         }
     }
-    return Some(a + (b - a) * 0.5);
+    let final_diff = b - a;
+    if math.isFinite(final_diff) {
+        return Some(a + final_diff * 0.5);
+    }
+    return Some(a * 0.5 + b * 0.5);
 }
 
 // Finds a root of `f` starting from initial approximations `x0` and `x1` using the secant method.
 // Stops when `|f(b)| <= tol`, `|b - a| <= tol`, or `max_iter` iterations elapse.
-// Returns `None` if the secant denominator `|f(b) - f(a)|` falls below `1e-15`.
+// Returns `None` if inputs/iterates become non-finite, `tol < 0`, or `|f(b) - f(a)| < 1e-15`.
 pub func secant(x0: f64, x1: f64, tol: f64, max_iter: usize, f: inout func(f64) -> f64) -> Option!(f64) {
+    if !math.isFinite(x0) || !math.isFinite(x1) || math.isNaN(tol) || tol < 0.0 {
+        return None;
+    }
     var a = x0;
     var b = x1;
     var fa = f(a);
     var fb = f(b);
+    if !math.isFinite(fa) || !math.isFinite(fb) { return None; }
     for _ in 0usize..max_iter {
         if math.abs(fb) <= tol { return Some(b); }
         let denom = fb - fa;
-        if math.abs(denom) < 1e-15 { return None; }
+        if !math.isFinite(denom) || math.abs(denom) < 1e-15 { return None; }
         let next = b - fb * (b - a) / denom;
+        if !math.isFinite(next) { return None; }
         a = b;
         fa = fb;
         b = next;
         fb = f(b);
+        if !math.isFinite(fb) { return None; }
         if math.abs(b - a) <= tol { return Some(b); }
     }
     return Some(b);

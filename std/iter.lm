@@ -35,59 +35,66 @@ pub interface DoubleEndedIter!(T) {
 // Double-ended exact-size iterator over a half-open integer arithmetic progression `[start, end)`.
 pub struct RangeIter {
     cur: i64,
-    end: i64,
     step: i64,
+    remaining: u64,
+}
+
+func rangeCount(start: i64, end: i64, step: i64) -> u64 {
+    if step > 0i64 {
+        if start >= end { return 0u64; }
+        let diff = cast!(u64)(end) -% cast!(u64)(start);
+        let st = cast!(u64)(step);
+        return ((diff - 1u64) / st) + 1u64;
+    } else {
+        if start <= end { return 0u64; }
+        let diff = cast!(u64)(start) -% cast!(u64)(end);
+        let st = 0u64 -% cast!(u64)(step);
+        return ((diff - 1u64) / st) + 1u64;
+    }
 }
 
 // Creates a `RangeIter` yielding `start, start + 1, ..., end - 1` (empty if `start >= end`).
 pub func range(start: i64, end: i64) -> RangeIter {
-    return RangeIter { cur: start, end: end, step: 1i64 };
+    return RangeIter {
+        cur: start,
+        step: 1i64,
+        remaining: rangeCount(start, end, 1i64),
+    };
 }
 
 // Creates a `RangeIter` from `start` toward `end` (exclusive) advancing by `step`.
 // Supports both positive and negative steps. Panics if `step == 0`.
 pub func rangeStep(start: i64, end: i64, step: i64) -> RangeIter {
     if step == 0i64 { panic("iter.rangeStep: step must be non-zero"); }
-    return RangeIter { cur: start, end: end, step: step };
+    return RangeIter {
+        cur: start,
+        step: step,
+        remaining: rangeCount(start, end, step),
+    };
 }
 
 // Yields the next integer from the front of the range, or `None` if exhausted.
 pub func next(self: inout RangeIter) -> Option!(i64) {
-    if self.step > 0i64 {
-        if self.cur >= self.end { return None; }
-        let v = self.cur;
-        self.cur += self.step;
-        return Some(v);
-    } else {
-        if self.cur <= self.end { return None; }
-        let v = self.cur;
-        self.cur += self.step;
-        return Some(v);
+    if self.remaining == 0u64 { return None; }
+    let v = self.cur;
+    self.remaining -= 1u64;
+    if self.remaining > 0u64 {
+        self.cur = cast!(i64)(cast!(u64)(self.cur) +% cast!(u64)(self.step));
     }
+    return Some(v);
 }
 
 // Returns the exact number of integers remaining in `self`.
 pub func len(self: in RangeIter) -> usize {
-    if self.step > 0i64 {
-        if self.cur >= self.end { return 0usize; }
-        let diff = cast!(u64)(self.end - self.cur);
-        let st = cast!(u64)(self.step);
-        return cast!(usize)((diff + st - 1u64) / st);
-    } else {
-        if self.cur <= self.end { return 0usize; }
-        let diff = cast!(u64)(self.cur - self.end);
-        let st = cast!(u64)(-self.step);
-        return cast!(usize)((diff + st - 1u64) / st);
-    }
+    return cast!(usize)(self.remaining);
 }
 
 // Yields the last remaining integer from the back of the range, or `None` if exhausted.
 pub func nextBack(self: inout RangeIter) -> Option!(i64) {
-    let rem = self.len();
-    if rem == 0usize { return None; }
-    let idx = cast!(i64)(rem - 1usize);
-    let v = self.cur + idx * self.step;
-    self.end = v;
+    if self.remaining == 0u64 { return None; }
+    self.remaining -= 1u64;
+    let off = self.remaining *% cast!(u64)(self.step);
+    let v = cast!(i64)(cast!(u64)(self.cur) +% off);
     return Some(v);
 }
 

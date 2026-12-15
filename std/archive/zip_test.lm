@@ -116,3 +116,102 @@ func testZipCrcMismatchUnsupportedMethodAndCorruptStream() {
         _ => { assert.fail("expected CorruptStream or CrcMismatch on corrupted deflate"); }
     }
 }
+
+@test
+func testZipSecurityHardeningAndLimits() {
+    // 1. Writer sets UTF-8 flag (bit 11 = 0x0800 -> LE bytes 0x00, 0x08) in local & central headers
+    var w = Writer.new();
+    assert.isTrue(w.addFile("café.txt", "hi".bytes(), false).isOk(), "add utf8 name");
+    let z = w.finish();
+    assert.isTrue(z[6usize] == 0x00u8 && z[7usize] == 0x08u8, "local UTF-8 flag bit 11");
+    // Local header: 30 + len("café.txt")(9) + len("hi")(2) = 41 -> CD flags at 41 + 8 = 49
+    assert.isTrue(z[49usize] == 0x00u8 && z[50usize] == 0x08u8, "central UTF-8 flag bit 11");
+    let r = assert.isOk!(Reader, Error)(Reader.parse(z), "parse utf8 name");
+    assert.isSome!(usize)(r.find("café.txt"), "find utf8 name");
+
+    // 2. Non-UTF-8 entry name returns Err(InvalidArchive) instead of panicking
+    var w_utf = Writer.new();
+    assert.isTrue(w_utf.addFile("aa.txt", "x".bytes(), false).isOk(), "add aa.txt");
+    var z_utf = w_utf.finish();
+    // Patch both local name (offset 30) and central name (offset 30+6+1+46 = 83) to invalid UTF-8
+    z_utf[30usize] = 0xFFu8;
+    z_utf[83usize] = 0xFFu8;
+    match Reader.parse(z_utf) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for non-UTF-8 entry name"); }
+    }
+
+    // 3. Encrypted entry (general purpose bit 0 set) rejected
+    var w_enc = Writer.new();
+    assert.isTrue(w_enc.addFile("e.txt", "secret".bytes(), false).isOk(), "add e.txt");
+    var z_enc = w_enc.finish();
+    // CD starts at 30 + 5 + 6 = 41; flags at 41 + 8 = 49
+    z_enc[49usize] = z_enc[49usize] | 0x01u8;
+    match Reader.parse(z_enc) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for encrypted entry"); }
+    }
+
+    // 4. Local/central filename polyglot mismatch rejected
+    var w_poly = Writer.new();
+    assert.isTrue(w_poly.addFile("good.txt", "data".bytes(), false).isOk(), "add good.txt");
+    var z_poly = w_poly.finish();
+    // Mutate local header filename byte at offset 30 ('g' -> 'b') while CD still says "good.txt"
+    z_poly[30usize] = 98u8;
+    match Reader.parse(z_poly) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for local/central filename mismatch"); }
+    }
+
+    // 5. Local/central method polyglot mismatch rejected (CD STORE vs local DEFLATE)
+    var w_pm = Writer.new();
+    assert.isTrue(w_pm.addFile("m.txt", "data".bytes(), false).isOk(), "add m.txt");
+    var z_pm = w_pm.finish();
+    z_pm[8usize] = 8u8; // local header method -> DEFLATE while CD says STORE
+    match Reader.parse(z_pm) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for local/central method mismatch"); }
+    }
+
+    // 6. Decompressed length mismatch on DEFLATE entry (patch uncomp_size in both headers)
+    var w_ul = Writer.new();
+    assert.isTrue(w_ul.addFile("u.txt", "hello world".bytes(), true).isOk(), "add u.txt");
+    var z_ul = w_ul.finish();
+    // Local uncomp_size is at +22; find CD start from EOCD
+    let eocd_off = z_ul.len() - 22usize;
+    let cd_start = cast!(usize)(z_ul[eocd_off + 16usize]) | (cast!(usize)(z_ul[eocd_off + 17usize]) << 8usize);
+    // Change uncomp_size from 11 to 20 in both local (+22) and CD (+24)
+    z_ul[22usize] = 20u8;
+    z_ul[cd_start + 24usize] = 20u8;
+    match Reader.parse(z_ul) {
+        Err(Error.CorruptStream) => {}
+        _ => { assert.fail("expected CorruptStream on decompressed size mismatch"); }
+    }
+
+    // 7. EOCD trailing garbage (comment_len mismatch) rejected
+    var z_trail = List.withCap!(u8)(z.len() + 3usize);
+    for i in 0usize..z.len() { z_trail.push(z[i]); }
+    z_trail.push(0xAAu8); z_trail.push(0xBBu8); z_trail.push(0xCCu8);
+    match Reader.parse(z_trail) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for EOCD comment_len mismatch"); }
+    }
+
+    // 8. ZIP64 sentinel (0xFFFF entries in EOCD) rejected without huge pre-allocation
+    var z64: [22]u8 = [0u8; 22];
+    z64[0usize] = 0x50u8; z64[1usize] = 0x4Bu8; z64[2usize] = 0x05u8; z64[3usize] = 0x06u8;
+    z64[8usize] = 0xFFu8; z64[9usize] = 0xFFu8;
+    z64[10usize] = 0xFFu8; z64[11usize] = 0xFFu8;
+    match Reader.parse(z64) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for ZIP64 sentinel"); }
+    }
+
+    // 9. Writer rejects entry name exceeding 16-bit limit (> 65535 bytes)
+    var w_big = Writer.new();
+    let huge_name = strings.repeat("a", 65536usize);
+    match w_big.addFile(huge_name, "x".bytes(), false) {
+        Err(Error.InvalidArchive) => {}
+        _ => { assert.fail("expected InvalidArchive for >65535 byte entry name"); }
+    }
+}

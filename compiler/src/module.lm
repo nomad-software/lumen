@@ -108,27 +108,44 @@ pub func manifestLoad(start_path: in str) -> Result!(Manifest, String) {
 
     var mf = manifestEmpty();
 
-    match doc.getStr("build.cc") {
-        Some(v) => { mf.cc = v; }
-        None => {}
-    }
-    match doc.getArray("build.cflags") {
-        Some(xs) => { mf.cflags = xs; }
-        None => {}
-    }
-    match doc.getArray("build.libdirs") {
-        Some(xs) => {
-            for i in 0usize..xs.len() {
-                var ld = String.new();
-                xs.withRef(i, func(s: in String) { ld = resolveFromBase(mdir, s); });
-                mf.libdirs.push(ld);
+    let build_keys = doc.keysWithPrefix("build.");
+    for bi in 0usize..build_keys.len() {
+        var bk = String.new();
+        build_keys.withRef(bi, func(s: in String) { bk = String.from(s); });
+        if strEq(bk, "build.cc") {
+            match doc.getStr("build.cc") {
+                Some(v) => { mf.cc = v; }
+                None => { return Err(fmt.sprintf("invalid '%s': 'build.cc' must be a string", mpath)); }
+            }
+        } else if strEq(bk, "build.cflags") {
+            match doc.getArray("build.cflags") {
+                Some(xs) => { mf.cflags = xs; }
+                None => { return Err(fmt.sprintf("invalid '%s': 'build.cflags' must be a string array", mpath)); }
+            }
+        } else if strEq(bk, "build.libdirs") {
+            match doc.getArray("build.libdirs") {
+                Some(xs) => {
+                    for i in 0usize..xs.len() {
+                        var ld = String.new();
+                        var empty = false;
+                        xs.withRef(i, func(s: in String) {
+                            if s.len() == 0usize { empty = true; }
+                            else { ld = resolveFromBase(mdir, s); }
+                        });
+                        if empty {
+                            return Err(fmt.sprintf("invalid '%s': 'build.libdirs' entries must be non-empty", mpath));
+                        }
+                        mf.libdirs.push(ld);
+                    }
+                }
+                None => { return Err(fmt.sprintf("invalid '%s': 'build.libdirs' must be a string array", mpath)); }
+            }
+        } else if strEq(bk, "build.libs") {
+            match doc.getArray("build.libs") {
+                Some(xs) => { mf.libs = xs; }
+                None => { return Err(fmt.sprintf("invalid '%s': 'build.libs' must be a string array", mpath)); }
             }
         }
-        None => {}
-    }
-    match doc.getArray("build.libs") {
-        Some(xs) => { mf.libs = xs; }
-        None => {}
     }
 
     let mod_keys = doc.keysWithPrefix("modules.");
@@ -138,8 +155,14 @@ pub func manifestLoad(start_path: in str) -> Result!(Manifest, String) {
         mod_keys.withRef(i, func(s: in String) { full_k = String.from(s); });
         if full_k.len() <= pre_len { continue; }
         let mname = String.from(full_k[pre_len..full_k.len()]);
+        if strings.contains(mname, ".") {
+            return Err(fmt.sprintf("invalid '%s': module name '%s' cannot contain '.'", mpath, mname));
+        }
         match doc.getStr(full_k) {
             Some(raw_dir) => {
+                if raw_dir.len() == 0usize {
+                    return Err(fmt.sprintf("invalid '%s': '%s' must be a non-empty directory path", mpath, full_k));
+                }
                 let abs_dir = resolveFromBase(mdir, raw_dir);
                 mf.modules.push(ModMapping { name: mname, dir: abs_dir });
             }
@@ -209,7 +232,7 @@ pub func modGraphFind(mg: in ModGraph, ast: in AstStore, name_id: StrId) -> i32 
 }
 
 func isBuiltinVirtualMod(name: in str) -> bool {
-    return name == "std.fmt" || name == "std.io" || name == "std.sync" || name == "std.alloc";
+    return name == "std.fmt" || name == "std.io" || name == "std.sync" || name == "std.alloc" || name == "std.utf8";
 }
 
 func joinModName(ast: in AstStore, pool: in StrPool, segs: SliceRange) -> String {
@@ -304,12 +327,33 @@ func resolveModFile(root_dir: in str, std_dir: in str, mod_maps: in List!(ModMap
     return String.new();
 }
 
+func parseOneFileMod(file_path: in str, mod_name: in str, ast: inout AstStore,
+                     sm: inout SourceMgr, pool: inout StrPool, diags: inout DiagList) -> i32 {
+    let fid = srcMgrLoad(sm, file_path);
+    if fid < 0 {
+        diagError(diags, pool, spanZero(), "cannot read source file");
+        return -1;
+    }
+    var content = String.new();
+    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
+        content = c.clone();
+    });
+    let c_start = cast!(i32)(ast.comments.len());
+    let toks = lexFileWithComments(fid, content, pool, diags, ast.comments);
+    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
+    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
+    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
+        m.comments = SliceRange { start: c_start, count: c_cnt };
+    });
+    return mid;
+}
+
 func loadModRec(mg: inout ModGraph, mod_name: in str, file_path: in str, imp_span: Span,
-                visiting: inout List!(StrId), ast: inout AstStore,
+                visiting: inout List!(StrId), visiting_files: inout List!(i32), ast: inout AstStore,
                 sm: inout SourceMgr, pool: inout StrPool, diags: inout DiagList) -> i32 {
     let name_id = intern(pool, mod_name);
 
-    // Cycle check
+    // Cycle check by module name
     for i in 0usize..visiting.len() {
         if visiting[i] == name_id {
             diagError(diags, pool, imp_span, "circular import detected");
@@ -347,26 +391,29 @@ func loadModRec(mg: inout ModGraph, mod_name: in str, file_path: in str, imp_spa
         return -1;
     }
 
-    var content = String.new();
-    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
-        content = c.clone();
-    });
-    let c_start = cast!(i32)(ast.comments.len());
-    let toks = lexFileWithComments(fid, content, pool, diags, ast.comments);
-    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
-    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
-    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
-        m.comments = SliceRange { start: c_start, count: c_cnt };
-    });
+    // Cycle check by canonical file_id (catches non-'main.lm' roots and aliased paths)
+    for i in 0usize..visiting_files.len() {
+        if visiting_files[i] == fid {
+            diagError(diags, pool, imp_span, "circular import detected");
+            return -1;
+        }
+    }
+
+    let mid = parseOneFileMod(file_path, mod_name, ast, sm, pool, diags);
+    if mid < 0 {
+        return -1;
+    }
 
     visiting.push(name_id);
+    visiting_files.push(fid);
     let imps = ast.mods[cast!(usize)(mid)].imports;
     for i in 0..imps.count {
         let imp = ast.imports[cast!(usize)(imps.start + i)];
         let dep_name = joinModName(ast, pool, imp.path);
         let dep_file = resolveModFile(mg.root_dir, mg.std_dir, mg.mod_maps, ast, pool, imp.path);
-        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, ast, sm, pool, diags);
+        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, visiting_files, ast, sm, pool, diags);
     }
+    let _ = visiting_files.pop();
     let _ = visiting.pop();
     mg.order.push(mid);
     return mid;
@@ -401,30 +448,10 @@ pub func modGraphLoad(mg: inout ModGraph, entry_path: in str,
     }
 
     var visiting = List.new!(StrId)();
-    let root_id = loadModRec(mg, "main", entry_file, spanZero(), visiting, ast, sm, pool, diags);
+    var visiting_files = List.new!(i32)();
+    let root_id = loadModRec(mg, "main", entry_file, spanZero(), visiting, visiting_files, ast, sm, pool, diags);
     mg.root_mod = root_id;
     return mg.root_mod >= 0 && diags.error_count == 0;
-}
-
-func parseOneFileMod(file_path: in str, mod_name: in str, ast: inout AstStore,
-                     sm: inout SourceMgr, pool: inout StrPool, diags: inout DiagList) -> i32 {
-    let fid = srcMgrLoad(sm, file_path);
-    if fid < 0 {
-        diagError(diags, pool, spanZero(), "cannot read source file");
-        return -1;
-    }
-    var content = String.new();
-    sm.contents.withRef(cast!(usize)(fid), func(c: in String) {
-        content = c.clone();
-    });
-    let c_start = cast!(i32)(ast.comments.len());
-    let toks = lexFileWithComments(fid, content, pool, diags, ast.comments);
-    let c_cnt = cast!(i32)(ast.comments.len()) - c_start;
-    let mid = parseModule(fid, mod_name, toks, ast, pool, diags);
-    ast.mods.with(cast!(usize)(mid), func(m: inout AstMod) {
-        m.comments = SliceRange { start: c_start, count: c_cnt };
-    });
-    return mid;
 }
 
 func pathMatchesRelSuffix(norm: in str, rel: in str) -> bool {
@@ -508,14 +535,16 @@ pub func modGraphLoadTest(mg: inout ModGraph, test_file: in str, sibling_file: i
     }
 
     var visiting = List.new!(StrId)();
+    var visiting_files = List.new!(i32)();
     let main_name = intern(pool, "main");
     visiting.push(main_name);
+    visiting_files.push(ast.mods[cast!(usize)(test_mid)].file_id);
     let imps = ast.mods[cast!(usize)(root_mid)].imports;
     for i in 0..imps.count {
         let imp = ast.imports[cast!(usize)(imps.start + i)];
         let dep_name = joinModName(ast, pool, imp.path);
         let dep_file = resolveModFile(mg.root_dir, mg.std_dir, mg.mod_maps, ast, pool, imp.path);
-        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, ast, sm, pool, diags);
+        let _ = loadModRec(mg, dep_name, dep_file, imp.span, visiting, visiting_files, ast, sm, pool, diags);
     }
     let _ = visiting.pop();
     mg.order.push(root_mid);
@@ -528,7 +557,8 @@ pub func modGraphLoadSingle(mg: inout ModGraph, file_path: in str,
                             pool: inout StrPool, diags: inout DiagList) -> bool {
     mg.root_dir = path.parent(file_path);
     var visiting = List.new!(StrId)();
-    let root_id = loadModRec(mg, "main", file_path, spanZero(), visiting, ast, sm, pool, diags);
+    var visiting_files = List.new!(i32)();
+    let root_id = loadModRec(mg, "main", file_path, spanZero(), visiting, visiting_files, ast, sm, pool, diags);
     mg.root_mod = root_id;
     return mg.root_mod >= 0 && diags.error_count == 0;
 }

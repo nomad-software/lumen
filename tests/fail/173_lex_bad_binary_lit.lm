@@ -1,0 +1,5 @@
+// EXPECT_ERROR: invalid digit
+func main() -> i32 {
+    let x = 0b102;
+    return x;
+}

@@ -105,13 +105,18 @@ pub func isPow2(x: usize) -> bool {
 // Returns `1` for `x <= 1`, and wraps to `0` if `x` exceeds the largest `usize` power of two.
 pub func nextPow2(x: usize) -> usize {
     if x <= 1usize { return 1usize; }
+    let width = __sizeOf!(usize)() * 8usize;
+    let max_pow2 = 1usize << (width - 1usize);
+    if x > max_pow2 { return 0usize; }
     var v = x - 1usize;
     v = v | (v >> 1usize);
     v = v | (v >> 2usize);
     v = v | (v >> 4usize);
     v = v | (v >> 8usize);
     v = v | (v >> 16usize);
-    v = v | (v >> 32usize);
+    if width > 32usize {
+        v = v | ((v >> 16usize) >> 16usize);
+    }
     return v +% 1usize;
 }
 
@@ -276,14 +281,20 @@ pub func Writer.new() -> Writer {
 
 // Appends the lowest `n` bits of `val` (LSB-first) and flushes complete bytes into `dst`.
 // Returns `true` on success (including `n == 0`), or `false` if `n > 56` or `dst` runs out of space.
+// On failure, leaves `self` and `dst` completely unmodified.
 pub func writeBits(self: inout Writer, dst: inout [u8], val: u64, n: u32) -> bool {
     if n == 0u32 { return true; }
     if n > 56u32 { return false; }
+    if self.bit_count + n > 64u32 { return false; }
+    let total_bits = self.bit_count + n;
+    let bytes_to_flush = cast!(usize)(total_bits >> 3u32);
+    if self.byte_pos > dst.len() || bytes_to_flush > dst.len() - self.byte_pos {
+        return false;
+    }
     let mask = (1u64 << cast!(u64)(n)) - 1u64;
     self.bit_buf = self.bit_buf | ((val & mask) << cast!(u64)(self.bit_count));
-    self.bit_count += n;
+    self.bit_count = total_bits;
     while self.bit_count >= 8u32 {
-        if self.byte_pos >= dst.len() { return false; }
         dst[self.byte_pos] = cast!(u8)(self.bit_buf & 0xFFu64);
         self.byte_pos += 1usize;
         self.bit_buf = self.bit_buf >> 8u64;
@@ -292,15 +303,24 @@ pub func writeBits(self: inout Writer, dst: inout [u8], val: u64, n: u32) -> boo
     return true;
 }
 
-// Pads any remaining partial byte with zero bits and flushes it into `dst`.
-// Returns `false` if a pending byte needs to be written and `dst` has no remaining capacity.
+// Pads any remaining partial byte with zero bits and flushes all pending bytes into `dst`.
+// Returns `false` if `dst` has insufficient capacity, leaving `self` and `dst` unmodified.
 pub func alignWriterToByte(self: inout Writer, dst: inout [u8]) -> bool {
-    if self.bit_count > 0u32 {
-        if self.byte_pos >= dst.len() { return false; }
+    if self.bit_count == 0u32 { return true; }
+    let bytes_needed = cast!(usize)((self.bit_count + 7u32) >> 3u32);
+    if self.byte_pos > dst.len() || bytes_needed > dst.len() - self.byte_pos {
+        return false;
+    }
+    while self.bit_count > 0u32 {
         dst[self.byte_pos] = cast!(u8)(self.bit_buf & 0xFFu64);
         self.byte_pos += 1usize;
-        self.bit_buf = 0u64;
-        self.bit_count = 0u32;
+        self.bit_buf = self.bit_buf >> 8u64;
+        if self.bit_count >= 8u32 {
+            self.bit_count -= 8u32;
+        } else {
+            self.bit_count = 0u32;
+        }
     }
+    self.bit_buf = 0u64;
     return true;
 }

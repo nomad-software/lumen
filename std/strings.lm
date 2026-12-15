@@ -288,7 +288,7 @@ pub func splitN(s: in str, sep: in str, n: usize) -> List!(String) {
 // Splits `s` on every occurrence of `sep`, returning all substrings.
 // When `sep` is empty, splits `s` into its individual UTF-8 scalar values.
 pub func split(s: in str, sep: in str) -> List!(String) {
-    return splitBytesN(s.bytes(), sep.bytes(), 18446744073709551615usize);
+    return splitBytesN(s.bytes(), sep.bytes(), ~0usize);
 }
 
 func splitLinesBytes(bs: in [u8]) -> List!(String) {
@@ -376,11 +376,17 @@ pub func replace(s: in str, from: in str, to: in str) -> String {
 // Replaces all non-overlapping occurrences of `from` in `s` with `to`.
 // Returns a copy of `s` unchanged if `from` is empty or does not occur.
 pub func replaceAll(s: in str, from: in str, to: in str) -> String {
-    return replaceBytes(s.bytes(), from.bytes(), to.bytes(), 18446744073709551615usize);
+    return replaceBytes(s.bytes(), from.bytes(), to.bytes(), ~0usize);
 }
 
 // Returns a `String` containing `s` repeated `n` times.
+// Panics on capacity overflow (`s.len() * n` exceeding `usize` max).
 pub func repeat(s: in str, n: usize) -> String {
+    if n == 0usize || s.len() == 0usize { return String.new(); }
+    let max_u: usize = ~0usize;
+    if n > max_u / s.len() {
+        panic("strings.repeat: capacity overflow");
+    }
     var out = String.withCap(s.len() * n);
     for _ in 0usize..n {
         appendSlice(out, s.bytes());

@@ -44,6 +44,8 @@ func testCaseClassificationAndMapping() {
 
     assert.isTrue(isLower(ch(0x03B1u32)), "lower α");
     assert.isTrue(isLower(ch(0x03C1u32)), "lower ρ");
+    assert.isTrue(isLower(ch(0x03C2u32)), "lower final sigma ς");
+    assert.isTrue(isLetter(ch(0x03C2u32)), "letter final sigma ς");
     assert.isTrue(isLower(ch(0x03C3u32)), "lower σ");
     assert.isTrue(isLower(ch(0x03CBu32)), "lower ϋ");
 
@@ -70,6 +72,7 @@ func testCaseClassificationAndMapping() {
     assert.isTrue(toUpper(ch(0xE9u32)) == ch(0xC9u32), "toUpper é->É");
     assert.isTrue(toUpper(ch(0xF8u32)) == ch(0xD8u32), "toUpper ø->Ø");
     assert.isTrue(toUpper(ch(0x03C9u32)) == ch(0x03A9u32), "toUpper ω->Ω");
+    assert.isTrue(toUpper(ch(0x03C2u32)) == ch(0x03A3u32), "toUpper ς->Σ");
     assert.isTrue(toUpper(ch(0x0434u32)) == ch(0x0414u32), "toUpper д->Д");
     // ß (0xDF) and ÿ (0xFF) have no Latin-1 -32 uppercase
     assert.isTrue(toUpper(ch(0xDFu32)) == ch(0xDFu32), "toUpper ß unchanged");
@@ -232,4 +235,46 @@ func testGraphemeBreaks() {
     assert.eqUsize(g_flags3.len(), 3usize, "3 RIs = 2 clusters");
     assert.eqUsize(g_flags3[1usize], 8usize, "flags3 8");
     assert.eqUsize(g_flags3[2usize], 12usize, "flags3 12");
+
+    // GB4 before GB9: LF/CR/Control followed by Extend or ZWJ must break!
+    var lf_comb = String.new();
+    lf_comb.push('\n');
+    lf_comb.push(ch(0x0301u32)); // combining acute (2 bytes)
+    let g_lf_comb = graphemeBreaks(lf_comb);
+    assert.eqUsize(g_lf_comb.len(), 3usize, "GB4 breaks between LF and combining mark");
+    assert.eqUsize(g_lf_comb[1usize], 1usize, "GB4 break at offset 1");
+
+    var cr_zwj = String.new();
+    cr_zwj.push('\r');
+    cr_zwj.push(ch(0x200Du32)); // ZWJ (3 bytes)
+    let g_cr_zwj = graphemeBreaks(cr_zwj);
+    assert.eqUsize(g_cr_zwj.len(), 3usize, "GB4 breaks between CR and ZWJ");
+
+    // GB11: ExtPict + Extend (VS16) + ZWJ + ExtPict stays a single cluster (e.g. heart on fire)
+    var heart_fire = String.new();
+    heart_fire.push(ch(0x2764u32));  // 3 bytes
+    heart_fire.push(ch(0xFE0Fu32));  // 3 bytes (Extend)
+    heart_fire.push(ch(0x200Du32));  // 3 bytes (ZWJ)
+    heart_fire.push(ch(0x1F525u32)); // 4 bytes (ExtPict)
+    let g_hf = graphemeBreaks(heart_fire);
+    assert.eqUsize(g_hf.len(), 2usize, "GB11 ExtPict + Extend + ZWJ + ExtPict single cluster");
+    assert.eqUsize(g_hf[1usize], 13usize, "heart on fire total 13 bytes");
+
+    // GB11 negative: non-ExtPict + ZWJ + ExtPict MUST break before ExtPict
+    var non_ep_zwj = String.new();
+    non_ep_zwj.push('a');            // 1 byte
+    non_ep_zwj.push(ch(0x200Du32));  // 3 bytes (ZWJ joins 'a' via GB9)
+    non_ep_zwj.push(ch(0x1F469u32)); // 4 bytes (ExtPict must break)
+    let g_nep = graphemeBreaks(non_ep_zwj);
+    assert.eqUsize(g_nep.len(), 3usize, "non-ExtPict + ZWJ + ExtPict breaks into 2 clusters");
+    assert.eqUsize(g_nep[1usize], 4usize, "break after a+ZWJ at byte 4");
+
+    // GB11 negative: ExtPict + ZWJ + non-ExtPict (CJK) MUST break before CJK
+    var ep_zwj_cjk = String.new();
+    ep_zwj_cjk.push(ch(0x1F468u32)); // 4 bytes
+    ep_zwj_cjk.push(ch(0x200Du32));  // 3 bytes
+    ep_zwj_cjk.push(ch(0x4E2Du32));  // 3 bytes (CJK, not ExtPict)
+    let g_cjk = graphemeBreaks(ep_zwj_cjk);
+    assert.eqUsize(g_cjk.len(), 3usize, "ExtPict + ZWJ + CJK breaks into 2 clusters");
+    assert.eqUsize(g_cjk[1usize], 7usize, "break after emoji+ZWJ at byte 7");
 }

@@ -1,7 +1,7 @@
 // Civil calendar dates and RFC 3339 formatting/parsing.
 
 import std.parse;
-import std.fmt;
+import std.utf8;
 
 extern "C" {
     func lm_rt_realtime_secs() -> i64;
@@ -130,19 +130,34 @@ func pushPad2(out: inout String, v: u8) {
 }
 
 func pushPad4(out: inout String, y: i32) {
-    var v = y;
-    if v < 0 {
+    var mag: u64 = 0u64;
+    if y < 0 {
         out.push('-');
-        v = -v;
+        mag = cast!(u64)(-cast!(i64)(y));
+    } else {
+        mag = cast!(u64)(y);
     }
-    let d1 = cast!(u32)((v / 1000) % 10) + 48u32;
-    let d2 = cast!(u32)((v / 100) % 10) + 48u32;
-    let d3 = cast!(u32)((v / 10) % 10) + 48u32;
-    let d4 = cast!(u32)(v % 10) + 48u32;
-    out.push(char.fromU32(d1).orPanic("digit"));
-    out.push(char.fromU32(d2).orPanic("digit"));
-    out.push(char.fromU32(d3).orPanic("digit"));
-    out.push(char.fromU32(d4).orPanic("digit"));
+    var digits: [16]u8 = [0u8; 16];
+    var n: usize = 0usize;
+    if mag == 0u64 {
+        digits[0usize] = 48u8;
+        n = 1usize;
+    } else {
+        while mag > 0u64 {
+            digits[n] = cast!(u8)(48u64 + (mag % 10u64));
+            mag = mag / 10u64;
+            n += 1usize;
+        }
+    }
+    while n < 4usize {
+        digits[n] = 48u8;
+        n += 1usize;
+    }
+    var idx = n;
+    while idx > 0usize {
+        idx -= 1usize;
+        out.push(char.fromU32(cast!(u32)(digits[idx])).orPanic("digit"));
+    }
 }
 
 // Formats the date portion of `self` in ISO 8601 format (`YYYY-MM-DD`).
@@ -179,21 +194,23 @@ func formatPatternBytes(self: DateTime, bs: in [u8], out: inout String) {
     while i < bs.len() {
         if bs[i] == 37u8 && i + 1usize < bs.len() {
             let spec = bs[i + 1usize];
-            if spec == 89u8 { pushPad4(out, self.year); }
-            else if spec == 109u8 { pushPad2(out, self.month); }
-            else if spec == 100u8 { pushPad2(out, self.day); }
-            else if spec == 72u8 { pushPad2(out, self.hour); }
-            else if spec == 77u8 { pushPad2(out, self.minute); }
-            else if spec == 83u8 { pushPad2(out, self.second); }
-            else if spec == 37u8 { out.push('%'); }
+            if spec == 89u8 { pushPad4(out, self.year); i += 2usize; }
+            else if spec == 109u8 { pushPad2(out, self.month); i += 2usize; }
+            else if spec == 100u8 { pushPad2(out, self.day); i += 2usize; }
+            else if spec == 72u8 { pushPad2(out, self.hour); i += 2usize; }
+            else if spec == 77u8 { pushPad2(out, self.minute); i += 2usize; }
+            else if spec == 83u8 { pushPad2(out, self.second); i += 2usize; }
+            else if spec == 37u8 { out.push('%'); i += 2usize; }
             else {
                 out.push('%');
-                out.push(char.fromU32(cast!(u32)(spec)).orPanic("ascii"));
+                let (ch, step) = utf8.decodeChar(bs[(i + 1usize)..bs.len()]);
+                out.push(ch);
+                i += 1usize + step;
             }
-            i += 2usize;
         } else {
-            out.push(char.fromU32(cast!(u32)(bs[i])).orPanic("ascii"));
-            i += 1usize;
+            let (ch, step) = utf8.decodeChar(bs[i..bs.len()]);
+            out.push(ch);
+            i += step;
         }
     }
 }
@@ -205,19 +222,31 @@ pub func formatPattern(self: DateTime, pattern: in str) -> String {
     return out;
 }
 
-func parseRfc3339Bytes(s: in str, bs: in [u8]) -> Result!(DateTime, parse.Error) {
+func parseFixedDigits(bs: in [u8], start: usize, count: usize) -> Result!(u32, parse.Error) {
+    if start + count > bs.len() { return Err(parse.Error.InvalidSyntax); }
+    var acc: u32 = 0u32;
+    for i in 0usize..count {
+        let b = bs[start + i];
+        if b < 48u8 || b > 57u8 { return Err(parse.Error.InvalidSyntax); }
+        acc = acc * 10u32 + cast!(u32)(b - 48u8);
+    }
+    return Ok(acc);
+}
+
+func parseRfc3339Bytes(bs: in [u8]) -> Result!(DateTime, parse.Error) {
     // Minimal RFC 3339: YYYY-MM-DDTHH:MM:SSZ (20 bytes) or with +HH:MM / -HH:MM offset
     if bs.len() < 20usize { return Err(parse.Error.InvalidSyntax); }
     if bs[4usize] != 45u8 || bs[7usize] != 45u8 || (bs[10usize] != 84u8 && bs[10usize] != 116u8) ||
        bs[13usize] != 58u8 || bs[16usize] != 58u8 {
         return Err(parse.Error.InvalidSyntax);
     }
-    let year = parse.toI32(s[0usize..4usize])?;
-    let month = parse.toU32(s[5usize..7usize])?;
-    let day = parse.toU32(s[8usize..10usize])?;
-    let hour = parse.toU32(s[11usize..13usize])?;
-    let minute = parse.toU32(s[14usize..16usize])?;
-    let second = parse.toU32(s[17usize..19usize])?;
+    let year_u = parseFixedDigits(bs, 0usize, 4usize)?;
+    let year = cast!(i32)(year_u);
+    let month = parseFixedDigits(bs, 5usize, 2usize)?;
+    let day = parseFixedDigits(bs, 8usize, 2usize)?;
+    let hour = parseFixedDigits(bs, 11usize, 2usize)?;
+    let minute = parseFixedDigits(bs, 14usize, 2usize)?;
+    let second = parseFixedDigits(bs, 17usize, 2usize)?;
     if month < 1u32 || month > 12u32 || hour > 23u32 || minute > 59u32 || second > 60u32 {
         return Err(parse.Error.InvalidSyntax);
     }
@@ -244,13 +273,26 @@ func parseRfc3339Bytes(s: in str, bs: in [u8]) -> Result!(DateTime, parse.Error)
         return Ok(dt);
     }
     if (bs[pos] == 43u8 || bs[pos] == 45u8) && pos + 6usize == bs.len() && bs[pos + 3usize] == 58u8 {
-        let oh = parse.toI64(s[pos + 1usize..pos + 3usize])?;
-        let om = parse.toI64(s[pos + 4usize..pos + 6usize])?;
-        if oh < 0i64 || oh > 23i64 || om < 0i64 || om > 59i64 {
+        let oh = cast!(i64)(parseFixedDigits(bs, pos + 1usize, 2usize)?);
+        let om = cast!(i64)(parseFixedDigits(bs, pos + 4usize, 2usize)?);
+        if oh > 23i64 || om > 59i64 {
             return Err(parse.Error.InvalidSyntax);
         }
         var off_secs = oh * 3600i64 + om * 60i64;
         if bs[pos] == 45u8 { off_secs = -off_secs; }
+        if dt.second == 60u8 {
+            let base = DateTime {
+                year: dt.year,
+                month: dt.month,
+                day: dt.day,
+                hour: dt.hour,
+                minute: dt.minute,
+                second: 59u8,
+            };
+            var adj = DateTime.fromUnixSecs(toUnixSecs(base) - off_secs);
+            adj.second = 60u8;
+            return Ok(adj);
+        }
         let utc_secs = toUnixSecs(dt) - off_secs;
         return Ok(DateTime.fromUnixSecs(utc_secs));
     }
@@ -260,5 +302,5 @@ func parseRfc3339Bytes(s: in str, bs: in [u8]) -> Result!(DateTime, parse.Error)
 // Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) and normalizes it to UTC.
 // Returns `Err(parse.Error.InvalidSyntax)` for malformed strings, out-of-range fields, or invalid calendar days.
 pub func DateTime.parseRfc3339(s: in str) -> Result!(DateTime, parse.Error) {
-    return parseRfc3339Bytes(s, s.bytes());
+    return parseRfc3339Bytes(s.bytes());
 }

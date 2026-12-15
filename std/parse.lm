@@ -16,6 +16,7 @@ pub enum Error {
 
 extern "C" {
     func lm_rt_parse_f64(s: in [u8], out: inout f64) -> bool;
+    func lm_rt_parse_f32(s: in [u8], out: inout f32) -> bool;
 }
 
 func bytesToU64(bs: in [u8]) -> Result!(u64, Error) {
@@ -105,8 +106,12 @@ pub func toF64(s: in str) -> Result!(f64, Error) {
 // Parses an IEEE-754 single-precision floating-point number from `s`.
 // Returns `Err(Error.Empty)` if `s` is empty, or `Err(Error.InvalidSyntax)` if parsing fails.
 pub func toF32(s: in str) -> Result!(f32, Error) {
-    let v = toF64(s)?;
-    return Ok(cast!(f32)(v));
+    if s.len() == 0usize { return Err(Error.Empty); }
+    var out: f32 = 0.0f32;
+    if !unsafe(lm_rt_parse_f32(s.bytes(), out)) {
+        return Err(Error.InvalidSyntax);
+    }
+    return Ok(out);
 }
 
 // Parses a boolean literal (`"true"` or `"false"`) from `s`.
@@ -188,6 +193,7 @@ func unquoteBytesInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
             dst[out_n] = wb;
             out_n += 1usize;
         } else {
+            if b == 34u8 { return Err(Error.InvalidSyntax); }
             if out_n >= dst.len() { return Err(Error.BufferTooSmall); }
             dst[out_n] = b;
             out_n += 1usize;

@@ -21,11 +21,13 @@ pub struct Tlv {
 }
 
 // Parses a single DER TLV element from the start of `bs`.
-// Supports short-form lengths (`0..127`) and definite long-form lengths up to 4 octets.
-// Returns `Error.UnexpectedEof` or `Error.InvalidLength` on malformed input.
+// Enforces single-byte tags (rejecting high-tag-number form `tag & 0x1F == 0x1F`) and minimal DER
+// definite lengths (`0..127` in short form, `>= 128` in minimal long form up to 4 octets).
+// Returns `Error.UnexpectedEof`, `Error.UnexpectedTag`, or `Error.InvalidLength` on malformed input.
 pub func readTlv(bs: in [u8]) -> Result!(Tlv, Error) {
     if bs.len() < 2usize { return Err(Error.UnexpectedEof); }
     let tag = bs[0usize];
+    if (tag & 0x1Fu8) == 0x1Fu8 { return Err(Error.UnexpectedTag); }
     let lb = bs[1usize];
     var vstart: usize = 2usize;
     var vlen: usize = 0usize;
@@ -34,13 +36,19 @@ pub func readTlv(bs: in [u8]) -> Result!(Tlv, Error) {
     } else {
         let num_bytes = cast!(usize)(lb & 0x7Fu8);
         if num_bytes == 0usize || num_bytes > 4usize { return Err(Error.InvalidLength); }
-        if bs.len() < 2usize + num_bytes { return Err(Error.UnexpectedEof); }
+        if bs.len() - 2usize < num_bytes { return Err(Error.UnexpectedEof); }
+        // DER requires minimal length encoding: no leading 0x00 byte and value must be >= 128
+        if bs[2usize] == 0u8 { return Err(Error.InvalidLength); }
+        var vlen_u64: u64 = 0u64;
         for i in 0usize..num_bytes {
-            vlen = (vlen << 8usize) | cast!(usize)(bs[2usize + i]);
+            vlen_u64 = (vlen_u64 << 8u64) | cast!(u64)(bs[2usize + i]);
         }
+        if vlen_u64 < 128u64 { return Err(Error.InvalidLength); }
         vstart = 2usize + num_bytes;
+        if vlen_u64 > cast!(u64)(bs.len() - vstart) { return Err(Error.UnexpectedEof); }
+        vlen = cast!(usize)(vlen_u64);
     }
-    if vstart + vlen > bs.len() { return Err(Error.UnexpectedEof); }
+    if vlen > bs.len() - vstart { return Err(Error.UnexpectedEof); }
     return Ok(Tlv {
         tag: tag,
         value_start: vstart,
@@ -64,7 +72,7 @@ func appendU64Ascii(v: u64, dst: inout [u8], pos: inout usize) -> Result!(void, 
         Ok(k) => { n = k; }
         Err(_) => { return Err(Error.BufferTooSmall); }
     }
-    if pos + n > dst.len() { return Err(Error.BufferTooSmall); }
+    if pos > dst.len() || n > dst.len() - pos { return Err(Error.BufferTooSmall); }
     for i in 0usize..n {
         dst[pos] = tmp[i];
         pos += 1usize;
@@ -72,21 +80,28 @@ func appendU64Ascii(v: u64, dst: inout [u8], pos: inout usize) -> Result!(void, 
     return Ok(());
 }
 
-// Decodes DER OID value bytes `bs` into dotted-decimal ASCII in `dst`, returning bytes written.
-// Supports X.690 base-128 VLQ encoding for both the initial `40*X + Y` arc (including `2.40+`) and subsequent arcs.
-// Returns `Error.InvalidOid` on empty/truncated input or `Error.BufferTooSmall` if `dst` is too small.
-pub func decodeOidInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
-    if bs.len() == 0usize { return Err(Error.InvalidOid); }
-    var i: usize = 0usize;
-    var first_val: u64 = 0u64;
-    var first_done = false;
+func readOidSubid(bs: in [u8], i: inout usize) -> Result!(u64, Error) {
+    if i >= bs.len() { return Err(Error.InvalidOid); }
+    if bs[i] == 0x80u8 { return Err(Error.InvalidOid); } // X.690 §8.19.2: non-minimal leading 0x80
+    var val: u64 = 0u64;
     while i < bs.len() {
         let b = bs[i];
         i += 1usize;
-        first_val = (first_val << 7u64) | cast!(u64)(b & 0x7Fu8);
-        if (b & 0x80u8) == 0u8 { first_done = true; break; }
+        if val > 0x01FFFFFFFFFFFFFFu64 { return Err(Error.InvalidOid); } // u64 overflow guard
+        val = (val << 7u64) | cast!(u64)(b & 0x7Fu8);
+        if (b & 0x80u8) == 0u8 { return Ok(val); }
     }
-    if !first_done { return Err(Error.InvalidOid); }
+    return Err(Error.InvalidOid);
+}
+
+// Decodes DER OID value bytes `bs` into dotted-decimal ASCII in `dst`, returning bytes written.
+// Supports X.690 base-128 VLQ encoding for both the initial `40*X + Y` arc (including `2.40+`) and subsequent arcs.
+// Rejects non-minimal leading `0x80` octets and `u64` subidentifier overflow.
+// Returns `Error.InvalidOid` on invalid/truncated input or `Error.BufferTooSmall` if `dst` is too small.
+pub func decodeOidInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if bs.len() == 0usize { return Err(Error.InvalidOid); }
+    var i: usize = 0usize;
+    let first_val = readOidSubid(bs, i)?;
     var arc0: u64 = 0u64;
     var arc1: u64 = 0u64;
     if first_val < 40u64 {
@@ -106,15 +121,7 @@ pub func decodeOidInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
     appendU64Ascii(arc1, dst, pos)?;
 
     while i < bs.len() {
-        var val: u64 = 0u64;
-        var finished = false;
-        while i < bs.len() {
-            let b = bs[i];
-            i += 1usize;
-            val = (val << 7u64) | cast!(u64)(b & 0x7Fu8);
-            if (b & 0x80u8) == 0u8 { finished = true; break; }
-        }
-        if !finished { return Err(Error.InvalidOid); }
+        let val = readOidSubid(bs, i)?;
         if pos >= dst.len() { return Err(Error.BufferTooSmall); }
         dst[pos] = 46u8; pos += 1usize;
         appendU64Ascii(val, dst, pos)?;
@@ -131,19 +138,31 @@ pub func decodeOid(bs: in [u8]) -> Result!(String, Error) {
 }
 
 func lenHeaderSize(vlen: usize) -> usize {
-    if vlen < 128usize { return 1usize; }
-    if vlen < 256usize { return 2usize; }
-    if vlen < 65536usize { return 3usize; }
-    if vlen < 16777216usize { return 4usize; }
-    return 5usize;
+    let v = cast!(u64)(vlen);
+    if v < 128u64 { return 1usize; }
+    if v < 256u64 { return 2usize; }
+    if v < 65536u64 { return 3usize; }
+    if v < 16777216u64 { return 4usize; }
+    if v < 4294967296u64 { return 5usize; }
+    if v < 1099511627776u64 { return 6usize; }
+    if v < 281474976710656u64 { return 7usize; }
+    if v < 72057594037927936u64 { return 8usize; }
+    return 9usize;
 }
 
 // Writes a DER TLV element with identifier `tag` and value payload `val` into `dst`, returning bytes written.
-// Returns `Error.BufferTooSmall` if `dst` cannot hold the encoded element.
+// Returns `Error.UnexpectedTag` on high-tag-number tags (`tag & 0x1F == 0x1F`), `Error.InvalidLength` if
+// `val.len()` exceeds 32-bit DER length bounds, or `Error.BufferTooSmall` if `dst` cannot hold the element.
 pub func writeTlvInto(tag: u8, val: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
+    if (tag & 0x1Fu8) == 0x1Fu8 { return Err(Error.UnexpectedTag); }
+    let vlen_u64 = cast!(u64)(val.len());
+    if vlen_u64 > 0xFFFFFFFFu64 { return Err(Error.InvalidLength); }
     let lh = lenHeaderSize(val.len());
-    let total = 1usize + lh + val.len();
-    if dst.len() < total { return Err(Error.BufferTooSmall); }
+    let hdr_len = 1usize + lh;
+    if dst.len() < hdr_len || val.len() > dst.len() - hdr_len {
+        return Err(Error.BufferTooSmall);
+    }
+    let total = hdr_len + val.len();
     dst[0usize] = tag;
     if lh == 1usize {
         dst[1usize] = cast!(u8)(val.len());
@@ -151,12 +170,12 @@ pub func writeTlvInto(tag: u8, val: in [u8], dst: inout [u8]) -> Result!(usize, 
         let nb = lh - 1usize;
         dst[1usize] = cast!(u8)(0x80usize | nb);
         for i in 0usize..nb {
-            let shift = (nb - 1usize - i) * 8usize;
-            dst[2usize + i] = cast!(u8)((val.len() >> shift) & 0xFFusize);
+            let shift = cast!(u64)((nb - 1usize - i) * 8usize);
+            dst[2usize + i] = cast!(u8)((vlen_u64 >> shift) & 0xFFu64);
         }
     }
     for i in 0usize..val.len() {
-        dst[1usize + lh + i] = val[i];
+        dst[hdr_len + i] = val[i];
     }
     return Ok(total);
 }
@@ -164,6 +183,7 @@ pub func writeTlvInto(tag: u8, val: in [u8], dst: inout [u8]) -> Result!(usize, 
 // Appends a DER TLV element with identifier `tag` and value payload `val` onto `dst`.
 pub func appendTlv(dst: inout List!(u8), tag: u8, val: in [u8]) {
     dst.push(tag);
+    let vlen_u64 = cast!(u64)(val.len());
     let lh = lenHeaderSize(val.len());
     if lh == 1usize {
         dst.push(cast!(u8)(val.len()));
@@ -171,8 +191,8 @@ pub func appendTlv(dst: inout List!(u8), tag: u8, val: in [u8]) {
         let nb = lh - 1usize;
         dst.push(cast!(u8)(0x80usize | nb));
         for i in 0usize..nb {
-            let shift = (nb - 1usize - i) * 8usize;
-            dst.push(cast!(u8)((val.len() >> shift) & 0xFFusize));
+            let shift = cast!(u64)((nb - 1usize - i) * 8usize);
+            dst.push(cast!(u8)((vlen_u64 >> shift) & 0xFFu64));
         }
     }
     for i in 0usize..val.len() {

@@ -83,4 +83,22 @@ func testErrorCases() {
     // Invalid base64 inside PEM
     let _ = assert.isErr(decode("-----BEGIN CERT-----\n!!!not-base64!!!\n-----END CERT-----\n"), "bad b64");
     let _ = assert.isErr(decode("-----BEGIN CERT-----\nZm9\n-----END CERT-----\n"), "bad b64 len");
+
+    // Reject embedded '-----' dashes in PEM labels
+    let _ = assert.isErr(decode("-----BEGIN FOO-----BAR-----\nZm9v\n-----END FOO-----BAR-----\n"), "embedded dashes");
+    let _ = assert.isErr(decode("-----BEGIN ----------\nZm9v\n-----END ----------\n"), "all dashes");
+}
+
+@test
+func testUnclosedBeginDoesNotSwallowSubsequentBlock() {
+    let src = "-----BEGIN UNCLOSED-----\nnot-base64-junk\n-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n";
+    let dec = assert.isOk(decode(src), "subsequent valid block decoded");
+    assert.eqStr(dec.block_type, "CERTIFICATE", "subsequent block type");
+    assert.eqBytes(dec.bytes, "foo".bytes(), "subsequent block bytes");
+
+    // Also recover after mismatched END followed by valid block
+    let src2 = "-----BEGIN OLD-----\nZm9v\n-----END WRONG-----\n-----BEGIN REAL KEY-----\nYmFy\n-----END REAL KEY-----\n";
+    let dec2 = assert.isOk(decode(src2), "valid block after mismatched end");
+    assert.eqStr(dec2.block_type, "REAL KEY", "real key type");
+    assert.eqBytes(dec2.bytes, "bar".bytes(), "real key bytes");
 }

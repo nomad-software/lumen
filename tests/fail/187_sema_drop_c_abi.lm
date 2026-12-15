@@ -1,0 +1,17 @@
+// EXPECT_ERROR: C-ABI-safe
+@layout(C)
+struct WithDrop {
+    x: i32,
+}
+
+func drop(self: inout WithDrop) {
+    self.x = 0;
+}
+
+export "C" func take_drop(w: own WithDrop) {
+    let _ = w.x;
+}
+
+func main() -> i32 {
+    return 0;
+}

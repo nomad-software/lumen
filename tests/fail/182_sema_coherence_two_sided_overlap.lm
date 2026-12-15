@@ -1,0 +1,19 @@
+// EXPECT_ERROR: overlapping
+interface Tag {
+    func tag(self: in Self) -> i32;
+}
+
+struct Pair!(A, B) {
+    a: A,
+    b: B,
+}
+
+func tag!(T)(self: in Pair!(T, i32)) -> i32 { return self.b; }
+func tag!(U)(self: in Pair!(i32, U)) -> i32 { return self.a; }
+
+impl!(T) Tag for Pair!(T, i32);
+impl!(U) Tag for Pair!(i32, U);
+
+func main() -> i32 {
+    return 0;
+}

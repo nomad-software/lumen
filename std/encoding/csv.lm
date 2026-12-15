@@ -4,6 +4,7 @@
 pub enum Error {
     UnterminatedQuote, // A quoted field reached end-of-input without a closing `"` delimiter.
     UnexpectedQuote,   // A `"` appeared inside an unquoted field or non-delimiter bytes followed a closing `"`.
+    InvalidDelimiter,  // Delimiter must be a non-NUL ASCII byte other than `"`, `\r`, or `\n`.
 }
 
 // Streaming RFC 4180 CSV parser with a configurable single-byte field delimiter.
@@ -24,9 +25,18 @@ pub func Reader.new(s: in str) -> Reader {
     return Reader { data: copyBytes(s.bytes()), pos: 0usize, delim: 44u8 }; // ','
 }
 
+func isValidDelimiter(delim: u8) -> bool {
+    if delim == 0u8 || delim >= 128u8 { return false; }
+    if delim == 34u8 || delim == 10u8 || delim == 13u8 { return false; }
+    return true;
+}
+
 // Sets the single-byte field delimiter (for example `';'` or `'\t'`) used by `self`.
-pub func setDelimiter(self: inout Reader, delim: u8) {
+// Returns `Error.InvalidDelimiter` if `delim` is NUL, non-ASCII (>= 0x80), `"`, `\r`, or `\n`.
+pub func setDelimiter(self: inout Reader, delim: u8) -> Result!(void, Error) {
+    if !isValidDelimiter(delim) { return Err(Error.InvalidDelimiter); }
     self.delim = delim;
+    return Ok(());
 }
 
 // Parses and returns the next CSV record, or `Ok(None)` at end of input.

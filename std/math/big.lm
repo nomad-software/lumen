@@ -1,6 +1,7 @@
 // Arbitrary-precision signed integers (base 2^32 limbs, little-endian).
 
-import std.cmp.{Ordering, isLess, isEqual, isGreater, ofUsize, ofU64};
+import std.cmp.{Eq, Ord, Ordering, isLess, isEqual, isGreater, ofUsize, ofU64};
+import std.mem.{Clone};
 
 // Arbitrary-precision signed integer stored in canonical sign-magnitude base-2^32 form.
 pub struct BigInt {
@@ -118,6 +119,15 @@ pub func cmp(self: in BigInt, other: in BigInt) -> Ordering {
     }
     return m;
 }
+
+// Returns `true` if `self` and `other` represent the same integer value.
+pub func eq(self: in BigInt, other: in BigInt) -> bool {
+    return self.cmp(other).isEqual();
+}
+
+impl Eq for BigInt;
+impl Ord for BigInt;
+impl Clone for BigInt;
 
 func addMag(a: in BigInt, b: in BigInt) -> BigInt {
     var n = a.limbs.len();

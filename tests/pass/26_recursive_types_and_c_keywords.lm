@@ -1,0 +1,127 @@
+// EXPECT_EXIT: 0
+// EXPECT_STDOUT: list=6 tree=10 rc=42 expr=9 kw=13
+
+import std.io;
+
+struct Node {
+    val: i32,
+    next: Option!(Alloc!(Node)),
+}
+
+func sumList(n: in Node) -> i32 {
+    var acc = n.val;
+    match n.next {
+        Some(nx) => {
+            nx.withRef(func(child: in Node) {
+                acc += sumList(child);
+            });
+        }
+        None => {}
+    }
+    return acc;
+}
+
+struct Tree {
+    val: i32,
+    kids: List!(Tree),
+}
+
+func sumTree(t: in Tree) -> i32 {
+    var acc = t.val;
+    for i in 0usize..t.kids.len() {
+        t.kids.withRef(i, func(ch: in Tree) {
+            acc += sumTree(ch);
+        });
+    }
+    return acc;
+}
+
+struct RcNode {
+    val: i32,
+    next: Option!(Rc!(RcNode)),
+}
+
+func sumRc(r: in RcNode) -> i32 {
+    var acc = r.val;
+    match r.next {
+        Some(rn) => { rn.with(func(x: in RcNode) { acc += sumRc(x); }); }
+        None => {}
+    }
+    return acc;
+}
+
+enum Expr {
+    Lit(i32),
+    Add(Alloc!(Expr), Alloc!(Expr)),
+}
+
+func evalExpr(e: in Expr) -> i32 {
+    match e {
+        Expr.Lit(v) => { return v; }
+        Expr.Add(a, b) => {
+            var va = 0;
+            var vb = 0;
+            a.withRef(func(ea: in Expr) { va = evalExpr(ea); });
+            b.withRef(func(eb: in Expr) { vb = evalExpr(eb); });
+            return va + vb;
+        }
+    }
+}
+
+struct CKeywords {
+    short: i32,
+    long: i32,
+    double: i32,
+    default: i32,
+    register: i32,
+    restrict: i32,
+    inline: i32,
+    errno: i32,
+    stdin: i32,
+    stdout: i32,
+    stderr: i32,
+    linux: i32,
+    unix: i32,
+    volatile: String,
+}
+
+func main() -> i32 {
+    let n3 = Node { val: 3, next: None };
+    let n2 = Node { val: 2, next: Some(Alloc.new!(Node)(n3)) };
+    let n1 = Node { val: 1, next: Some(Alloc.new!(Node)(n2)) };
+    let ls = sumList(n1);
+
+    var root = Tree { val: 1, kids: List.new!(Tree)() };
+    root.kids.push(Tree { val: 4, kids: List.new!(Tree)() });
+    root.kids.push(Tree { val: 5, kids: List.new!(Tree)() });
+    var ts = 0;
+    // Verify recursive List!(Tree) is Send across scope/spawn
+    scope {
+        spawn {
+            ts = sumTree(root);
+        }
+    }
+
+    let rtail = Rc.new!(RcNode)(RcNode { val: 40, next: None });
+    let rhead = RcNode { val: 2, next: Some(rtail.clone()) };
+    let rsum = sumRc(rhead);
+
+    let ex = Expr.Add(
+        Alloc.new!(Expr)(Expr.Lit(4)),
+        Alloc.new!(Expr)(Expr.Lit(5)),
+    );
+    let ev = evalExpr(ex);
+
+    var kw = CKeywords {
+        short: 1, long: 1, double: 1, default: 1,
+        register: 1, restrict: 1, inline: 1, errno: 1,
+        stdin: 1, stdout: 1, stderr: 1, linux: 1, unix: 1,
+        volatile: String.from("ok"),
+    };
+    let CKeywords { short, long, double, default, register, restrict, inline, errno, stdin, stdout, stderr, linux, unix, volatile } = kw;
+    let kw_sum = short + long + double + default + register + restrict + inline + errno + stdin + stdout + stderr + linux + unix;
+    if volatile.len() != 2usize { return 2; }
+
+    io.printf("list=%d tree=%d rc=%d expr=%d kw=%d\n", ls, ts, rsum, ev, kw_sum);
+    return 0;
+}

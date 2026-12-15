@@ -8,7 +8,10 @@ import sema.{semaNew, semaCheck};
 import borrow.{borrowCheck};
 import ir.{irProgramNew, irBuild};
 import codegen_c.{CodegenOpts, codegenEmitC11};
-import test_runner.{TestCliOpts, runTestCommand, BenchCliOpts, runBenchCommand};
+import test_runner.{
+    CcInvokeOpts, tempPathPrefix, invokeCCompiler,
+    TestCliOpts, runTestCommand, BenchCliOpts, runBenchCommand
+};
 import fmt_tool.{runFmtCommand};
 import doc_tool.{runDocCommand};
 import lsp_tool.{runLspCommand};
@@ -52,6 +55,21 @@ func printUsage() {
     io.eprintf("  -L <dir>               Add C library search path (repeatable)\n");
 }
 
+func resolveExeDir(argv0: in str) -> String {
+    if strings.contains(argv0, "/") {
+        return path.parent(argv0);
+    }
+    match fs.readLink("/proc/self/exe") {
+        Ok(exe_path) => {
+            if exe_path.len() > 0usize {
+                return path.parent(exe_path);
+            }
+        }
+        Err(_) => {}
+    }
+    return path.parent(argv0);
+}
+
 func findRuntimeDir(argv0: in str, override: in str) -> String {
     if override.len() > 0usize {
         return String.from(override);
@@ -59,7 +77,7 @@ func findRuntimeDir(argv0: in str, override: in str) -> String {
     if fs.isFile("runtime/lumen_rt.h") {
         return String.from("runtime");
     }
-    let exe_dir = path.parent(argv0);
+    let exe_dir = resolveExeDir(argv0);
     let c1 = path.join(exe_dir, "runtime");
     let h1 = path.join(c1, "lumen_rt.h");
     if fs.isFile(h1) {
@@ -81,7 +99,7 @@ func findStdDir(argv0: in str, override: in str) -> String {
     if fs.isDir("std") {
         return String.from("std");
     }
-    let exe_dir = path.parent(argv0);
+    let exe_dir = resolveExeDir(argv0);
     let c1 = path.join(exe_dir, "std");
     if fs.isDir(c1) {
         return c1;
@@ -386,6 +404,10 @@ func main() -> i32 {
     }
 
     if is_test {
+        if emit_c_only || emit_c_path.len() > 0usize || out_path.len() > 0usize || bench_debug {
+            io.eprintf("error: '-o', '--emit-c', '--emit-c-only', and '--debug' are not supported for 'lumen test'\n");
+            return 1;
+        }
         var target = entry_path;
         if target.len() == 0usize {
             target = String.from(".");
@@ -411,8 +433,8 @@ func main() -> i32 {
     }
 
     if is_bench {
-        if deterministic || has_seed {
-            io.eprintf("error: --deterministic and --seed are not supported for 'lumen bench'\n");
+        if deterministic || has_seed || emit_c_only || emit_c_path.len() > 0usize || out_path.len() > 0usize {
+            io.eprintf("error: --deterministic, --seed, -o, --emit-c, and --emit-c-only are not supported for 'lumen bench'\n");
             return 1;
         }
         var target = entry_path;
@@ -439,6 +461,14 @@ func main() -> i32 {
         return runBenchCommand(bopts);
     }
 
+    if is_run && emit_c_only {
+        io.eprintf("error: '--emit-c-only' is not supported for 'lumen run'\n");
+        return 1;
+    }
+    if deterministic || has_seed || filter_pat.len() > 0usize || bench_debug {
+        io.eprintf("error: '--deterministic', '--seed', '--filter', and '--debug' are only valid for 'lumen test'/'lumen bench'\n");
+        return 1;
+    }
     if entry_path.len() == 0usize {
         io.eprintf("error: missing input path\n");
         return 1;
@@ -501,7 +531,7 @@ func main() -> i32 {
     var rm_c = false;
     var c_tmp: Option!(fs.TempFile) = None;
     if c_file.len() == 0usize {
-        match fs.TempFile.create("/tmp/lumen_c_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_c_")) {
             Ok(tf) => {
                 var t = tf;
                 if !writeAllToFile(t.file, c_out.bytes()) {
@@ -532,7 +562,7 @@ func main() -> i32 {
     var bin_path = out_path;
     var bin_tmp: Option!(fs.TempFile) = None;
     if is_run && bin_path.len() == 0usize {
-        match fs.TempFile.create("/tmp/lumen_bin_") {
+        match fs.TempFile.create(tempPathPrefix("lumen_bin_")) {
             Ok(tf) => {
                 var t = tf;
                 let _ = fs.close(t.file);
@@ -562,84 +592,24 @@ func main() -> i32 {
     }
 
     let rt_dir = findRuntimeDir(argv0, runtime_override);
-    let inc_flag = fmt.sprintf("-I%s", rt_dir);
-
-    var cc = cc_override;
-    if cc.len() == 0usize && mf.cc.len() > 0usize {
-        cc = String.from(mf.cc);
-    }
-    if cc.len() == 0usize {
-        match os.getenv("CC") {
-            Some(env_cc) => {
-                if env_cc.len() > 0usize {
-                    cc = env_cc;
-                } else {
-                    cc = String.from("cc");
-                }
-            }
-            None => {
-                cc = String.from("cc");
-            }
-        }
-    }
-
-    var cc_cmd = process.Command.new(cc);
-    cc_cmd.arg("-std=c11");
-    cc_cmd.arg("-fno-strict-aliasing");
-    if release {
-        cc_cmd.arg("-O2");
-    } else {
-        cc_cmd.arg("-O0");
-        cc_cmd.arg("-g");
-    }
-    cc_cmd.arg(inc_flag);
-    for k in 0usize..mf.cflags.len() {
-        mf.cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-    }
-    for k in 0usize..cflags.len() {
-        cflags.withRef(k, func(f: in String) { cc_cmd.arg(f); });
-    }
-    if rm_c || !strings.endsWith(c_file, ".c") {
-        cc_cmd.arg("-x");
-        cc_cmd.arg("c");
-        cc_cmd.arg(c_file);
-    } else {
-        cc_cmd.arg(c_file);
-    }
-    cc_cmd.arg("-o");
-    cc_cmd.arg(bin_path);
-    for k in 0usize..mf.libdirs.len() {
-        mf.libdirs.withRef(k, func(ld: in String) {
-            let fl = fmt.sprintf("-L%s", ld);
-            cc_cmd.arg(fl);
-        });
-    }
-    for k in 0usize..libdirs.len() {
-        libdirs.withRef(k, func(ld: in String) {
-            let fl = fmt.sprintf("-L%s", ld);
-            cc_cmd.arg(fl);
-        });
-    }
-    for k in 0usize..mf.libs.len() {
-        mf.libs.withRef(k, func(lb: in String) {
-            let fl = fmt.sprintf("-l%s", lb);
-            cc_cmd.arg(fl);
-        });
-    }
-    for k in 0usize..libs.len() {
-        libs.withRef(k, func(lb: in String) {
-            let fl = fmt.sprintf("-l%s", lb);
-            cc_cmd.arg(fl);
-        });
-    }
-    cc_cmd.arg("-lpthread");
-    cc_cmd.arg("-lm");
+    let cc_opts = CcInvokeOpts {
+        cc_override: cc_override,
+        runtime_dir: rt_dir,
+        c_file: c_file,
+        force_c_lang: rm_c,
+        out_bin: bin_path.clone(),
+        release: release,
+        deterministic: false,
+        cflags: cflags,
+        libdirs: libdirs,
+        libs: libs,
+    };
 
     var cc_rc = 1;
-    match cc_cmd.run() {
-        Ok(st) => { cc_rc = st.code; }
+    match invokeCCompiler(cc_opts, mf) {
+        Ok(rc) => { cc_rc = rc; }
         Err(msg) => {
-            io.eprintf("error: failed to invoke C compiler '%s': %s\n", cc, msg);
+            io.eprintf("error: %s\n", msg);
             dispose(c_tmp);
             dispose(bin_tmp);
             return 1;
@@ -654,7 +624,11 @@ func main() -> i32 {
     }
 
     if is_run {
-        var run_cmd = process.Command.new(bin_path);
+        var exec_path = bin_path.clone();
+        if !strings.contains(exec_path, "/") {
+            exec_path = fmt.sprintf("./%s", bin_path);
+        }
+        var run_cmd = process.Command.new(exec_path);
         for k in 0usize..prog_args.len() {
             prog_args.withRef(k, func(pa: in String) { run_cmd.arg(pa); });
         }

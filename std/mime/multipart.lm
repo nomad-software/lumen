@@ -24,8 +24,19 @@ pub struct Writer {
     buf: List!(u8),
 }
 
+func hasCrlf(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 { return true; }
+    }
+    return false;
+}
+
 // Creates a new `Writer` that delimits parts with `boundary`.
+// Panics if `boundary` is empty or contains CR/LF characters.
 pub func Writer.new(boundary: in str) -> Writer {
+    if boundary.len() == 0usize || hasCrlf(boundary.bytes()) {
+        panic("multipart.Writer.new: invalid boundary");
+    }
     return Writer { boundary: String.from(boundary), buf: List.new!(u8)() };
 }
 
@@ -37,25 +48,39 @@ func pushStr(dst: inout List!(u8), s: in str) {
     pushBytes(dst, s.bytes());
 }
 
+func pushEscapedQuoted(dst: inout List!(u8), bs: in [u8]) {
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 34u8 || b == 92u8 { dst.push(92u8); }
+        dst.push(b);
+    }
+}
+
 // Appends a plain text form field named `name` with value `val` to the multipart body.
+// Panics if `name` contains CR/LF characters.
 pub func writeField(self: inout Writer, name: in str, val: in str) {
+    if hasCrlf(name.bytes()) { panic("multipart.writeField: CR/LF in field name"); }
     pushStr(self.buf, "--");
     pushStr(self.buf, self.boundary);
     pushStr(self.buf, "\r\nContent-Disposition: form-data; name=\"");
-    pushStr(self.buf, name);
+    pushEscapedQuoted(self.buf, name.bytes());
     pushStr(self.buf, "\"\r\n\r\n");
     pushStr(self.buf, val);
     pushStr(self.buf, "\r\n");
 }
 
 // Appends a file upload part with field `name`, `filename`, `content_type`, and raw byte payload `data`.
+// Panics if `name`, `filename`, or `content_type` contains CR/LF characters.
 pub func writeFile(self: inout Writer, name: in str, filename: in str, content_type: in str, data: in [u8]) {
+    if hasCrlf(name.bytes()) || hasCrlf(filename.bytes()) || hasCrlf(content_type.bytes()) {
+        panic("multipart.writeFile: CR/LF in part header field");
+    }
     pushStr(self.buf, "--");
     pushStr(self.buf, self.boundary);
     pushStr(self.buf, "\r\nContent-Disposition: form-data; name=\"");
-    pushStr(self.buf, name);
+    pushEscapedQuoted(self.buf, name.bytes());
     pushStr(self.buf, "\"; filename=\"");
-    pushStr(self.buf, filename);
+    pushEscapedQuoted(self.buf, filename.bytes());
     pushStr(self.buf, "\"\r\nContent-Type: ");
     pushStr(self.buf, content_type);
     pushStr(self.buf, "\r\n\r\n");
@@ -73,74 +98,150 @@ pub func finish(self: own Writer) -> List!(u8) {
     return out;
 }
 
-func isParamKeyChar(b: u8) -> bool {
-    return ascii.isAlphaNum(b) || b == 95u8 || b == 45u8;
+func isLws(b: u8) -> bool {
+    return b == 32u8 || b == 9u8;
 }
 
-func extractQuotedParamBytes(lbs: in [u8], key: in str) -> String {
-    var pat = String.from(key);
-    pat.pushStr("=\"");
-    var offset: usize = 0usize;
-    while offset < lbs.len() {
-        let rem = sliceStr(lbs, offset, lbs.len());
-        match strings.find(rem, pat) {
-            None => { return String.new(); }
-            Some(rel) => {
-                let idx = offset + rel;
-                if idx == 0usize || !isParamKeyChar(lbs[idx - 1usize]) {
-                    let start = idx + pat.len();
-                    let rest = sliceStr(lbs, start, lbs.len());
-                    match strings.find(rest, "\"") {
-                        Some(end) => { return sliceStr(rest.bytes(), 0usize, end); }
-                        None => { return String.new(); }
-                    }
+func parseDispositionParamsBytes(bs: in [u8], out_name: inout String, out_filename: inout String) {
+    var pos: usize = 0usize;
+    // Skip disposition-type up to first ';'
+    while pos < bs.len() && bs[pos] != 59u8 { pos += 1usize; }
+    while pos < bs.len() {
+        if bs[pos] == 59u8 { pos += 1usize; }
+        while pos < bs.len() && isLws(bs[pos]) { pos += 1usize; }
+        let kstart = pos;
+        while pos < bs.len() && bs[pos] != 61u8 && bs[pos] != 59u8 { pos += 1usize; }
+        var kend = pos;
+        while kend > kstart && isLws(bs[kend - 1usize]) { kend -= 1usize; }
+        if pos >= bs.len() || bs[pos] != 61u8 { continue; }
+        pos += 1usize; // skip '='
+        while pos < bs.len() && isLws(bs[pos]) { pos += 1usize; }
+
+        var val_bytes = List.new!(u8)();
+        if pos < bs.len() && bs[pos] == 34u8 {
+            // Quoted string
+            pos += 1usize;
+            while pos < bs.len() {
+                let c = bs[pos];
+                if c == 92u8 && pos + 1usize < bs.len() {
+                    val_bytes.push(bs[pos + 1usize]);
+                    pos += 2usize;
+                } else if c == 34u8 {
+                    pos += 1usize;
+                    break;
+                } else {
+                    val_bytes.push(c);
+                    pos += 1usize;
                 }
-                offset = idx + 1usize;
             }
+            // Advance to next ';'
+            while pos < bs.len() && bs[pos] != 59u8 { pos += 1usize; }
+        } else {
+            let vstart = pos;
+            while pos < bs.len() && bs[pos] != 59u8 { pos += 1usize; }
+            var vend = pos;
+            while vend > vstart && isLws(bs[vend - 1usize]) { vend -= 1usize; }
+            for k in vstart..vend { val_bytes.push(bs[k]); }
+        }
+
+        var key_str = String.new();
+        match String.fromUtf8(bs[kstart..kend]) {
+            Ok(s) => { key_str = s; }
+            Err(_) => { continue; }
+        }
+        var val_str = String.new();
+        match String.fromUtf8(val_bytes) {
+            Ok(s) => { val_str = s; }
+            Err(_) => { continue; }
+        }
+        if ascii.equalIgnoreCase(key_str, "name") {
+            out_name = val_str;
+        } else if ascii.equalIgnoreCase(key_str, "filename") {
+            out_filename = val_str;
         }
     }
-    return String.new();
 }
 
-func extractQuotedParam(line: in str, key: in str) -> String {
-    return extractQuotedParamBytes(line.bytes(), key);
-}
-
-func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
-    return String.fromUtf8(bs[lo..hi]).orPanic("mp utf8");
+// Finds the next exact boundary line (`--<boundary>` at start of body or immediately after `\n`)
+// followed either by `--` (closing) or optional linear whitespace and `\r\n`/`\n`.
+// Returns `Some((boundary_start, after_delim_pos, is_closing))`.
+func findNextBoundary(body: in [u8], delim: in [u8], from: usize) -> Option!((usize, usize, bool)) {
+    var search = from;
+    let dlen = delim.len();
+    while search < body.len() {
+        var rel: usize = 0usize;
+        match bytes.find(body[search..body.len()], delim) {
+            Some(r) => { rel = r; }
+            None => { return None; }
+        }
+        let idx = search + rel;
+        let at_line_start = (idx == 0usize) || (body[idx - 1usize] == 10u8);
+        if at_line_start {
+            var after = idx + dlen;
+            var is_close = false;
+            if after + 2usize <= body.len() && body[after] == 45u8 && body[after + 1usize] == 45u8 {
+                is_close = true;
+                after += 2usize;
+            }
+            var p = after;
+            while p < body.len() && isLws(body[p]) { p += 1usize; }
+            if is_close {
+                if p == body.len() {
+                    return Some((idx, p, true));
+                }
+                if p + 2usize <= body.len() && body[p] == 13u8 && body[p + 1usize] == 10u8 {
+                    return Some((idx, p + 2usize, true));
+                }
+                if body[p] == 10u8 {
+                    return Some((idx, p + 1usize, true));
+                }
+            } else {
+                if p + 2usize <= body.len() && body[p] == 13u8 && body[p + 1usize] == 10u8 {
+                    return Some((idx, p + 2usize, false));
+                }
+                if p < body.len() && body[p] == 10u8 {
+                    return Some((idx, p + 1usize, false));
+                }
+            }
+        }
+        search = idx + 1usize;
+    }
+    return None;
 }
 
 // Parses a `multipart/form-data` body delimited by `boundary` into a list of `Part` values.
-// Supports both CRLF and LF line endings. Returns `Err` if `boundary` is empty, the body is
-// missing its closing boundary, or a part header block is malformed or invalid UTF-8.
+// Supports both CRLF and LF line endings, exact boundary matching, and RFC-compliant parameter lexing.
+// Returns `Err` if `boundary` is empty or contains CR/LF, if the closing `--<boundary>--` delimiter is missing,
+// or if a part header block is malformed or invalid UTF-8.
 pub func parseParts(body: in [u8], boundary: in str) -> Result!(List!(Part), String) {
     var out = List.new!(Part)();
     if boundary.len() == 0usize { return Err(String.from("empty boundary")); }
+    if hasCrlf(boundary.bytes()) { return Err(String.from("invalid boundary")); }
     var delim = String.from("--");
     delim.pushStr(boundary);
-    let dlen = delim.len();
 
     var pos: usize = 0usize;
-    match bytes.find(body, delim.bytes()) {
-        None => { return Ok(out); }
-        Some(first) => { pos = first + dlen; }
+    var is_closing = false;
+    match findNextBoundary(body, delim.bytes(), 0usize) {
+        None => { return Err(String.from("unterminated multipart body: missing closing boundary")); }
+        Some(found) => {
+            let (_, next_pos, closing) = found;
+            pos = next_pos;
+            is_closing = closing;
+        }
     }
 
-    while pos < body.len() {
-        // Closing boundary "--"
-        if pos + 2usize <= body.len() && body[pos] == 45u8 && body[pos + 1usize] == 45u8 {
-            break;
-        }
-        // Skip CRLF after boundary
-        if pos + 2usize <= body.len() && body[pos] == 13u8 && body[pos + 1usize] == 10u8 {
-            pos += 2usize;
-        } else if pos < body.len() && body[pos] == 10u8 {
-            pos += 1usize;
-        }
-        // Find next boundary
-        var next_b: usize = body.len();
-        match bytes.find(body[pos..body.len()], delim.bytes()) {
-            Some(rel) => { next_b = pos + rel; }
+    while !is_closing {
+        var next_b: usize = 0usize;
+        var next_after: usize = 0usize;
+        var next_close = false;
+        match findNextBoundary(body, delim.bytes(), pos) {
+            Some(found) => {
+                let (bidx, bafter, bclose) = found;
+                next_b = bidx;
+                next_after = bafter;
+                next_close = bclose;
+            }
             None => { return Err(String.from("unterminated multipart body")); }
         }
         var part_end = next_b;
@@ -149,7 +250,7 @@ pub func parseParts(body: in [u8], boundary: in str) -> Result!(List!(Part), Str
         } else if part_end > pos && body[part_end - 1usize] == 10u8 {
             part_end -= 1usize;
         }
-        // Split headers from part body on \r\n\r\n
+        // Split headers from part body on \r\n\r\n or \n\n
         var hdr_end = pos;
         var data_start = pos;
         match bytes.find(body[pos..part_end], "\r\n\r\n".bytes()) {
@@ -179,8 +280,7 @@ pub func parseParts(body: in [u8], boundary: in str) -> Result!(List!(Part), Str
             });
             if !has_col { continue; }
             if ascii.equalIgnoreCase(hk, "Content-Disposition") {
-                name = extractQuotedParam(hv, "name");
-                filename = extractQuotedParam(hv, "filename");
+                parseDispositionParamsBytes(hv.bytes(), name, filename);
             } else if ascii.equalIgnoreCase(hk, "Content-Type") {
                 ctype = hv;
             }
@@ -188,7 +288,8 @@ pub func parseParts(body: in [u8], boundary: in str) -> Result!(List!(Part), Str
         var pbody = List.withCap!(u8)(part_end - data_start);
         for k in data_start..part_end { pbody.push(body[k]); }
         out.push(Part { name: name, filename: filename, content_type: ctype, body: pbody });
-        pos = next_b + dlen;
+        pos = next_after;
+        is_closing = next_close;
     }
     return Ok(out);
 }

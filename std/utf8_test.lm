@@ -124,6 +124,26 @@ func test_decode_char_checked_invalid_byte() {
     assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4a), "bad4a"))), 1i64, "bad4a -> InvalidByte");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4b), "bad4b"))), 1i64, "bad4b -> InvalidByte");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(bad4c), "bad4c"))), 1i64, "bad4c -> InvalidByte");
+
+    // Truncated sequences with ALREADY invalid continuation bytes or invalid prefixes must NOT report UnexpectedEof
+    let trunc_bad3: [2]u8 = [0xE2u8, 0x20u8];
+    let trunc_bad4a: [2]u8 = [0xF0u8, 0x20u8];
+    let trunc_bad4b: [3]u8 = [0xF0u8, 0x9Fu8, 0x20u8];
+    let lead_c0: [1]u8 = [0xC0u8];
+    let lead_f5: [1]u8 = [0xF5u8];
+    let trunc_ov3: [2]u8 = [0xE0u8, 0x80u8];
+    let trunc_sur3: [2]u8 = [0xEDu8, 0xA0u8];
+    let trunc_ov4: [2]u8 = [0xF0u8, 0x80u8];
+    let trunc_oor4: [2]u8 = [0xF4u8, 0x90u8];
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_bad3), "trunc_bad3"))), 1i64, "[0xE2, 0x20] -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_bad4a), "trunc_bad4a"))), 1i64, "[0xF0, 0x20] -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_bad4b), "trunc_bad4b"))), 1i64, "[0xF0, 0x9F, 0x20] -> InvalidByte");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(lead_c0), "lead_c0"))), 3i64, "[0xC0] -> Overlong (not EOF)");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(lead_f5), "lead_f5"))), 5i64, "[0xF5] -> OutOfRange (not EOF)");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_ov3), "trunc_ov3"))), 3i64, "[0xE0, 0x80] -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_sur3), "trunc_sur3"))), 4i64, "[0xED, 0xA0] -> Surrogate");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_ov4), "trunc_ov4"))), 3i64, "[0xF0, 0x80] -> Overlong");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(decodeCharChecked(trunc_oor4), "trunc_oor4"))), 5i64, "[0xF4, 0x90] -> OutOfRange");
 }
 
 @test

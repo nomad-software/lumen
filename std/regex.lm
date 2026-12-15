@@ -4,6 +4,7 @@
 // and lazy forms), alternation `|`, and capturing/non-capturing groups `(...)` / `(?:...)`.
 
 import std.ascii;
+import std.utf8;
 
 // Errors returned when compiling an invalid regular expression pattern.
 pub enum Error {
@@ -123,6 +124,9 @@ pub struct Regex {
     num_groups: usize,
 }
 
+const MAX_PROG_INSTS: usize = 8192usize;
+const MAX_PARSE_DEPTH: usize = 128usize;
+
 // Recursive descent compiler -> PikeVM bytecode
 struct Compiler {
     pat: List!(u8),
@@ -130,26 +134,16 @@ struct Compiler {
     prog: List!(Inst),
     classes: List!(CharClass),
     num_groups: usize,
+    depth: usize,
 }
 
-func emitInst(c: inout Compiler, inst: Inst) -> usize {
+func emitInst(c: inout Compiler, inst: Inst) -> Result!(usize, Error) {
+    if c.prog.len() >= MAX_PROG_INSTS {
+        return Err(Error.SyntaxError(String.from("compiled regex exceeds instruction budget")));
+    }
     let pc = c.prog.len();
     c.prog.push(inst);
-    return pc;
-}
-
-func cloneSubprog(c: inout Compiler, start: usize, end: usize) {
-    let delta = c.prog.len() - start;
-    for pc in start..end {
-        var ins = c.prog[pc];
-        if ins.op == OP_SPLIT {
-            ins.out1 += delta;
-            ins.out2 += delta;
-        } else if ins.op == OP_JMP {
-            ins.out1 += delta;
-        }
-        c.prog.push(ins);
-    }
+    return Ok(pc);
 }
 
 func parseEscapeByte(b: u8) -> u8 {
@@ -199,17 +193,19 @@ func parseClass(c: inout Compiler) -> Result!(usize, Error) {
             c.pos += 1usize; // consume '-'
             var hi = c.pat[c.pos];
             c.pos += 1usize;
-            if hi == 92u8 && c.pos < c.pat.len() {
+            if hi == 92u8 {
+                if c.pos >= c.pat.len() { return Err(Error.UnclosedClass); }
                 hi = parseEscapeByte(c.pat[c.pos]);
                 c.pos += 1usize;
             }
-            if lo <= hi {
-                var cur: u32 = cast!(u32)(lo);
-                let lim: u32 = cast!(u32)(hi);
-                while cur <= lim {
-                    classSet(cc, cast!(u8)(cur));
-                    cur += 1u32;
-                }
+            if lo > hi {
+                return Err(Error.SyntaxError(String.from("reversed character range in class")));
+            }
+            var cur: u32 = cast!(u32)(lo);
+            let lim: u32 = cast!(u32)(hi);
+            while cur <= lim {
+                classSet(cc, cast!(u8)(cur));
+                cur += 1u32;
             }
         } else {
             classSet(cc, lo);
@@ -223,7 +219,10 @@ func parseUint(c: inout Compiler) -> Option!(usize) {
     var any = false;
     while c.pos < c.pat.len() && ascii.isDigit(c.pat[c.pos]) {
         any = true;
-        v = v * 10usize + cast!(usize)(c.pat[c.pos] - 48u8);
+        let d = cast!(usize)(c.pat[c.pos] - 48u8);
+        if v <= 1000usize {
+            v = v * 10usize + d;
+        }
         c.pos += 1usize;
     }
     if !any { return None; }
@@ -239,26 +238,29 @@ func parseAtom(c: inout Compiler) -> Result!(bool, Error) {
     }
     if ch == 94u8 { // '^'
         c.pos += 1usize;
-        let _ = emitInst(c, Inst { op: OP_BOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        let _ = emitInst(c, Inst { op: OP_BOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
         return Ok(true);
     }
     if ch == 36u8 { // '$'
         c.pos += 1usize;
-        let _ = emitInst(c, Inst { op: OP_EOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        let _ = emitInst(c, Inst { op: OP_EOL, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
         return Ok(true);
     }
     if ch == 46u8 { // '.'
         c.pos += 1usize;
-        let _ = emitInst(c, Inst { op: OP_ANY, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        let _ = emitInst(c, Inst { op: OP_ANY, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
         return Ok(true);
     }
     if ch == 91u8 { // '['
         c.pos += 1usize;
         let cid = parseClass(c)?;
-        let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize });
+        let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize })?;
         return Ok(true);
     }
     if ch == 40u8 { // '('
+        if c.depth >= MAX_PARSE_DEPTH {
+            return Err(Error.SyntaxError(String.from("pattern nesting depth exceeded")));
+        }
         c.pos += 1usize;
         var capturing = true;
         if c.pos + 1usize < c.pat.len() && c.pat[c.pos] == 63u8 && c.pat[c.pos + 1usize] == 58u8 {
@@ -270,15 +272,18 @@ func parseAtom(c: inout Compiler) -> Result!(bool, Error) {
             if c.num_groups >= 32usize { return Err(Error.TooManyGroups); }
             gid = c.num_groups;
             c.num_groups += 1usize;
-            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize, out1: 0usize, out2: 0usize });
+            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize, out1: 0usize, out2: 0usize })?;
         }
-        parseAlt(c)?;
+        c.depth += 1usize;
+        let alt_res = parseAlt(c);
+        c.depth -= 1usize;
+        alt_res?;
         if c.pos >= c.pat.len() || c.pat[c.pos] != 41u8 {
             return Err(Error.UnclosedGroup);
         }
         c.pos += 1usize;
         if capturing {
-            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize + 1usize, out1: 0usize, out2: 0usize });
+            let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: gid * 2usize + 1usize, out1: 0usize, out2: 0usize })?;
         }
         return Ok(true);
     }
@@ -297,19 +302,22 @@ func parseAtom(c: inout Compiler) -> Result!(bool, Error) {
             else { classAddSpace(cc, true); }
             let cid = c.classes.len();
             c.classes.push(cc);
-            let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize });
+            let _ = emitInst(c, Inst { op: OP_CLASS, byte_val: 0u8, arg: cid, out1: 0usize, out2: 0usize })?;
             return Ok(true);
         }
         let lit = parseEscapeByte(esc);
-        let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: lit, arg: 0usize, out1: 0usize, out2: 0usize });
+        let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: lit, arg: 0usize, out1: 0usize, out2: 0usize })?;
         return Ok(true);
     }
     c.pos += 1usize;
-    let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: ch, arg: 0usize, out1: 0usize, out2: 0usize });
+    let _ = emitInst(c, Inst { op: OP_BYTE, byte_val: ch, arg: 0usize, out1: 0usize, out2: 0usize })?;
     return Ok(true);
 }
 
-func insertSplitAt(c: inout Compiler, idx: usize, o1: usize, o2: usize) {
+func insertSplitAt(c: inout Compiler, idx: usize, o1: usize, o2: usize) -> Result!(void, Error) {
+    if c.prog.len() >= MAX_PROG_INSTS {
+        return Err(Error.SyntaxError(String.from("compiled regex exceeds instruction budget")));
+    }
     // Insert an instruction at idx and shift all subsequent targets >= idx by +1
     c.prog.push(Inst { op: OP_MATCH, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
     var k = c.prog.len() - 1usize;
@@ -325,6 +333,7 @@ func insertSplitAt(c: inout Compiler, idx: usize, o1: usize, o2: usize) {
         k -= 1usize;
     }
     c.prog[idx] = Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: o1, out2: o2 };
+    return Ok(());
 }
 
 func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
@@ -343,20 +352,20 @@ func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
         }
         if q == 63u8 { // ?
             let after = atom_end + 1usize;
-            if lazy { insertSplitAt(c, start, after, start + 1usize); }
-            else { insertSplitAt(c, start, start + 1usize, after); }
+            if lazy { insertSplitAt(c, start, after, start + 1usize)?; }
+            else { insertSplitAt(c, start, start + 1usize, after)?; }
         } else if q == 43u8 { // +
             let after = atom_end + 1usize;
             if lazy {
-                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: after, out2: start });
+                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: after, out2: start })?;
             } else {
-                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: start, out2: after });
+                let _ = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: start, out2: after })?;
             }
         } else { // *
             let after = atom_end + 2usize;
-            if lazy { insertSplitAt(c, start, after, start + 1usize); }
-            else { insertSplitAt(c, start, start + 1usize, after); }
-            let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: start, out2: 0usize });
+            if lazy { insertSplitAt(c, start, after, start + 1usize)?; }
+            else { insertSplitAt(c, start, start + 1usize, after)?; }
+            let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: start, out2: 0usize })?;
         }
     } else if q == 123u8 { // '{m,n}'
         let save_pos = c.pos;
@@ -388,6 +397,17 @@ func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
                 }
                 if !unbounded && max_rep < min_rep { return Err(Error.InvalidQuantifier); }
                 if max_rep > 128usize || min_rep > 128usize { return Err(Error.InvalidQuantifier); }
+                // Check total bytecode instruction budget before expanding copies
+                let atom_len = atom_end - start;
+                var needed: usize = 0usize;
+                if unbounded {
+                    needed = (min_rep + 1usize) * atom_len + 2usize;
+                } else {
+                    needed = max_rep * atom_len + (max_rep - min_rep);
+                }
+                if start + needed > MAX_PROG_INSTS {
+                    return Err(Error.SyntaxError(String.from("compiled regex exceeds instruction budget")));
+                }
                 // Save atom copy
                 var saved = List.new!(Inst)();
                 for k in start..atom_end { saved.push(c.prog[k]); }
@@ -395,26 +415,24 @@ func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
                 // Emit min_rep mandatory copies
                 for _ in 0usize..min_rep {
                     let base = c.prog.len();
-                    let delta = base - start;
                     for k in 0usize..saved.len() {
                         var ins = saved[k];
                         if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + base; ins.out2 = ins.out2 - start + base; }
                         else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + base; }
-                        let _ = delta;
-                        c.prog.push(ins);
+                        let _ = emitInst(c, ins)?;
                     }
                 }
                 if unbounded {
                     let rep_start = c.prog.len();
-                    let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+                    let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
                     let body_start = c.prog.len();
                     for k in 0usize..saved.len() {
                         var ins = saved[k];
                         if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + body_start; ins.out2 = ins.out2 - start + body_start; }
                         else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + body_start; }
-                        c.prog.push(ins);
+                        let _ = emitInst(c, ins)?;
                     }
-                    let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: rep_start, out2: 0usize });
+                    let _ = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: rep_start, out2: 0usize })?;
                     let after = c.prog.len();
                     var sp = c.prog[split_pc];
                     if lazy { sp.out1 = after; sp.out2 = body_start; }
@@ -422,13 +440,13 @@ func parseQuant(c: inout Compiler) -> Result!(bool, Error) {
                     c.prog[split_pc] = sp;
                 } else {
                     for _ in min_rep..max_rep {
-                        let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+                        let split_pc = emitInst(c, Inst { op: OP_SPLIT, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
                         let body_start = c.prog.len();
                         for k in 0usize..saved.len() {
                             var ins = saved[k];
                             if ins.op == OP_SPLIT { ins.out1 = ins.out1 - start + body_start; ins.out2 = ins.out2 - start + body_start; }
                             else if ins.op == OP_JMP { ins.out1 = ins.out1 - start + body_start; }
-                            c.prog.push(ins);
+                            let _ = emitInst(c, ins)?;
                         }
                         let after = c.prog.len();
                         var sp = c.prog[split_pc];
@@ -463,10 +481,10 @@ func parseAlt(c: inout Compiler) -> Result!(void, Error) {
     var cur_start = first_start;
     while c.pos < c.pat.len() && c.pat[c.pos] == 124u8 {
         c.pos += 1usize;
-        let jmp_pc = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+        let jmp_pc = emitInst(c, Inst { op: OP_JMP, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
         jmps.push(jmp_pc);
         let rhs_start = c.prog.len() + 1usize;
-        insertSplitAt(c, cur_start, cur_start + 1usize, rhs_start);
+        insertSplitAt(c, cur_start, cur_start + 1usize, rhs_start)?;
         // Update previously recorded jmp indices shifted by +1
         for k in 0usize..jmps.len() {
             if jmps[k] >= cur_start { jmps[k] += 1usize; }
@@ -498,15 +516,16 @@ pub func Regex.compile(pat: in str) -> Result!(Regex, Error) {
         prog: List.new!(Inst)(),
         classes: List.new!(CharClass)(),
         num_groups: 1usize,
+        depth: 0usize,
     };
-    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
+    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
     parseAlt(c)?;
     if c.pos != c.pat.len() {
         return Err(Error.SyntaxError(String.from("unexpected character in pattern")));
     }
-    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 1usize, out1: 0usize, out2: 0usize });
-    let _ = emitInst(c, Inst { op: OP_MATCH, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize });
-    let Compiler { pat: _, pos: _, prog, classes, num_groups } = c;
+    let _ = emitInst(c, Inst { op: OP_SAVE, byte_val: 0u8, arg: 1usize, out1: 0usize, out2: 0usize })?;
+    let _ = emitInst(c, Inst { op: OP_MATCH, byte_val: 0u8, arg: 0usize, out1: 0usize, out2: 0usize })?;
+    let Compiler { pat: _, pos: _, prog, classes, num_groups, depth: _ } = c;
     return Ok(Regex { prog: prog, classes: classes, num_groups: num_groups });
 }
 
@@ -644,6 +663,30 @@ pub func find(self: in Regex, text: in str) -> Option!(Match) {
     }
 }
 
+func isCharBoundary(bs: in [u8], idx: usize) -> bool {
+    if idx == 0usize || idx >= bs.len() { return true; }
+    return (bs[idx] & 0xC0u8) != 0x80u8;
+}
+
+func nextCharBoundary(bs: in [u8], idx: usize) -> usize {
+    if idx >= bs.len() { return bs.len(); }
+    let (_, step) = utf8.decodeChar(bs[idx..bs.len()]);
+    if step == 0usize { return bs.len(); }
+    return idx + step;
+}
+
+func snapStartToBoundary(bs: in [u8], idx: usize) -> usize {
+    var i = idx;
+    while i > 0usize && !isCharBoundary(bs, i) { i -= 1usize; }
+    return i;
+}
+
+func snapEndToBoundary(bs: in [u8], idx: usize) -> usize {
+    var i = idx;
+    while i < bs.len() && !isCharBoundary(bs, i) { i += 1usize; }
+    return i;
+}
+
 func findAllBytes(re: in Regex, bs: in [u8]) -> List!(Match) {
     var out = List.new!(Match)();
     var pos: usize = 0usize;
@@ -655,8 +698,12 @@ func findAllBytes(re: in Regex, bs: in [u8]) -> List!(Match) {
                     None => { break; }
                     Some(m) => {
                         out.push(m);
-                        if m.end > pos { pos = m.end; }
-                        else { pos += 1usize; }
+                        if m.start == m.end {
+                            if m.end >= bs.len() { break; }
+                            pos = nextCharBoundary(bs, m.end);
+                        } else {
+                            pos = m.end;
+                        }
                     }
                 }
             }
@@ -677,20 +724,28 @@ func appendSlice(dst: inout List!(u8), bs: in [u8]) {
 func replaceBytes(re: in Regex, bs: in [u8], rep: in [u8], all: bool) -> String {
     var out = List.withCap!(u8)(bs.len());
     var pos: usize = 0usize;
-    while pos <= bs.len() {
-        match pikeExec(re, bs, pos) {
+    var search_pos: usize = 0usize;
+    while search_pos <= bs.len() {
+        match pikeExec(re, bs, search_pos) {
             None => { break; }
             Some(c) => {
                 match c.group(0usize) {
                     None => { break; }
                     Some(m) => {
-                        appendSlice(out, bs[pos..m.start]);
+                        let ms = snapStartToBoundary(bs, m.start);
+                        let me = snapEndToBoundary(bs, m.end);
+                        appendSlice(out, bs[pos..ms]);
                         appendSlice(out, rep);
-                        pos = m.end;
+                        pos = me;
                         if !all { break; }
-                        if m.end == m.start {
-                            if pos < bs.len() { out.push(bs[pos]); }
-                            pos += 1usize;
+                        if m.start == m.end {
+                            if me >= bs.len() { break; }
+                            let next_pos = nextCharBoundary(bs, me);
+                            appendSlice(out, bs[pos..next_pos]);
+                            pos = next_pos;
+                            search_pos = next_pos;
+                        } else {
+                            search_pos = me;
                         }
                     }
                 }
@@ -713,12 +768,29 @@ pub func replaceAll(self: in Regex, text: in str, rep: in str) -> String {
 
 func splitBytes(re: in Regex, bs: in [u8]) -> List!(String) {
     var out = List.new!(String)();
-    let ms = findAllBytes(re, bs);
     var pos: usize = 0usize;
-    for i in 0usize..ms.len() {
-        let m = ms[i];
-        out.push(String.fromUtf8(bs[pos..m.start]).orPanic("valid utf8"));
-        pos = m.end;
+    var search_pos: usize = 0usize;
+    while search_pos <= bs.len() {
+        match pikeExec(re, bs, search_pos) {
+            None => { break; }
+            Some(c) => {
+                match c.group(0usize) {
+                    None => { break; }
+                    Some(m) => {
+                        let ms = snapStartToBoundary(bs, m.start);
+                        let me = snapEndToBoundary(bs, m.end);
+                        out.push(String.fromUtf8(bs[pos..ms]).orPanic("valid utf8"));
+                        pos = me;
+                        if m.start == m.end {
+                            if me >= bs.len() { break; }
+                            search_pos = nextCharBoundary(bs, me);
+                        } else {
+                            search_pos = me;
+                        }
+                    }
+                }
+            }
+        }
     }
     out.push(String.fromUtf8(bs[pos..bs.len()]).orPanic("valid utf8"));
     return out;

@@ -11,6 +11,9 @@ pub enum Error {
     CorruptStream,    // General DEFLATE stream corruption error.
 }
 
+// Default maximum decompressed output size (256 MiB) enforced by `decompress` and `decompressPrefix`.
+pub const DEFAULT_MAX_OUTPUT: usize = 268435456usize;
+
 // Output of `decompressPrefix`, pairing the inflated bytes with the number of input bytes consumed.
 pub struct Inflated {
     pub data: List!(u8), // Decompressed output bytes.
@@ -82,7 +85,7 @@ struct HuffTree {
     symbols: List!(u16),
 }
 
-func huffBuild(lens: in [u8]) -> Result!(HuffTree, Error) {
+func huffBuildWithMode(lens: in [u8], allow_empty: bool, allow_single: bool) -> Result!(HuffTree, Error) {
     var counts: [16]u16 = [0u16; 16];
     var total: usize = 0usize;
     for i in 0usize..lens.len() {
@@ -91,6 +94,24 @@ func huffBuild(lens: in [u8]) -> Result!(HuffTree, Error) {
         if l > 0usize {
             counts[l] += 1u16;
             total += 1usize;
+        }
+    }
+    if total == 0usize {
+        if allow_empty {
+            return Ok(HuffTree { counts: counts, symbols: List.new!(u16)() });
+        }
+        return Err(Error.InvalidHuffman);
+    }
+    // Kraft's inequality check (RFC 1951 §3.2.2): reject oversubscribed or incomplete trees.
+    var left: i32 = 1i32;
+    for bits in 1usize..16usize {
+        left = left << 1i32;
+        left -= cast!(i32)(counts[bits]);
+        if left < 0i32 { return Err(Error.InvalidHuffman); }
+    }
+    if left > 0i32 {
+        if !(allow_single && total == 1usize && counts[1usize] == 1u16) {
+            return Err(Error.InvalidHuffman);
         }
     }
     var offsets: [16]usize = [0usize; 16];
@@ -109,6 +130,10 @@ func huffBuild(lens: in [u8]) -> Result!(HuffTree, Error) {
         }
     }
     return Ok(HuffTree { counts: counts, symbols: symbols });
+}
+
+func huffBuild(lens: in [u8]) -> Result!(HuffTree, Error) {
+    return huffBuildWithMode(lens, false, false);
 }
 
 func huffDecode(br: inout BitReader, tree: in HuffTree) -> Result!(u16, Error) {
@@ -184,10 +209,11 @@ func distExtra(idx: usize) -> u32 {
     return tbl[idx];
 }
 
-func inflateBlockHuffman(br: inout BitReader, litlen: in HuffTree, dist_tree: in HuffTree, out: inout List!(u8)) -> Result!(void, Error) {
+func inflateBlockHuffman(br: inout BitReader, litlen: in HuffTree, dist_tree: in HuffTree, out: inout List!(u8), max_out: usize) -> Result!(void, Error) {
     while true {
         let sym = huffDecode(br, litlen)?;
         if sym < 256u16 {
+            if out.len() >= max_out { return Err(Error.CorruptStream); }
             out.push(cast!(u8)(sym));
         } else if sym == 256u16 {
             return Ok(());
@@ -202,6 +228,7 @@ func inflateBlockHuffman(br: inout BitReader, litlen: in HuffTree, dist_tree: in
             let extra_d = brRead(br, distExtra(dsym))?;
             let distance = distBase(dsym) + cast!(usize)(extra_d);
             if distance == 0usize || distance > out.len() { return Err(Error.InvalidDistance); }
+            if length > max_out - out.len() { return Err(Error.CorruptStream); }
 
             for _ in 0usize..length {
                 let b = out[out.len() - distance];
@@ -212,10 +239,10 @@ func inflateBlockHuffman(br: inout BitReader, litlen: in HuffTree, dist_tree: in
     return Ok(());
 }
 
-// Decompresses a single RFC 1951 DEFLATE stream from the beginning of `src`.
-// Returns both the decompressed payload and the exact number of input bytes consumed,
-// allowing callers (such as GZIP/ZLIB) to read trailers immediately following the stream.
-pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
+// Decompresses a single RFC 1951 DEFLATE stream from the beginning of `src`, refusing to produce
+// more than `maxOutputBytes` bytes. Returns both the decompressed payload and the exact number of
+// input bytes consumed, allowing callers (such as GZIP/ZLIB) to read trailers immediately following.
+pub func decompressPrefixMax(src: in [u8], maxOutputBytes: usize) -> Result!(Inflated, Error) {
     var br = brNew(src);
     var out = List.new!(u8)();
     let cl_order: [19]usize = [
@@ -235,6 +262,7 @@ pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
             let blen = lo | (hi << 8u16);
             let nlen = nlo | (nhi << 8u16);
             if (blen ^ nlen) != 0xFFFFu16 { return Err(Error.InvalidStoredLen); }
+            if cast!(usize)(blen) > maxOutputBytes - out.len() { return Err(Error.CorruptStream); }
             for _ in 0usize..cast!(usize)(blen) {
                 let b = brReadByteAligned(br)?;
                 out.push(b);
@@ -242,16 +270,17 @@ pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
         } else if btype == 1u32 {
             let ll = buildFixedLitLen();
             let dt = buildFixedDist();
-            inflateBlockHuffman(br, ll, dt, out)?;
+            inflateBlockHuffman(br, ll, dt, out, maxOutputBytes)?;
         } else if btype == 2u32 {
             let hlit = cast!(usize)(brRead(br, 5u32)?) + 257usize;
             let hdist = cast!(usize)(brRead(br, 5u32)?) + 1usize;
             let hclen = cast!(usize)(brRead(br, 4u32)?) + 4usize;
+            if hlit > 286usize || hdist > 30usize { return Err(Error.InvalidHuffman); }
             var cl_lens: [19]u8 = [0u8; 19];
             for i in 0usize..hclen {
                 cl_lens[cl_order[i]] = cast!(u8)(brRead(br, 3u32)?);
             }
-            let cl_tree = huffBuild(cl_lens)?;
+            let cl_tree = huffBuildWithMode(cl_lens, false, false)?;
             let total_codes = hlit + hdist;
             var all_lens = List.withCap!(u8)(total_codes);
             while all_lens.len() < total_codes {
@@ -282,9 +311,10 @@ pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
                     return Err(Error.InvalidHuffman);
                 }
             }
-            let ll = buildSliceHuff(all_lens, 0usize, hlit)?;
-            let dt = buildSliceHuff(all_lens, hlit, hlit + hdist)?;
-            inflateBlockHuffman(br, ll, dt, out)?;
+            if all_lens[256usize] == 0u8 { return Err(Error.InvalidHuffman); }
+            let ll = buildSliceHuff(all_lens, 0usize, hlit, false, true)?;
+            let dt = buildSliceHuff(all_lens, hlit, hlit + hdist, true, true)?;
+            inflateBlockHuffman(br, ll, dt, out, maxOutputBytes)?;
         } else {
             return Err(Error.InvalidBlockType);
         }
@@ -293,15 +323,29 @@ pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
     return Ok(Inflated { data: out, consumed: brBytesConsumed(br) });
 }
 
-func buildSliceHuff(xs: in [u8], lo: usize, hi: usize) -> Result!(HuffTree, Error) {
-    return huffBuild(xs[lo..hi]);
+// Decompresses a single RFC 1951 DEFLATE stream from the beginning of `src`.
+// Returns both the decompressed payload and the exact number of input bytes consumed,
+// allowing callers (such as GZIP/ZLIB) to read trailers immediately following the stream.
+pub func decompressPrefix(src: in [u8]) -> Result!(Inflated, Error) {
+    return decompressPrefixMax(src, DEFAULT_MAX_OUTPUT);
+}
+
+func buildSliceHuff(xs: in [u8], lo: usize, hi: usize, allow_empty: bool, allow_single: bool) -> Result!(HuffTree, Error) {
+    return huffBuildWithMode(xs[lo..hi], allow_empty, allow_single);
+}
+
+// Decompresses a raw RFC 1951 DEFLATE stream `src` into an owned byte `List!(u8)`,
+// rejecting trailing bytes after the final block and refusing to exceed `maxOutputBytes`.
+pub func decompressMax(src: in [u8], maxOutputBytes: usize) -> Result!(List!(u8), Error) {
+    let inf = decompressPrefixMax(src, maxOutputBytes)?;
+    let Inflated { data, consumed } = inf;
+    if consumed != src.len() { return Err(Error.CorruptStream); }
+    return Ok(data);
 }
 
 // Decompresses a raw RFC 1951 DEFLATE stream `src` into an owned byte `List!(u8)`.
 pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
-    let inf = decompressPrefix(src)?;
-    let Inflated { data, consumed: _ } = inf;
-    return Ok(data);
+    return decompressMax(src, DEFAULT_MAX_OUTPUT);
 }
 
 // =========================================================================

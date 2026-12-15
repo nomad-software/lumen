@@ -20,8 +20,7 @@ pub func isLower(c: char) -> bool {
     if cp >= 0x61u32 && cp <= 0x7Au32 { return true; } // ASCII a-z
     if cp >= 0xDFu32 && cp <= 0xF6u32 { return true; } // Latin-1 lower
     if cp >= 0xF8u32 && cp <= 0xFFu32 { return true; }
-    if cp >= 0x03B1u32 && cp <= 0x03C1u32 { return true; } // Greek lower
-    if cp >= 0x03C3u32 && cp <= 0x03CBu32 { return true; }
+    if cp >= 0x03B1u32 && cp <= 0x03CBu32 { return true; } // Greek lower (incl. final sigma 0x03C2)
     if cp >= 0x0430u32 && cp <= 0x044Fu32 { return true; } // Cyrillic lower
     return false;
 }
@@ -111,6 +110,9 @@ pub func toUpper(c: char) -> char {
     if (cp >= 0xE0u32 && cp <= 0xF6u32) || (cp >= 0xF8u32 && cp <= 0xFEu32) {
         return char.fromU32(cp - 32u32).orPanic("toUpper");
     }
+    if cp == 0x03C2u32 {
+        return char.fromU32(0x03A3u32).orPanic("toUpper");
+    }
     if (cp >= 0x03B1u32 && cp <= 0x03C1u32) || (cp >= 0x03C3u32 && cp <= 0x03CBu32) {
         return char.fromU32(cp - 32u32).orPanic("toUpper");
     }
@@ -127,11 +129,32 @@ func isExtend(cp: u32) -> bool {
     if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true; }
     if cp >= 0xFE00u32 && cp <= 0xFE0Fu32 { return true; } // Variation Selectors
     if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true; }
+    if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 { return true; } // Emoji skin tone modifiers
     return false;
 }
 
 func isRegionalIndicator(cp: u32) -> bool {
     return cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32;
+}
+
+func isGbControl(cp: u32) -> bool {
+    if cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return true; }
+    if cp == 0x2028u32 || cp == 0x2029u32 { return true; }
+    return false;
+}
+
+func isExtendedPictographic(cp: u32) -> bool {
+    if isRegionalIndicator(cp) { return false; }
+    if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 { return false; }
+    if cp >= 0x1F000u32 && cp <= 0x1FAFFu32 { return true; }
+    if cp >= 0x2600u32 && cp <= 0x27BFu32 { return true; }
+    if cp >= 0x231Au32 && cp <= 0x23FAu32 { return true; }
+    if cp >= 0x2934u32 && cp <= 0x2B55u32 { return true; }
+    if cp >= 0x2194u32 && cp <= 0x21AAu32 { return true; }
+    if cp == 0x00A9u32 || cp == 0x00AEu32 || cp == 0x203Cu32 || cp == 0x2049u32 { return true; }
+    if cp == 0x2122u32 || cp == 0x2139u32 || cp == 0x24C2u32 { return true; }
+    if cp == 0x3030u32 || cp == 0x303Du32 || cp == 0x3297u32 || cp == 0x3299u32 { return true; }
+    return false;
 }
 
 func graphemeBreaksBytes(bs: in [u8]) -> List!(usize) {
@@ -141,6 +164,8 @@ func graphemeBreaksBytes(bs: in [u8]) -> List!(usize) {
     var pos: usize = 0usize;
     var prev_cp: u32 = 0u32;
     var ri_count: usize = 0usize;
+    // GB11 state: 0 = none, 1 = ExtPict Extend*, 2 = ExtPict Extend* ZWJ
+    var ext_pict_state: u8 = 0u8;
     var first = true;
     while pos < bs.len() {
         let (ch, n) = utf8.decodeChar(bs[pos..bs.len()]);
@@ -148,14 +173,17 @@ func graphemeBreaksBytes(bs: in [u8]) -> List!(usize) {
         if first {
             first = false;
             if isRegionalIndicator(cp) { ri_count = 1usize; }
+            if isExtendedPictographic(cp) { ext_pict_state = 1u8; }
         } else {
             var should_break = true;
             // GB3: CR x LF
             if prev_cp == 0x0Du32 && cp == 0x0Au32 { should_break = false; }
+            // GB4/GB5: (Control | CR | LF) ÷  and  ÷ (Control | CR | LF)
+            else if isGbControl(prev_cp) || isGbControl(cp) { should_break = true; }
             // GB9: x (Extend | ZWJ)
             else if isExtend(cp) || cp == 0x200Du32 { should_break = false; }
-            // GB11: ZWJ x Extended_Pictographic (simplified: after ZWJ keep together)
-            else if prev_cp == 0x200Du32 && cp >= 0x2000u32 { should_break = false; }
+            // GB11: ExtPict Extend* ZWJ x ExtPict
+            else if ext_pict_state == 2u8 && isExtendedPictographic(cp) { should_break = false; }
             // GB12/13: Regional Indicator pairs
             else if isRegionalIndicator(prev_cp) && isRegionalIndicator(cp) && (ri_count % 2usize) == 1usize {
                 should_break = false;
@@ -163,8 +191,18 @@ func graphemeBreaksBytes(bs: in [u8]) -> List!(usize) {
             if should_break {
                 breaks.push(pos);
                 if isRegionalIndicator(cp) { ri_count = 1usize; } else { ri_count = 0usize; }
+                if isExtendedPictographic(cp) { ext_pict_state = 1u8; } else { ext_pict_state = 0u8; }
             } else {
-                if isRegionalIndicator(cp) { ri_count += 1usize; }
+                if isRegionalIndicator(cp) { ri_count += 1usize; } else { ri_count = 0usize; }
+                if isExtendedPictographic(cp) {
+                    ext_pict_state = 1u8;
+                } else if ext_pict_state == 1u8 && isExtend(cp) {
+                    ext_pict_state = 1u8;
+                } else if ext_pict_state == 1u8 && cp == 0x200Du32 {
+                    ext_pict_state = 2u8;
+                } else {
+                    ext_pict_state = 0u8;
+                }
             }
         }
         prev_cp = cp;

@@ -1,0 +1,20 @@
+// EXPECT_ERROR: missing or mismatched method
+interface Extra {
+    func extra(self: in Self) -> i32;
+}
+
+interface Show {
+    func show!(T)(self: in Self, x: in T) -> i32;
+}
+
+struct S { v: i32 }
+
+func show!(T: Extra)(self: in S, x: in T) -> i32 {
+    return self.v + x.extra();
+}
+
+impl Show for S;
+
+func main() -> i32 {
+    return 0;
+}

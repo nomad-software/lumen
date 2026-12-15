@@ -131,6 +131,7 @@ pub struct IntersperseIter!(T: Clone, I: PullIter!(T)) {
     pending: Option!(T),
     started: bool,
     emit_sep: bool,
+    done: bool,
 }
 
 // Wraps `self` in an `IntersperseIter` that emits clones of `sep` between consecutive elements.
@@ -142,14 +143,22 @@ pub func intersperse!(T: Clone, I: PullIter!(T))(self: own I, sep: own T) -> Int
         pending: empty_p,
         started: false,
         emit_sep: false,
+        done: false,
     };
 }
 
 // Advances the intersperse iterator, alternating between separator clones and underlying elements.
 pub func next!(T: Clone, I: PullIter!(T))(self: inout IntersperseIter!(T, I)) -> Option!(T) {
+    if self.done { return None; }
     if !self.started {
         self.started = true;
-        return self.inner.next();
+        match self.inner.next() {
+            Some(v) => { return Some(v); }
+            None => {
+                self.done = true;
+                return None;
+            }
+        }
     }
     if self.emit_sep {
         self.emit_sep = false;
@@ -162,7 +171,10 @@ pub func next!(T: Clone, I: PullIter!(T))(self: inout IntersperseIter!(T, I)) ->
             self.emit_sep = true;
             return Some(self.sep.clone());
         }
-        None => { return None; }
+        None => {
+            self.done = true;
+            return None;
+        }
     }
 }
 
@@ -210,18 +222,29 @@ pub struct ScanIter!(T, S, B, I: PullIter!(T)) {
     inner: I,
     state: S,
     f: func(inout S, own T) -> Option!(B),
+    done: bool,
 }
 
 // Wraps `self` in a `ScanIter` initialized with state `init`, calling `f(state, item)` for each element.
 pub func scan!(T, S, B, I: PullIter!(T))(self: own I, init: own S, f: func(inout S, own T) -> Option!(B)) -> ScanIter!(T, S, B, I) {
-    return ScanIter!(T, S, B, I) { inner: self, state: init, f: f };
+    return ScanIter!(T, S, B, I) { inner: self, state: init, f: f, done: false };
 }
 
 // Pulls the next inner element and invokes the scan closure with the mutable state.
 pub func next!(T, S, B, I: PullIter!(T))(self: inout ScanIter!(T, S, B, I)) -> Option!(B) {
+    if self.done { return None; }
     match self.inner.next() {
-        Some(v) => { return (self.f)(self.state, v); }
-        None => { return None; }
+        Some(v) => {
+            let out = (self.f)(self.state, v);
+            if out.isNone() {
+                self.done = true;
+            }
+            return out;
+        }
+        None => {
+            self.done = true;
+            return None;
+        }
     }
 }
 

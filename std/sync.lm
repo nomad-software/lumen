@@ -25,6 +25,7 @@ pub enum MemoryOrder {
 struct RwState {
     readers: usize,
     writer: bool,
+    pending_writers: usize,
     r_waiters: List!(Sender!(u8)),
     w_waiters: List!(Sender!(u8)),
 }
@@ -44,6 +45,7 @@ pub func RwLock.new!(T: Send)(val: own T) -> RwLock!(T) {
     let st = RwState {
         readers: 0usize,
         writer: false,
+        pending_writers: 0usize,
         r_waiters: List.new!(Sender!(u8))(),
         w_waiters: List.new!(Sender!(u8))(),
     };
@@ -58,7 +60,7 @@ func rwAcquireRead!(T: Send)(self: in RwLock!(T)) {
         var wait_rx: Option!(Receiver!(u8)) = None;
         var acquired = false;
         self.state.lock(func(st: inout RwState) {
-            if !st.writer && st.w_waiters.len() == 0usize {
+            if !st.writer && st.pending_writers == 0usize {
                 st.readers += 1usize;
                 acquired = true;
             } else {
@@ -78,19 +80,34 @@ func rwAcquireRead!(T: Send)(self: in RwLock!(T)) {
 func rwReleaseRead!(T: Send)(self: in RwLock!(T)) {
     self.state.lock(func(st: inout RwState) {
         if st.readers > 0usize { st.readers -= 1usize; }
-        if st.readers == 0usize && st.w_waiters.len() > 0usize {
-            let tx = st.w_waiters.take(0usize);
-            let _ = tx.send(1u8);
+        if st.readers == 0usize {
+            if st.w_waiters.len() > 0usize {
+                let tx = st.w_waiters.take(0usize);
+                let _ = tx.send(1u8);
+            } else if st.pending_writers == 0usize {
+                while st.r_waiters.len() > 0usize {
+                    match st.r_waiters.pop() {
+                        Some(tx) => { let _ = tx.send(1u8); }
+                        None => {}
+                    }
+                }
+            }
         }
     });
 }
 
 func rwAcquireWrite!(T: Send)(self: in RwLock!(T)) {
+    var registered = false;
     while true {
         var wait_rx: Option!(Receiver!(u8)) = None;
         var acquired = false;
         self.state.lock(func(st: inout RwState) {
+            if !registered {
+                st.pending_writers += 1usize;
+                registered = true;
+            }
             if !st.writer && st.readers == 0usize {
+                if st.pending_writers > 0usize { st.pending_writers -= 1usize; }
                 st.writer = true;
                 acquired = true;
             } else {
@@ -113,7 +130,7 @@ func rwReleaseWrite!(T: Send)(self: in RwLock!(T)) {
         if st.w_waiters.len() > 0usize {
             let tx = st.w_waiters.take(0usize);
             let _ = tx.send(1u8);
-        } else {
+        } else if st.pending_writers == 0usize {
             while st.r_waiters.len() > 0usize {
                 match st.r_waiters.pop() {
                     Some(tx) => { let _ = tx.send(1u8); }
@@ -168,11 +185,22 @@ pub func WaitGroup.new() -> WaitGroup {
 }
 
 // Adds `delta` (which may be negative) to the `WaitGroup` counter.
-// Wakes all waiting tasks if the counter reaches zero; panics if the counter becomes negative.
+// Wakes all waiting tasks if the counter reaches zero; panics if the counter becomes negative or overflows.
 pub func add(self: in WaitGroup, delta: i64) {
     self.state.lock(func(st: inout WgState) {
-        st.count += delta;
-        if st.count < 0i64 { panic("WaitGroup counter became negative"); }
+        let max_i64: i64 = 9223372036854775807i64;
+        if delta > 0i64 {
+            if st.count > max_i64 - delta {
+                panic("WaitGroup counter overflow");
+            }
+            st.count += delta;
+        } else if delta < 0i64 {
+            let next = st.count + delta;
+            if next < 0i64 {
+                panic("WaitGroup counter became negative");
+            }
+            st.count = next;
+        }
         if st.count == 0i64 {
             while st.waiters.len() > 0usize {
                 match st.waiters.pop() {

@@ -403,16 +403,22 @@ pub func MappedFile.openReadOnly(p: in str) -> Result!(MappedFile, Error) {
     var is_f = false;
     var is_d = false;
     if unsafe(lm_rt_fs_fstat(fd, sz, md, mt, is_f, is_d)) != 0 {
+        let err = lastError();
         let _ = unsafe(lm_rt_fd_close(fd));
-        return Err(lastError());
+        return Err(err);
+    }
+    if sz > cast!(u64)(~0usize) {
+        let _ = unsafe(lm_rt_fd_close(fd));
+        return Err(Error.InvalidInput);
     }
     let n = cast!(usize)(sz);
     var ptr = unsafe(cast!(*inout u8)(0usize));
     if n > 0usize {
         ptr = unsafe(lm_rt_fs_mmap(fd, n, false));
         if unsafe(cast!(usize)(ptr) == 0usize) {
+            let err = lastError();
             let _ = unsafe(lm_rt_fd_close(fd));
-            return Err(lastError());
+            return Err(err);
         }
     }
     let _ = unsafe(lm_rt_fd_close(fd));
@@ -429,16 +435,22 @@ pub func MappedFile.openReadWrite(p: in str) -> Result!(MappedFile, Error) {
     var is_f = false;
     var is_d = false;
     if unsafe(lm_rt_fs_fstat(fd, sz, md, mt, is_f, is_d)) != 0 {
+        let err = lastError();
         let _ = unsafe(lm_rt_fd_close(fd));
-        return Err(lastError());
+        return Err(err);
+    }
+    if sz > cast!(u64)(~0usize) {
+        let _ = unsafe(lm_rt_fd_close(fd));
+        return Err(Error.InvalidInput);
     }
     let n = cast!(usize)(sz);
     var ptr = unsafe(cast!(*inout u8)(0usize));
     if n > 0usize {
         ptr = unsafe(lm_rt_fs_mmap(fd, n, true));
         if unsafe(cast!(usize)(ptr) == 0usize) {
+            let err = lastError();
             let _ = unsafe(lm_rt_fd_close(fd));
-            return Err(lastError());
+            return Err(err);
         }
     }
     let _ = unsafe(lm_rt_fd_close(fd));
@@ -493,7 +505,7 @@ pub func TempFile.create(prefix: in str) -> Result!(TempFile, Error) {
 
 // Closes and atomically renames the temporary file to `dest`, preventing deletion on drop.
 pub func persist(self: inout TempFile, dest: in str) -> Result!(void, Error) {
-    let _ = self.file.close();
+    self.file.close()?;
     rename(self.path_str, dest)?;
     self.persisted = true;
     self.path_str = String.from(dest);
@@ -526,7 +538,17 @@ func strEqLocal(a: in str, b: in str) -> bool {
     return a == b;
 }
 
+func hasNulBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 0u8 { return true; }
+    }
+    return false;
+}
+
 func confinePath(root: in str, rel: in str) -> Result!(String, Error) {
+    if hasNulBytes(root.bytes()) || hasNulBytes(rel.bytes()) {
+        return Err(Error.InvalidInput);
+    }
     if path.isAbsolute(rel) {
         return Err(Error.InvalidInput);
     }

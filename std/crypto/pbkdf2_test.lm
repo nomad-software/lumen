@@ -8,7 +8,7 @@ func test_pbkdf2_sha256_standard_vectors() {
     var dk32: [32]u8 = [0u8; 32];
 
     // c = 1
-    deriveSha256("password".bytes(), "salt".bytes(), 1u32, dk32);
+    assert.isTrue(deriveSha256("password".bytes(), "salt".bytes(), 1u32, dk32), "c=1 ok");
     assert.eqStr(
         hex.encode(dk32),
         "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
@@ -16,7 +16,7 @@ func test_pbkdf2_sha256_standard_vectors() {
     );
 
     // c = 2
-    deriveSha256("password".bytes(), "salt".bytes(), 2u32, dk32);
+    assert.isTrue(deriveSha256("password".bytes(), "salt".bytes(), 2u32, dk32), "c=2 ok");
     assert.eqStr(
         hex.encode(dk32),
         "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
@@ -24,7 +24,7 @@ func test_pbkdf2_sha256_standard_vectors() {
     );
 
     // c = 4096
-    deriveSha256("password".bytes(), "salt".bytes(), 4096u32, dk32);
+    assert.isTrue(deriveSha256("password".bytes(), "salt".bytes(), 4096u32, dk32), "c=4096 ok");
     assert.eqStr(
         hex.encode(dk32),
         "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
@@ -33,12 +33,12 @@ func test_pbkdf2_sha256_standard_vectors() {
 
     // Multi-block dkLen = 40 bytes (> 32-byte hash length)
     var dk40: [40]u8 = [0u8; 40];
-    deriveSha256(
+    assert.isTrue(deriveSha256(
         "passwordPASSWORDpassword".bytes(),
         "saltSALTsaltSALTsaltSALTsaltSALTsalt".bytes(),
         4096u32,
         dk40
-    );
+    ), "dkLen=40 ok");
     assert.eqStr(
         hex.encode(dk40),
         "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9",
@@ -49,7 +49,7 @@ func test_pbkdf2_sha256_standard_vectors() {
     let pw_nul: [9]u8 = [0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x00u8, 0x77u8, 0x6Fu8, 0x72u8, 0x64u8];
     let salt_nul: [5]u8 = [0x73u8, 0x61u8, 0x00u8, 0x6Cu8, 0x74u8];
     var dk16: [16]u8 = [0u8; 16];
-    deriveSha256(pw_nul, salt_nul, 4096u32, dk16);
+    assert.isTrue(deriveSha256(pw_nul, salt_nul, 4096u32, dk16), "embedded NUL ok");
     assert.eqStr(
         hex.encode(dk16),
         "89b69d0516f829893c696226650a8687",
@@ -59,29 +59,35 @@ func test_pbkdf2_sha256_standard_vectors() {
 
 @test
 func test_pbkdf2_edge_cases() {
-    // iterations == 0 leaves dst unchanged
+    // iterations == 0 is rejected (returns false and leaves dst unchanged)
     var buf: [16]u8 = [0x5Au8; 16];
-    deriveSha256("password".bytes(), "salt".bytes(), 0u32, buf);
+    assert.isFalse(deriveSha256("password".bytes(), "salt".bytes(), 0u32, buf), "iterations=0 rejected");
     for i in 0usize..16usize {
         assert.eqI64(cast!(i64)(buf[i]), 0x5Ai64, "iterations=0 leaves dst intact");
     }
 
-    // Empty dst does not fail
+    // dkLen overflow check: (2^32 - 1) * 32 is valid; +1 is rejected
+    assert.isTrue(validateParams(1u32, 137438953440u64), "max dkLen allowed");
+    assert.isFalse(validateParams(1u32, 137438953441u64), "dkLen > (2^32-1)*32 rejected");
+    assert.isFalse(validateParams(0u32, 32u64), "iterations=0 rejected by validateParams");
+
+    // Empty dst with iterations > 0 succeeds; iterations == 0 still rejected
     var empty_dst: [0]u8 = [];
-    deriveSha256("password".bytes(), "salt".bytes(), 10u32, empty_dst);
+    assert.isTrue(deriveSha256("password".bytes(), "salt".bytes(), 10u32, empty_dst), "empty dst ok");
+    assert.isFalse(deriveSha256("password".bytes(), "salt".bytes(), 0u32, empty_dst), "empty dst iterations=0 rejected");
 
     // Empty password and empty salt produce deterministic non-zero output
     let empty: [0]u8 = [];
     var dk_a: [32]u8 = [0u8; 32];
     var dk_b: [32]u8 = [0u8; 32];
-    deriveSha256(empty, empty, 3u32, dk_a);
-    deriveSha256(empty, empty, 3u32, dk_b);
+    assert.isTrue(deriveSha256(empty, empty, 3u32, dk_a), "empty pw/salt ok a");
+    assert.isTrue(deriveSha256(empty, empty, 3u32, dk_b), "empty pw/salt ok b");
     assert.eqBytes(dk_a, dk_b, "empty password/salt deterministic");
 
     // Shorter dkLen matches prefix of longer dkLen
     var dk10: [10]u8 = [0u8; 10];
     var dk64: [64]u8 = [0u8; 64];
-    deriveSha256("pw".bytes(), "s".bytes(), 5u32, dk10);
-    deriveSha256("pw".bytes(), "s".bytes(), 5u32, dk64);
+    assert.isTrue(deriveSha256("pw".bytes(), "s".bytes(), 5u32, dk10), "dk10 ok");
+    assert.isTrue(deriveSha256("pw".bytes(), "s".bytes(), 5u32, dk64), "dk64 ok");
     assert.eqBytes(dk10, dk64[0usize..10usize], "shorter dkLen is prefix of longer dkLen");
 }

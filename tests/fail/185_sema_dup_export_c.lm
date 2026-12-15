@@ -1,0 +1,5 @@
+// EXPECT_ERROR: duplicate
+export "C" func dup_c_fn() -> i32 { return 1; }
+export "C" func dup_c_fn() -> i32 { return 2; }
+
+func main() -> i32 { return 0; }

@@ -35,6 +35,16 @@ func testIsSafeLinkTargetValidation() {
     assert.isFalse(isSafeLinkTarget("a/link", "\\bad"), "backslash target rejected");
     assert.isFalse(isSafeLinkTarget("a/link", ""), "empty target rejected");
     assert.isFalse(isSafeLinkTarget("../bad", "ok.txt"), "unsafe entry path rejected");
+
+    // Hardened edge cases: drive letters, interior backslash/NUL, trailing slashes
+    assert.isFalse(isSafePath("./C:foo.txt"), "dot-prefixed drive letter rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", "C:foo.txt"), "drive letter target rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", "./C:foo.txt"), "dot drive letter target rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", "sub\\..\\..\\evil"), "interior backslash target rejected");
+    assert.isFalse(isSafeLinkTarget("a/link", "ok\0evil"), "interior NUL target rejected");
+    assert.isFalse(isSafeLinkTarget("top_link/", "../escape.txt"), "trailing slash root link rejected");
+    assert.isFalse(isSafeLinkTarget("a/link/", "../../escape.txt"), "trailing slash nested link rejected");
+    assert.isTrue(isSafeLinkTarget("a/link/", "../ok.txt"), "trailing slash within root ok");
 }
 
 @test
@@ -159,5 +169,151 @@ func testConstantsAndSymlinkRejectionOnRead() {
     match r.nextEntry() {
         Err(Error.UnsafePath) => {}
         _ => { assert.fail("expected UnsafePath for escaping symlink"); }
+    }
+}
+
+func makeRawHeader(name: in str, typeflag: u8, linkname: in str, size: u64, with_ustar: bool, prefix: in str) -> [512]u8 {
+    var hdr: [512]u8 = [0u8; 512];
+    copyBytes(hdr[0usize..100usize], name.bytes());
+    writeOctal(hdr[100usize..108usize], 420u64);
+    writeOctal(hdr[108usize..116usize], 0u64);
+    writeOctal(hdr[116usize..124usize], 0u64);
+    writeOctal(hdr[124usize..136usize], size);
+    writeOctal(hdr[136usize..148usize], 0u64);
+    for i in 148usize..156usize { hdr[i] = 32u8; }
+    hdr[156usize] = typeflag;
+    copyBytes(hdr[157usize..257usize], linkname.bytes());
+    if with_ustar {
+        copyBytes(hdr[257usize..263usize], "ustar\0".bytes());
+        hdr[263usize] = 48u8; hdr[264usize] = 48u8;
+    }
+    if prefix.len() > 0usize {
+        copyBytes(hdr[345usize..500usize], prefix.bytes());
+    }
+    let csum = headerChecksum(hdr);
+    writeOctal(hdr[148usize..155usize], csum);
+    hdr[155usize] = 32u8;
+    return hdr;
+}
+
+func appendBlockAndData(dst: inout List!(u8), hdr: in [512]u8, payload: in [u8]) {
+    for i in 0usize..512usize { dst.push(hdr[i]); }
+    for i in 0usize..payload.len() { dst.push(payload[i]); }
+    let rem = payload.len() % 512usize;
+    if rem != 0usize {
+        for _ in 0usize..(512usize - rem) { dst.push(0u8); }
+    }
+}
+
+@test
+func testNonUtf8HardLinkOctalAndUstarMagic() {
+    // 1. Non-UTF-8 header name returns Err(InvalidHeader) instead of panicking
+    var bad_utf8 = makeRawHeader("ok", TYPE_FILE, "", 0u64, true, "");
+    bad_utf8[0usize] = 0xFFu8;
+    bad_utf8[1usize] = 0xFEu8;
+    for i in 148usize..156usize { bad_utf8[i] = 32u8; }
+    writeOctal(bad_utf8[148usize..155usize], headerChecksum(bad_utf8));
+    bad_utf8[155usize] = 32u8;
+    var r_utf8 = Reader.fromBytes(bad_utf8);
+    match r_utf8.nextEntry() {
+        Err(Error.InvalidHeader) => {}
+        _ => { assert.fail("expected InvalidHeader for non-UTF-8 header"); }
+    }
+
+    // 2. Hard-link (TYPE_LINK) rejects '..' even when nested (hard links are archive-root-relative!)
+    let bad_hl = makeRawHeader("a/b/hardlink", TYPE_LINK, "../escape.txt", 0u64, true, "");
+    var r_hl = Reader.fromBytes(bad_hl);
+    match r_hl.nextEntry() {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath for hard-link with .."); }
+    }
+    let ok_hl = makeRawHeader("a/b/hardlink", TYPE_LINK, "a/target.txt", 0u64, true, "");
+    var r_ok_hl = Reader.fromBytes(ok_hl);
+    let hl_opt = assert.isOk!(Option!(Entry), Error)(r_ok_hl.nextEntry(), "valid hardlink");
+    let hl_entry = assert.isSome!(Entry)(hl_opt, "some hardlink");
+    assert.eqStr(hl_entry.linkname, "a/target.txt", "hardlink target");
+
+    // 3. Reject non-octal characters ('8') in octal header field (size)
+    var bad_oct = makeRawHeader("oct.txt", TYPE_FILE, "", 0u64, true, "");
+    bad_oct[124usize] = 56u8; // '8' is not octal!
+    for i in 148usize..156usize { bad_oct[i] = 32u8; }
+    writeOctal(bad_oct[148usize..155usize], headerChecksum(bad_oct));
+    bad_oct[155usize] = 32u8;
+    var r_oct = Reader.fromBytes(bad_oct);
+    match r_oct.nextEntry() {
+        Err(Error.InvalidHeader) => {}
+        _ => { assert.fail("expected InvalidHeader for non-octal digit"); }
+    }
+
+    // 4. USTAR magic required before prepending prefix
+    let no_ustar = makeRawHeader("file.txt", TYPE_FILE, "", 0u64, false, "ignored_prefix");
+    var r_nou = Reader.fromBytes(no_ustar);
+    let e_nou = assert.isSome!(Entry)(assert.isOk!(Option!(Entry), Error)(r_nou.nextEntry(), "no ustar"), "some no ustar");
+    assert.eqStr(e_nou.name, "file.txt", "prefix ignored without ustar magic");
+
+    let with_ustar = makeRawHeader("file.txt", TYPE_FILE, "", 0u64, true, "real_prefix");
+    var r_u = Reader.fromBytes(with_ustar);
+    let e_u = assert.isSome!(Entry)(assert.isOk!(Option!(Entry), Error)(r_u.nextEntry(), "with ustar"), "some ustar");
+    assert.eqStr(e_u.name, "real_prefix/file.txt", "prefix prepended with ustar magic");
+}
+
+@test
+func testPaxExtendedHeaderAndGnuLongLink() {
+    // 1. PAX extended header ('x') setting path, linkpath, and size
+    // "21 path=pax/hello.txt\n" -> len = 22! Wait: "22 path=pax/hello.txt\n" has length 22.
+    // "10 size=5\n" has length 10.
+    let pax_payload = "22 path=pax/hello.txt\n10 size=5\n";
+    var buf = List.new!(u8)();
+    let pax_hdr = makeRawHeader("PaxHeader", 120u8, "", cast!(u64)(pax_payload.len()), true, "");
+    appendBlockAndData(buf, pax_hdr, pax_payload.bytes());
+    let file_hdr = makeRawHeader("placeholder", TYPE_FILE, "", 0u64, true, "");
+    appendBlockAndData(buf, file_hdr, "world".bytes());
+    for _ in 0usize..1024usize { buf.push(0u8); }
+
+    var r = Reader.fromBytes(buf);
+    let e = assert.isSome!(Entry)(assert.isOk!(Option!(Entry), Error)(r.nextEntry(), "pax file"), "some pax");
+    assert.eqStr(e.name, "pax/hello.txt", "pax path override");
+    assert.eqUsize(cast!(usize)(e.size), 5usize, "pax size override");
+    assert.eqBytes(e.data, "world".bytes(), "pax payload");
+
+    // 2. PAX overflow size (u64::MAX) cleanly returns Err(Truncated) without integer overflow
+    let huge_pax = "29 size=18446744073709551615\n";
+    var buf_huge = List.new!(u8)();
+    let h_pax = makeRawHeader("PaxHuge", 120u8, "", cast!(u64)(huge_pax.len()), true, "");
+    appendBlockAndData(buf_huge, h_pax, huge_pax.bytes());
+    let h_file = makeRawHeader("big.bin", TYPE_FILE, "", 0u64, true, "");
+    appendBlockAndData(buf_huge, h_file, "".bytes());
+    var r_huge = Reader.fromBytes(buf_huge);
+    match r_huge.nextEntry() {
+        Err(Error.Truncated) => {}
+        _ => { assert.fail("expected Truncated for huge PAX size"); }
+    }
+
+    // 3. GNU LongLink ('K') and LongName ('L')
+    var buf_gnu = List.new!(u8)();
+    let long_n = "dir/subdir/gnu_long_symlink_name\0";
+    let long_t = "../target_via_gnu_K.txt\0";
+    let h_l = makeRawHeader("././@LongLink", 76u8, "", cast!(u64)(long_n.len()), true, "");
+    appendBlockAndData(buf_gnu, h_l, long_n.bytes());
+    let h_k = makeRawHeader("././@LongLink", 75u8, "", cast!(u64)(long_t.len()), true, "");
+    appendBlockAndData(buf_gnu, h_k, long_t.bytes());
+    let h_sym = makeRawHeader("short", TYPE_SYMLINK, "short_t", 0u64, true, "");
+    appendBlockAndData(buf_gnu, h_sym, "".bytes());
+    var r_gnu = Reader.fromBytes(buf_gnu);
+    let e_gnu = assert.isSome!(Entry)(assert.isOk!(Option!(Entry), Error)(r_gnu.nextEntry(), "gnu L+K"), "some gnu");
+    assert.eqStr(e_gnu.name, "dir/subdir/gnu_long_symlink_name", "gnu L name");
+    assert.eqStr(e_gnu.linkname, "../target_via_gnu_K.txt", "gnu K linkname");
+
+    // 4. Unsafe GNU LongLink ('K') escaping root is rejected
+    var buf_badk = List.new!(u8)();
+    let bad_t = "../../../etc/passwd\0";
+    let h_bk = makeRawHeader("././@LongLink", 75u8, "", cast!(u64)(bad_t.len()), true, "");
+    appendBlockAndData(buf_badk, h_bk, bad_t.bytes());
+    let h_bsym = makeRawHeader("a/link", TYPE_SYMLINK, "safe.txt", 0u64, true, "");
+    appendBlockAndData(buf_badk, h_bsym, "".bytes());
+    var r_badk = Reader.fromBytes(buf_badk);
+    match r_badk.nextEntry() {
+        Err(Error.UnsafePath) => {}
+        _ => { assert.fail("expected UnsafePath for escaping GNU LongLink"); }
     }
 }

@@ -23,13 +23,23 @@ typedef struct {
     bool cv_inited;
 } lm_det_task;
 
-static pthread_mutex_t lm_det_mu = PTHREAD_MUTEX_INITIALIZER;
-static lm_det_task lm_det_tasks[LM_DET_MAX_TASKS];
-static int lm_det_current = -1;
-static uint64_t lm_det_seed = 1;
-static uint64_t lm_det_rng = 1;
-static bool lm_det_inited = false;
-static _Thread_local int lm_det_tid = -1;
+extern pthread_mutex_t lm_det_mu;
+extern lm_det_task lm_det_tasks[LM_DET_MAX_TASKS];
+extern int lm_det_current;
+extern uint64_t lm_det_seed;
+extern uint64_t lm_det_rng;
+extern bool lm_det_inited;
+extern _Thread_local int lm_det_tid;
+
+#ifdef LUMEN_RT_IMPLEMENTATION
+pthread_mutex_t lm_det_mu = PTHREAD_MUTEX_INITIALIZER;
+lm_det_task lm_det_tasks[LM_DET_MAX_TASKS];
+int lm_det_current = -1;
+uint64_t lm_det_seed = 1;
+uint64_t lm_det_rng = 1;
+bool lm_det_inited = false;
+_Thread_local int lm_det_tid = -1;
+#endif
 
 static inline uint64_t lm_det_rand_locked(void) {
     uint64_t x = lm_det_rng;
@@ -55,7 +65,10 @@ static inline void lm_det_ensure_init_locked(void) {
             lm_det_tasks[i].blocked_on = NULL;
             lm_det_tasks[i].cv_inited = false;
         }
-        pthread_cond_init(&lm_det_tasks[0].cv, NULL);
+        if (pthread_cond_init(&lm_det_tasks[0].cv, NULL) != 0) {
+            pthread_mutex_unlock(&lm_det_mu);
+            lm_trap_at("pthread_cond_init failed", __FILE__, __LINE__);
+        }
         lm_det_tasks[0].cv_inited = true;
         lm_det_tasks[0].state = LM_DET_RUNNING;
         lm_det_current = 0;
@@ -63,7 +76,8 @@ static inline void lm_det_ensure_init_locked(void) {
         lm_det_inited = true;
     }
     if (lm_det_tid < 0) {
-        lm_det_tid = 0;
+        pthread_mutex_unlock(&lm_det_mu);
+        lm_trap_at("unregistered thread entered deterministic scheduler", __FILE__, __LINE__);
     }
 }
 
@@ -181,13 +195,6 @@ static inline void lm_mutex_destroy(lm_mutex_base *m) {
 }
 
 /* Built-in Channel (deterministic MPMC queue) */
-typedef struct lm_chan_node {
-    struct lm_chan_node *next;
-    _Alignas(max_align_t) uint8_t data[];
-} lm_chan_node;
-
-typedef void (*lm_drop_fn)(void *);
-
 typedef struct {
     lm_chan_node *head;
     lm_chan_node *tail;
@@ -269,6 +276,7 @@ static inline bool lm_chan_send(lm_chan_state *ch, const void *elem) {
     pthread_mutex_lock(&lm_det_mu);
     lm_det_ensure_init_locked();
     int me = lm_det_tid;
+    lm_det_yield_locked(me);
     if (ch->receivers == 0) {
         pthread_mutex_unlock(&lm_det_mu);
         return false;
@@ -329,7 +337,10 @@ typedef struct {
     lm_scope *scope;
 } lm_det_spawn_arg;
 
-static void *lm_det_trampoline(void *raw) {
+extern void *lm_det_trampoline(void *raw);
+
+#ifdef LUMEN_RT_IMPLEMENTATION
+void *lm_det_trampoline(void *raw) {
     lm_det_spawn_arg *sa = (lm_det_spawn_arg *)raw;
     void *(*fn)(void *) = sa->fn;
     void *arg = sa->arg;
@@ -354,6 +365,7 @@ static void *lm_det_trampoline(void *raw) {
     pthread_mutex_unlock(&lm_det_mu);
     return NULL;
 }
+#endif
 
 static inline void lm_scope_init(lm_scope *sc) {
     sc->threads = NULL;
@@ -380,21 +392,40 @@ static inline void lm_scope_spawn(lm_scope *sc, void *(*fn)(void *), void *arg) 
         lm_trap_at("deterministic scheduler task limit exceeded", __FILE__, __LINE__);
     }
     if (!lm_det_tasks[cid].cv_inited) {
-        pthread_cond_init(&lm_det_tasks[cid].cv, NULL);
+        if (pthread_cond_init(&lm_det_tasks[cid].cv, NULL) != 0) {
+            pthread_mutex_unlock(&lm_det_mu);
+            lm_trap_at("pthread_cond_init failed", __FILE__, __LINE__);
+        }
         lm_det_tasks[cid].cv_inited = true;
     }
     lm_det_tasks[cid].state = LM_DET_RUNNABLE;
     lm_det_tasks[cid].blocked_on = NULL;
 
     if (sc->count == sc->cap) {
+        if (sc->cap > SIZE_MAX / 2) {
+            lm_det_tasks[cid].state = LM_DET_UNUSED;
+            pthread_mutex_unlock(&lm_det_mu);
+            lm_trap_at("scope capacity overflow", __FILE__, __LINE__);
+        }
         size_t ncap = sc->cap ? sc->cap * 2 : 4;
+        if (ncap > SIZE_MAX / sizeof(pthread_t) || ncap > SIZE_MAX / sizeof(int)) {
+            lm_det_tasks[cid].state = LM_DET_UNUSED;
+            pthread_mutex_unlock(&lm_det_mu);
+            lm_trap_at("scope capacity overflow", __FILE__, __LINE__);
+        }
         pthread_t *nt = (pthread_t *)realloc(sc->threads, ncap * sizeof(pthread_t));
-        int *ni = (int *)realloc(sc->task_ids, ncap * sizeof(int));
-        if (!nt || !ni) {
+        if (!nt) {
+            lm_det_tasks[cid].state = LM_DET_UNUSED;
             pthread_mutex_unlock(&lm_det_mu);
             lm_trap_at("out of memory", __FILE__, __LINE__);
         }
         sc->threads = nt;
+        int *ni = (int *)realloc(sc->task_ids, ncap * sizeof(int));
+        if (!ni) {
+            lm_det_tasks[cid].state = LM_DET_UNUSED;
+            pthread_mutex_unlock(&lm_det_mu);
+            lm_trap_at("out of memory", __FILE__, __LINE__);
+        }
         sc->task_ids = ni;
         sc->cap = ncap;
     }

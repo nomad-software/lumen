@@ -81,6 +81,13 @@ func test_to_f64_and_to_f32() {
     assert.isTrue(math.isClose(cast!(f64)(f), 2.25, 1e-6, 1e-6), "f32 value");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(toF32(""), "f32 empty"))), 1i64, "f32 Empty");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(toF32("notfloat"), "f32 invalid"))), 2i64, "f32 InvalidSyntax");
+
+    // No double-rounding through f64:
+    // 1.0 + 2^-23 + 2^-24 = 1.000000178813934326171875 (exact midpoint between 0x3F800001 and 0x3F800002).
+    // "1.00000017881393430" is strictly below the midpoint, so direct f32 parse rounds down to 0x3F800001,
+    // whereas parsing via f64 first rounds up to the exact midpoint and double-rounds to 0x3F800002!
+    let f_no_dr = assert.isOk(toF32("1.00000017881393430"), "f32 no double rounding");
+    assert.isTrue(math.toBits32(f_no_dr) == 0x3F800001u32, "toF32 avoids double rounding through f64");
 }
 
 @test
@@ -120,11 +127,13 @@ func test_unquote_all_escapes() {
 
 @test
 func test_unquote_errors_and_buffer_too_small() {
-    // Missing quotes / too short
+    // Missing quotes / too short / unescaped interior quotes
     assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote(""), "empty"))), 2i64, "empty -> InvalidSyntax");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\""), "single quote"))), 2i64, "single quote -> InvalidSyntax");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("abc"), "unquoted"))), 2i64, "unquoted -> InvalidSyntax");
     assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"abc"), "unclosed"))), 2i64, "unclosed -> InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"a\"b\""), "unescaped interior quote"))), 2i64, "unescaped interior quote -> InvalidSyntax");
+    assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\"\""), "triple quote"))), 2i64, "triple quote -> InvalidSyntax");
 
     // Invalid escapes
     assert.eqI64(cast!(i64)(errTag(assert.isErr(unquote("\"\\\""), "trailing backslash"))), 2i64, "trailing \\");

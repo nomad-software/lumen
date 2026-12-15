@@ -277,4 +277,24 @@ func testBitstreamRoundTripAndEdgeCases() {
     assert.isTrue(w3.writeBits(tiny2, 0xAAu64, 8u32), "fill tiny2");
     assert.isTrue(w3.writeBits(tiny2, 0x1u64, 3u32), "buffer 3 pending bits");
     assert.isFalse(w3.alignWriterToByte(tiny2), "align fails when dst full");
+    assert.eqUsize(w3.byte_pos, 1usize, "failed align preserves byte_pos");
+    assert.isTrue(w3.bit_count == 3u32 && w3.bit_buf == 0x1u64, "failed align preserves pending bits");
+
+    // Failed writeBits must leave writer state and dst intact so retry on larger buffer succeeds
+    var small_dst: [2]u8 = [0u8; 2];
+    var w4 = Writer.new();
+    assert.isTrue(w4.writeBits(small_dst, 0x5u64, 4u32), "write initial 4 bits");
+    assert.isFalse(w4.writeBits(small_dst, 0x123456u64, 24u32), "write 24 bits overflows 2-byte dst");
+    assert.eqUsize(w4.byte_pos, 0usize, "failed writeBits leaves byte_pos intact");
+    assert.isTrue(w4.bit_count == 4u32 && w4.bit_buf == 0x5u64, "failed writeBits leaves bit_buf and bit_count intact");
+    assert.isTrue(small_dst[0usize] == 0u8 && small_dst[1usize] == 0u8, "failed writeBits leaves dst untouched");
+    var bigger_dst: [8]u8 = [0u8; 8];
+    assert.isTrue(w4.writeBits(bigger_dst, 0x123456u64, 24u32), "retry on bigger dst succeeds");
+    assert.isTrue(w4.alignWriterToByte(bigger_dst), "align bigger dst");
+    var r4 = Reader.new();
+    assert.isTrue(assert.isSome!(u64)(r4.readBits(bigger_dst, 4u32), "r4 4") == 0x5u64, "r4 initial 4 bits");
+    assert.isTrue(assert.isSome!(u64)(r4.readBits(bigger_dst, 24u32), "r4 24") == 0x123456u64, "r4 retried 24 bits");
+
+    // nextPow2 usize::MAX edge
+    assert.eqUsize(nextPow2(~0usize), 0usize, "nextPow2(usize::MAX) wraps to 0");
 }

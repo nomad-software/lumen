@@ -2,25 +2,19 @@
 
 extern "C" {
     func lm_rt_zeroize(buf: inout [u8]);
+    func lm_rt_consttime_equal(a: in [u8], b: in [u8]) -> bool;
+    func lm_rt_consttime_select_u8(cond: u8, a: u8, b: u8) -> u8;
 }
 
 // Compares two byte slices in constant time with respect to their contents.
 // Returns `false` immediately if the slices have different lengths, or if any byte differs.
 pub func equal(a: in [u8], b: in [u8]) -> bool {
-    if a.len() != b.len() { return false; }
-    var diff: u8 = 0u8;
-    for i in 0usize..a.len() {
-        diff = diff | (a[i] ^ b[i]);
-    }
-    return diff == 0u8;
+    return unsafe(lm_rt_consttime_equal(a, b));
 }
 
-// Selects `a` if `cond != 0` or `b` if `cond == 0` using branchless bitmask operations.
+// Selects `a` if `cond != 0` or `b` if `cond == 0` using volatile, compiler-barrier-protected bitmask operations.
 pub func selectByte(cond: u8, a: u8, b: u8) -> u8 {
-    // cond != 0 => a, cond == 0 => b (branchless)
-    let nz = ((cond | (0u8 -% cond)) >> 7u8) & 1u8;
-    let mask = 0u8 -% nz;
-    return (a & mask) | (b & (~mask));
+    return unsafe(lm_rt_consttime_select_u8(cond, a, b));
 }
 
 // Overwrites every byte in `buf` with zero using a volatile memory clear that the compiler will not elide.

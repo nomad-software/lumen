@@ -1,0 +1,24 @@
+// EXPECT_ERROR: borrowed
+struct Holder {
+    x: i32,
+}
+
+func clobber(o: inout Option!(String)) -> Holder {
+    o = None;
+    return Holder { x: 1 };
+}
+
+func bad(o: inout Option!(String)) -> i32 {
+    match o {
+        Some(s) => {
+            let _ = clobber(o).x;
+            return cast!(i32)(s.len());
+        }
+        None => { return 0; }
+    }
+}
+
+func main() -> i32 {
+    var o: Option!(String) = Some(String.from("hi"));
+    return bad(o);
+}

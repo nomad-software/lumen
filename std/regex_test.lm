@@ -43,6 +43,25 @@ func testCompileErrors() {
     assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(Regex.compile("a{2,x}"), "bad max")), "bad max");
     assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(Regex.compile("a{2"), "unclosed brace")), "unclosed brace");
 
+    // Quantifier integer overflow (2^64 + 1 wraps to 1 if unchecked!) must fail with InvalidQuantifier
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(Regex.compile("a{18446744073709551617}"), "u64+1 overflow")), "u64+1 overflow");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(Regex.compile("a{1,18446744073709551617}"), "u64+1 max overflow")), "u64+1 max overflow");
+    assert.isTrue(isInvalidQuant(assert.isErr!(Regex, Error)(Regex.compile("a{9999999999999999999999999999}"), "huge quantifier")), "huge quantifier");
+
+    // Reversed character range [z-a] must be rejected
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(Regex.compile("[z-a]"), "reversed range [z-a]")), "reversed range [z-a]");
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(Regex.compile("[9-0]"), "reversed range [9-0]")), "reversed range [9-0]");
+
+    // Bytecode instruction budget prevents OOM on nested counted quantifiers
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(Regex.compile("(?:(?:a{100}){100}){2}"), "instruction budget")), "instruction budget exceeded");
+
+    // Recursion depth cap prevents stack overflow on deeply nested non-capturing groups
+    var deep = String.new();
+    for _ in 0usize..200usize { deep.pushStr("(?:"); }
+    deep.push('a');
+    for _ in 0usize..200usize { deep.push(')'); }
+    assert.isTrue(isSyntaxErr(assert.isErr!(Regex, Error)(Regex.compile(deep), "nesting depth cap")), "nesting depth exceeded");
+
     // 31 explicit groups succeed (group 0 + 31 = 32); 32 explicit groups fail with TooManyGroups
     var p31 = String.new();
     for _ in 0usize..31usize { p31.pushStr("(a)"); }
@@ -257,4 +276,43 @@ func testFindAllReplaceSplitAndRedosResistance() {
     let redos2 = assert.isOk!(Regex, Error)(Regex.compile("^(a+)+b$"), "redos2");
     assert.isTrue(redos2.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"), "redos2 match");
     assert.isFalse(redos2.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"), "redos2 linear reject");
+}
+
+@test
+func testUtf8BoundarySafetyAndTrailingAnchorDeduplication() {
+    // Trailing $ must match ONCE at end of string in findAll, split, and replaceAll
+    let eol = assert.isOk!(Regex, Error)(Regex.compile("$"), "eol $");
+    let eol_ms = eol.findAll("abc");
+    assert.eqUsize(eol_ms.len(), 1usize, "$ matches once at end of abc");
+    assert.eqUsize(eol_ms[0usize].start, 3usize, "$ start == 3");
+    assert.eqUsize(eol_ms[0usize].end, 3usize, "$ end == 3");
+    let eol_sp = eol.split("abc");
+    assert.eqUsize(eol_sp.len(), 2usize, "$ split produces 2 parts");
+    assert.eqStr(eol_sp[0usize], "abc", "$ split[0]");
+    assert.eqStr(eol_sp[1usize], "", "$ split[1]");
+    assert.eqStr(eol.replaceAll("abc", "!"), "abc!", "$ replaceAll appends once");
+
+    // Zero-length matches on multibyte UTF-8 must advance by full UTF-8 scalar, never mid-codepoint
+    let empty_re = assert.isOk!(Regex, Error)(Regex.compile(""), "empty re");
+    let sp_utf8 = empty_re.split("é😀a");
+    assert.eqUsize(sp_utf8.len(), 5usize, "empty split on 3 UTF-8 scalars gives 5 parts");
+    assert.eqStr(sp_utf8[0usize], "", "sp_utf8[0]");
+    assert.eqStr(sp_utf8[1usize], "é", "sp_utf8[1]");
+    assert.eqStr(sp_utf8[2usize], "😀", "sp_utf8[2]");
+    assert.eqStr(sp_utf8[3usize], "a", "sp_utf8[3]");
+    assert.eqStr(sp_utf8[4usize], "", "sp_utf8[4]");
+
+    let z = assert.isOk!(Regex, Error)(Regex.compile("z*"), "z*");
+    assert.eqStr(z.replaceAll("é😀", "|"), "|é|😀|", "zero-len replaceAll preserves multibyte UTF-8");
+    let zm_utf8 = z.findAll("é");
+    assert.eqUsize(zm_utf8.len(), 2usize, "z* findAll on 2-byte é yields 2 boundary matches");
+    assert.eqUsize(zm_utf8[0usize].start, 0usize, "zm[0] at 0");
+    assert.eqUsize(zm_utf8[1usize].start, 2usize, "zm[1] at 2");
+
+    // Single-byte patterns (like `.` or `[^a]`) on multibyte UTF-8 must never slice mid-codepoint in replace/replaceAll/split
+    let dot = assert.isOk!(Regex, Error)(Regex.compile("."), "dot");
+    assert.eqStr(dot.replace("éa", "X"), "Xa", "dot.replace snaps to UTF-8 boundary");
+    assert.eqStr(dot.replaceAll("aé😀b", "X"), "XXXX", "dot.replaceAll snaps to UTF-8 boundary");
+    let dot_sp = dot.split("aé");
+    assert.eqUsize(dot_sp.len(), 3usize, "dot.split on aé produces 3 empty parts");
 }

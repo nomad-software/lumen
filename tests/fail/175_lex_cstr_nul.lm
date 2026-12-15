@@ -1,0 +1,6 @@
+// EXPECT_ERROR: nul
+func main() -> i32 {
+    let s = c"a\0b";
+    let _ = s;
+    return 0;
+}

@@ -80,13 +80,22 @@ func testOptionalRfc1952HeaderFlags() {
     // FCOMMENT: "comment\0"
     pushStrBytes(crafted, "comment");
     crafted.push(0u8);
-    // FHCRC: 2 bytes
-    crafted.push(0x12u8); crafted.push(0x34u8);
+    // FHCRC: low 16 bits of CRC32 of header bytes so far (little-endian, per RFC 1952 §2.3.1.2)
+    let hcrc = cast!(u16)(crc32Ieee(crafted) & 0xFFFFu32);
+    crafted.push(cast!(u8)(hcrc & 0xFFu16));
+    crafted.push(cast!(u8)(hcrc >> 8u16));
     // DEFLATE body + 8-byte trailer from base[10..]
     for i in 10usize..base.len() { crafted.push(base[i]); }
 
     let dec = assert.isOk(decompress(crafted), "decomp optional flags");
     assert.eqBytes(dec, "payload with optional header fields".bytes(), "optional flags rt");
+
+    // Corrupt FHCRC -> rejected with CrcMismatch
+    var bad_hcrc = List.withCap!(u8)(crafted.len());
+    for i in 0usize..crafted.len() { bad_hcrc.push(crafted[i]); }
+    let fhcrc_pos = 10usize + 2usize + 3usize + 9usize + 8usize;
+    bad_hcrc[fhcrc_pos] = bad_hcrc[fhcrc_pos] ^ 0xFFu8;
+    assert.isTrue(isCrcMismatch(assert.isErr(decompress(bad_hcrc), "bad fhcrc")), "bad fhcrc");
 }
 
 @test
@@ -132,4 +141,36 @@ func testCorruptionAndHeaderErrors() {
     let sz_pos = bad_sz.len() - 4usize;
     bad_sz[sz_pos] = bad_sz[sz_pos] ^ 0x01u8;
     assert.isTrue(isSizeMismatch(assert.isErr(decompress(bad_sz), "size mismatch")), "size mismatch");
+
+    // Reserved FLG bits (0xE0) rejected with InvalidHeader
+    var bad_flg = List.withCap!(u8)(base.len());
+    for i in 0usize..base.len() { bad_flg.push(base[i]); }
+    bad_flg[3usize] = 0x20u8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_flg), "reserved flg 0x20")), "reserved flg 0x20");
+    bad_flg[3usize] = 0x80u8;
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(bad_flg), "reserved flg 0x80")), "reserved flg 0x80");
+
+    // Trailing non-gzip garbage rejected
+    var with_garbage = List.withCap!(u8)(base.len() + 4usize);
+    for i in 0usize..base.len() { with_garbage.push(base[i]); }
+    with_garbage.push(0xDEu8); with_garbage.push(0xADu8);
+    with_garbage.push(0xBEu8); with_garbage.push(0xEFu8);
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(with_garbage), "trailing garbage")), "trailing garbage");
+
+    // Trailing long non-gzip garbage (>= 18 bytes, bad magic) rejected
+    var with_long_garbage = List.withCap!(u8)(base.len() + 20usize);
+    for i in 0usize..base.len() { with_long_garbage.push(base[i]); }
+    for _ in 0usize..20usize { with_long_garbage.push(0x55u8); }
+    assert.isTrue(isInvalidHeader(assert.isErr(decompress(with_long_garbage), "trailing long garbage")), "trailing long garbage");
+}
+
+@test
+func testMultiMemberGzipStream() {
+    let m1 = compress("first gzip member; ".bytes());
+    let m2 = compress("second gzip member!".bytes());
+    var combined = List.withCap!(u8)(m1.len() + m2.len());
+    for i in 0usize..m1.len() { combined.push(m1[i]); }
+    for i in 0usize..m2.len() { combined.push(m2[i]); }
+    let dec = assert.isOk(decompress(combined), "multi-member gzip");
+    assert.eqBytes(dec, "first gzip member; second gzip member!".bytes(), "multi-member payload");
 }

@@ -141,6 +141,9 @@ pub struct AttrArg {
     pub has_val: bool,
     pub val_kind: i32,
     pub val_str: StrId,
+    pub val_int: u64,
+    pub val_float: f64,
+    pub val_char: u32,
     pub span: Span,
 }
 
@@ -247,7 +250,7 @@ pub struct Expr {
     pub char_val: u32,
     pub text_id: StrId,      // ident / str_lit / field name
     pub a: i32,              // lhs / operand / base / callee / scrutinee / ret_te / val
-    pub b: i32,              // rhs / index / count / body_stmt / ufcs_recv / ret_ty
+    pub b: i32,              // rhs / index / count / body_stmt / ufcs_recv
     pub list1: SliceRange,   // elems / args / segs / params / arms
     pub list2: SliceRange,   // targs / field_inits / arg_modes / captures
     pub extra_ty: i32,       // closure ret_ty

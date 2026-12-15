@@ -267,8 +267,6 @@ func pointUnpack(s: in [u8]) -> Option!(Point) {
     let den2 = feSq(den);
     let den4 = feSq(den2);
     let den6 = feMul(den4, den2);
-    let t = feMul(feMul(num, den2), feMul(num, den4)); // num^2 * den^6? Wait: TweetNaCl formula is cleaner:
-    let _ = t;
     // Direct RFC 8032 §5.1.3: x = num * den^3 * (num * den^7)^((p-5)/8)
     let den3 = feMul(den2, den);
     let den7 = feMul(den6, den);

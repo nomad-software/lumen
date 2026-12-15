@@ -1,0 +1,11 @@
+// EXPECT_ERROR: exclusivity
+func callPair(x: inout i32, f: inout func()) {
+    f();
+    x += 1;
+}
+
+func main() -> i32 {
+    var x = 1;
+    callPair(x, unsafe(func() { x += 10; }));
+    return x;
+}

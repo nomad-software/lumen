@@ -4,10 +4,18 @@ func isSep(b: u8) -> bool {
     return b == 47u8 || b == 92u8;
 }
 
+func isAsciiLetter(b: u8) -> bool {
+    return (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8);
+}
+
+func hasDrivePrefixBytes(bs: in [u8]) -> bool {
+    return bs.len() >= 3usize && isAsciiLetter(bs[0usize]) && bs[1usize] == 58u8 && isSep(bs[2usize]);
+}
+
 func isAbsBytes(bs: in [u8]) -> bool {
     if bs.len() == 0usize { return false; }
     if isSep(bs[0usize]) { return true; }
-    if bs.len() >= 3usize && bs[1usize] == 58u8 && isSep(bs[2usize]) { return true; }
+    if hasDrivePrefixBytes(bs) { return true; }
     return false;
 }
 
@@ -39,8 +47,10 @@ pub func join3(a: in str, b: in str, c: in str) -> String {
 }
 
 func trimTrailingSepsEnd(bs: in [u8]) -> usize {
+    var min_end: usize = 1usize;
+    if hasDrivePrefixBytes(bs) { min_end = 3usize; }
     var end = bs.len();
-    while end > 1usize && isSep(bs[end - 1usize]) {
+    while end > min_end && isSep(bs[end - 1usize]) {
         end -= 1usize;
     }
     return end;
@@ -56,20 +66,39 @@ func lastSepIdx(bs: in [u8], end: usize) -> isize {
     return last;
 }
 
+func parentBytes(p: in str, bs: in [u8]) -> String {
+    let end = trimTrailingSepsEnd(bs);
+    if end == 0usize { return String.from("."); }
+    if hasDrivePrefixBytes(bs) {
+        if end == 3usize { return String.from(p[0usize..3usize]); }
+        let idx = lastSepIdx(bs, end);
+        var cut = cast!(usize)(idx);
+        while cut > 2usize && isSep(bs[cut - 1usize]) {
+            cut -= 1usize;
+        }
+        if cut <= 2usize { return String.from(p[0usize..3usize]); }
+        return String.from(p[0usize..cut]);
+    }
+    let idx = lastSepIdx(bs, end);
+    if idx < 0isize { return String.from("."); }
+    var cut = cast!(usize)(idx);
+    while cut > 0usize && isSep(bs[cut - 1usize]) {
+        cut -= 1usize;
+    }
+    if cut == 0usize { return String.from("/"); }
+    return String.from(p[0usize..cut]);
+}
+
 // Returns the parent directory of `p`, or `"."` if `p` has no directory separator, or `"/"` at root.
 pub func parent(p: in str) -> String {
-    let end = trimTrailingSepsEnd(p.bytes());
-    if end == 0usize { return String.from("."); }
-    let idx = lastSepIdx(p.bytes(), end);
-    if idx < 0isize { return String.from("."); }
-    if idx == 0isize { return String.from("/"); }
-    return String.from(p[0usize..cast!(usize)(idx)]);
+    return parentBytes(p, p.bytes());
 }
 
 func fileNameBounds(bs: in [u8]) -> (usize, usize) {
     let end = trimTrailingSepsEnd(bs);
     if end == 0usize { return (0usize, 0usize); }
     if end == 1usize && isSep(bs[0usize]) { return (0usize, 0usize); }
+    if end == 3usize && hasDrivePrefixBytes(bs) { return (0usize, 0usize); }
     let idx = lastSepIdx(bs, end);
     if idx < 0isize { return (0usize, end); }
     return (cast!(usize)(idx) + 1usize, end);
@@ -123,8 +152,10 @@ pub func hasExtension(p: in str, ext: in str) -> bool {
 }
 
 // Returns a copy of `p` with its final extension replaced by `ext` (or removed if `ext` is empty).
+// Returns `p` unchanged when it has no file name (such as `""` or root `"/"`).
 pub func withExtension(p: in str, ext: in str) -> String {
     let (s, e) = fileNameBounds(p.bytes());
+    if s == e { return String.from(p); }
     let dot = lastDotInRange(p.bytes(), s, e);
     var out = String.from(p[0usize..dot]);
     if ext.len() > 0usize {
@@ -159,8 +190,14 @@ pub func splitComponents(p: in str) -> List!(String) {
 
 // Lexically normalizes `p` by collapsing redundant separators, resolving `.` and `..`, and returning `"."` if empty.
 pub func normalize(p: in str) -> String {
+    let has_drive = hasDrivePrefixBytes(p.bytes());
     let abs = isAbsolute(p);
-    let comps = splitComponents(p);
+    var comps = List.new!(String)();
+    if has_drive {
+        comps = splitComponents(p[3usize..p.len()]);
+    } else {
+        comps = splitComponents(p);
+    }
     var stack = List.new!(String)();
     for i in 0usize..comps.len() {
         var seg = String.new();
@@ -187,7 +224,12 @@ pub func normalize(p: in str) -> String {
         stack.push(seg);
     }
     var out = String.new();
-    if abs { out.push('/'); }
+    if has_drive {
+        out.pushStr(p[0usize..2usize]);
+        out.push('/');
+    } else if abs {
+        out.push('/');
+    }
     for i in 0usize..stack.len() {
         if i > 0usize { out.push('/'); }
         stack.withRef(i, func(s: in String) { out.pushStr(s); });
@@ -198,12 +240,39 @@ pub func normalize(p: in str) -> String {
     return out;
 }
 
+func sameRootBytes(ba: in [u8], bb: in [u8]) -> bool {
+    let abs_a = isAbsBytes(ba);
+    let abs_b = isAbsBytes(bb);
+    if abs_a != abs_b { return false; }
+    if !abs_a { return true; }
+    let da = hasDrivePrefixBytes(ba);
+    let db = hasDrivePrefixBytes(bb);
+    if da != db { return false; }
+    if da && db { return ba[0usize] == bb[0usize]; }
+    return true;
+}
+
+func sameRoot(a: in str, b: in str) -> bool {
+    return sameRootBytes(a.bytes(), b.bytes());
+}
+
 // Computes a relative path from `base` to `p` after normalizing both paths, returning `"."` when equal.
+// If `p` and `base` have incompatible roots (e.g. mixed absolute/relative or different drive letters),
+// returns the normalized `p`.
 pub func relativeTo(p: in str, base: in str) -> String {
     let np = normalize(p);
     let nb = normalize(base);
-    let pc = splitComponents(np);
-    let bc = splitComponents(nb);
+    if !sameRoot(np, nb) {
+        return np;
+    }
+    var pc = List.new!(String)();
+    if !strEqLocal(np, ".") {
+        pc = splitComponents(np);
+    }
+    var bc = List.new!(String)();
+    if !strEqLocal(nb, ".") {
+        bc = splitComponents(nb);
+    }
     var common: usize = 0usize;
     while common < pc.len() && common < bc.len() {
         var sa = String.new();

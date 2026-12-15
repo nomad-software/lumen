@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -233,9 +234,7 @@ static inline int lm_utf8_validate(const uint8_t *p, size_t len) {
     return 0;
 }
 
-int32_t lm_rt_utf8_validate(const uint8_t *p, size_t len) {
-    return (int32_t)lm_utf8_validate(p, len);
-}
+int32_t lm_rt_utf8_validate(const uint8_t *p, size_t len);
 
 static inline uint64_t lm_f64_to_bits(double x) {
     uint64_t u = 0;
@@ -479,155 +478,6 @@ static inline void lm_allocator_drop(lm_allocator *a) {
     }
 }
 
-static inline void *lm_alloc_raw(lm_allocator a, size_t size, size_t align) {
-    if (size == 0) return NULL;
-    void *p = NULL;
-    if (a.ctrl == NULL) {
-        p = malloc(size);
-    } else {
-        p = a.ctrl->vt->alloc_fn(a.ctrl, size, align);
-    }
-    if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
-    return p;
-}
-
-static inline void *lm_try_alloc_raw(lm_allocator a, size_t size, size_t align) {
-    if (size == 0) return NULL;
-    if (a.ctrl == NULL) return malloc(size);
-    return a.ctrl->vt->alloc_fn(a.ctrl, size, align);
-}
-
-static inline void *lm_try_realloc_raw(lm_allocator a, void *ptr, size_t old_size, size_t new_size, size_t align) {
-    if (new_size == 0) {
-        if (ptr != NULL) {
-            if (a.ctrl == NULL) free(ptr);
-            else a.ctrl->vt->free_fn(a.ctrl, ptr, old_size, align);
-        }
-        return NULL;
-    }
-    if (a.ctrl == NULL) {
-        return realloc(ptr, new_size);
-    }
-    return a.ctrl->vt->realloc_fn(a.ctrl, ptr, old_size, new_size, align);
-}
-
-static inline void *lm_realloc_raw(lm_allocator a, void *ptr, size_t old_size, size_t new_size, size_t align) {
-    if (new_size == 0) {
-        if (ptr != NULL) {
-            if (a.ctrl == NULL) free(ptr);
-            else a.ctrl->vt->free_fn(a.ctrl, ptr, old_size, align);
-        }
-        return NULL;
-    }
-    void *p = NULL;
-    if (a.ctrl == NULL) {
-        p = realloc(ptr, new_size);
-    } else {
-        p = a.ctrl->vt->realloc_fn(a.ctrl, ptr, old_size, new_size, align);
-    }
-    if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
-    return p;
-}
-
-static inline void lm_free_raw(lm_allocator a, void *ptr, size_t size, size_t align) {
-    if (ptr == NULL) return;
-    if (a.ctrl == NULL) {
-        free(ptr);
-    } else {
-        a.ctrl->vt->free_fn(a.ctrl, ptr, size, align);
-    }
-}
-
-uint8_t *lm_alloc_try_bytes(const lm_allocator *a, size_t size, size_t align) {
-    return (uint8_t *)lm_try_alloc_raw(*a, size, align);
-}
-
-void lm_alloc_free_bytes(const lm_allocator *a, uint8_t *ptr, size_t size, size_t align) {
-    lm_free_raw(*a, ptr, size, align);
-}
-
-void lm_bytes_zero(uint8_t *dst, size_t n) {
-    if (n > 0) memset(dst, 0, n);
-}
-
-int32_t lm_rt_memcmp(const uint8_t *a, const uint8_t *b, size_t n) {
-    if (n == 0) return 0;
-    int r = memcmp(a, b, n);
-    return (r < 0) ? -1 : (r > 0 ? 1 : 0);
-}
-
-bool lm_rt_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
-    if (n == 0) return true;
-    return memcmp(a, b, n) == 0;
-}
-
-size_t lm_rt_memchr(const uint8_t *h, size_t len, uint8_t b) {
-    if (len == 0) return len;
-    const uint8_t *found = (const uint8_t *)memchr(h, (int)b, len);
-    return found ? (size_t)(found - h) : len;
-}
-
-size_t lm_rt_memrchr(const uint8_t *h, size_t len, uint8_t b) {
-    size_t i = len;
-    while (i > 0) {
-        i -= 1;
-        if (h[i] == b) return i;
-    }
-    return len;
-}
-
-size_t lm_rt_memfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len) {
-    if (n_len == 0) return 0;
-    if (n_len > h_len) return h_len;
-    if (n_len == 1) return lm_rt_memchr(h, h_len, n[0]);
-    uint8_t first = n[0];
-    uint8_t last = n[n_len - 1];
-    size_t max_start = h_len - n_len;
-    size_t pos = 0;
-    while (pos <= max_start) {
-        const uint8_t *m = (const uint8_t *)memchr(h + pos, (int)first, max_start - pos + 1);
-        if (!m) return h_len;
-        size_t off = (size_t)(m - h);
-        if (h[off + n_len - 1] == last &&
-            (n_len == 2 || memcmp(m + 1, n + 1, n_len - 2) == 0)) {
-            return off;
-        }
-        pos = off + 1;
-    }
-    return h_len;
-}
-
-size_t lm_rt_memrfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len) {
-    if (n_len == 0 || n_len > h_len) return h_len;
-    if (n_len == 1) return lm_rt_memrchr(h, h_len, n[0]);
-    uint8_t first = n[0];
-    uint8_t last = n[n_len - 1];
-    size_t i = h_len - n_len + 1;
-    while (i > 0) {
-        i -= 1;
-        if (h[i] == first && h[i + n_len - 1] == last &&
-            (n_len == 2 || memcmp(h + i + 1, n + 1, n_len - 2) == 0)) {
-            return i;
-        }
-    }
-    return h_len;
-}
-
-/* Built-in Arena backed by lm_alloc_ctrl */
-typedef struct lm_arena_chunk {
-    struct lm_arena_chunk *next;
-    size_t cap;
-    size_t used;
-    uint8_t data[];
-} lm_arena_chunk;
-
-typedef struct {
-    lm_alloc_ctrl base;
-    pthread_mutex_t mu;
-    lm_arena_chunk *head;
-    size_t default_cap;
-} lm_arena_ctrl;
-
 static inline size_t lm_next_pow2(size_t n) {
     if (n <= 1) return 1;
     if (n > (SIZE_MAX >> 1) + 1) return 0;
@@ -643,80 +493,126 @@ static inline size_t lm_next_pow2(size_t n) {
     return n + 1;
 }
 
-static inline void *lm_arena_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
-    lm_arena_ctrl *ac = (lm_arena_ctrl *)c;
-    if (align < sizeof(void *)) align = sizeof(void *);
-    align = lm_next_pow2(align);
-    if (align == 0 || size > SIZE_MAX - align) return NULL;
-    pthread_mutex_lock(&ac->mu);
-    lm_arena_chunk *ch = ac->head;
-    if (ch != NULL) {
-        uintptr_t cur = (uintptr_t)(ch->data + ch->used);
-        uintptr_t aligned = (cur + align - 1) & ~(uintptr_t)(align - 1);
-        size_t pad = (size_t)(aligned - cur);
-        if (pad <= ch->cap - ch->used && size <= ch->cap - ch->used - pad) {
-            void *p = ch->data + ch->used + pad;
-            ch->used += pad + size;
-            pthread_mutex_unlock(&ac->mu);
-            return p;
-        }
-    }
-    size_t need = size + align;
-    size_t cap = ac->default_cap;
-    if (cap < need) cap = need;
-    if (cap > SIZE_MAX - sizeof(lm_arena_chunk)) {
-        pthread_mutex_unlock(&ac->mu);
+static inline void *lm_global_alloc_overaligned(size_t size, size_t align) {
+    size_t req_align = lm_next_pow2(align);
+    if (req_align < sizeof(void *)) req_align = sizeof(void *);
+    if (req_align == 0 || req_align > SIZE_MAX - sizeof(void *) ||
+        size > SIZE_MAX - req_align - sizeof(void *)) {
         return NULL;
     }
-    lm_arena_chunk *nch = (lm_arena_chunk *)malloc(sizeof(lm_arena_chunk) + cap);
-    if (!nch) {
-        pthread_mutex_unlock(&ac->mu);
-        return NULL;
-    }
-    uintptr_t base_addr = (uintptr_t)nch->data;
-    uintptr_t aligned = (base_addr + align - 1) & ~(uintptr_t)(align - 1);
-    size_t pad = (size_t)(aligned - base_addr);
-    nch->next = ac->head;
-    nch->cap = cap;
-    nch->used = pad + size;
-    ac->head = nch;
-    void *p = nch->data + pad;
-    pthread_mutex_unlock(&ac->mu);
-    return p;
+    void *raw = malloc(size + req_align + sizeof(void *));
+    if (!raw) return NULL;
+    uintptr_t start = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned = (start + req_align - 1) & ~(uintptr_t)(req_align - 1);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
 }
 
-static inline void *lm_arena_realloc_fn(lm_alloc_ctrl *c, void *ptr, size_t old_size, size_t new_size, size_t align) {
-    void *np = lm_arena_alloc_fn(c, new_size, align);
+static inline void lm_global_free_overaligned(void *ptr) {
+    free(((void **)ptr)[-1]);
+}
+
+static inline void *lm_global_realloc_overaligned(void *ptr, size_t old_size, size_t new_size, size_t align) {
+    void *np = lm_global_alloc_overaligned(new_size, align);
     if (!np) return NULL;
     if (ptr != NULL) {
         size_t cp = old_size < new_size ? old_size : new_size;
         lm_memcpy(np, ptr, cp);
+        lm_global_free_overaligned(ptr);
     }
     return np;
 }
 
-static inline void lm_arena_free_fn(lm_alloc_ctrl *c, void *ptr, size_t size, size_t align) {
-    (void)c; (void)ptr; (void)size; (void)align;
-}
-
-static inline void lm_arena_destroy_fn(lm_alloc_ctrl *c) {
-    lm_arena_ctrl *ac = (lm_arena_ctrl *)c;
-    lm_arena_chunk *ch = ac->head;
-    while (ch) {
-        lm_arena_chunk *next = ch->next;
-        free(ch);
-        ch = next;
+static inline void *lm_alloc_raw(lm_allocator a, size_t size, size_t align) {
+    if (size == 0) return NULL;
+    void *p = NULL;
+    if (a.ctrl == NULL) {
+        if (align <= _Alignof(max_align_t)) {
+            p = malloc(size);
+        } else {
+            p = lm_global_alloc_overaligned(size, align);
+        }
+    } else {
+        p = a.ctrl->vt->alloc_fn(a.ctrl, size, align);
     }
-    pthread_mutex_destroy(&ac->mu);
-    free(ac);
+    if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
+    return p;
 }
 
-static const lm_alloc_vtable lm_arena_vtable = {
-    lm_arena_alloc_fn,
-    lm_arena_realloc_fn,
-    lm_arena_free_fn,
-    lm_arena_destroy_fn
-};
+static inline void *lm_try_alloc_raw(lm_allocator a, size_t size, size_t align) {
+    if (size == 0) return NULL;
+    if (a.ctrl == NULL) {
+        if (align <= _Alignof(max_align_t)) return malloc(size);
+        return lm_global_alloc_overaligned(size, align);
+    }
+    return a.ctrl->vt->alloc_fn(a.ctrl, size, align);
+}
+
+static inline void lm_free_raw(lm_allocator a, void *ptr, size_t size, size_t align) {
+    if (ptr == NULL) return;
+    if (a.ctrl == NULL) {
+        if (align <= _Alignof(max_align_t)) free(ptr);
+        else lm_global_free_overaligned(ptr);
+    } else {
+        a.ctrl->vt->free_fn(a.ctrl, ptr, size, align);
+    }
+}
+
+static inline void *lm_try_realloc_raw(lm_allocator a, void *ptr, size_t old_size, size_t new_size, size_t align) {
+    if (new_size == 0) {
+        lm_free_raw(a, ptr, old_size, align);
+        return NULL;
+    }
+    if (a.ctrl == NULL) {
+        if (align <= _Alignof(max_align_t)) return realloc(ptr, new_size);
+        return lm_global_realloc_overaligned(ptr, old_size, new_size, align);
+    }
+    return a.ctrl->vt->realloc_fn(a.ctrl, ptr, old_size, new_size, align);
+}
+
+static inline void *lm_realloc_raw(lm_allocator a, void *ptr, size_t old_size, size_t new_size, size_t align) {
+    if (new_size == 0) {
+        lm_free_raw(a, ptr, old_size, align);
+        return NULL;
+    }
+    void *p = NULL;
+    if (a.ctrl == NULL) {
+        if (align <= _Alignof(max_align_t)) p = realloc(ptr, new_size);
+        else p = lm_global_realloc_overaligned(ptr, old_size, new_size, align);
+    } else {
+        p = a.ctrl->vt->realloc_fn(a.ctrl, ptr, old_size, new_size, align);
+    }
+    if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
+    return p;
+}
+
+uint8_t *lm_alloc_try_bytes(const lm_allocator *a, size_t size, size_t align);
+void lm_alloc_free_bytes(const lm_allocator *a, uint8_t *ptr, size_t size, size_t align);
+void lm_bytes_zero(uint8_t *dst, size_t n);
+int32_t lm_rt_memcmp(const uint8_t *a, const uint8_t *b, size_t n);
+bool lm_rt_memeq(const uint8_t *a, const uint8_t *b, size_t n);
+size_t lm_rt_memchr(const uint8_t *h, size_t len, uint8_t b);
+size_t lm_rt_memrchr(const uint8_t *h, size_t len, uint8_t b);
+size_t lm_rt_memfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len);
+size_t lm_rt_memrfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len);
+
+/* Built-in Arena backed by lm_alloc_ctrl */
+typedef struct lm_arena_chunk {
+    struct lm_arena_chunk *next;
+    size_t cap;
+    size_t used;
+    uint8_t data[];
+} lm_arena_chunk;
+
+typedef struct {
+    lm_alloc_ctrl base;
+    pthread_mutex_t mu;
+    lm_arena_chunk *head;
+    lm_arena_chunk *first;
+    size_t default_cap;
+} lm_arena_ctrl;
+
+extern const lm_alloc_vtable lm_arena_vtable;
 
 typedef struct {
     lm_allocator handle;
@@ -728,8 +624,12 @@ static inline lm_arena lm_arena_new(size_t initial_cap) {
     if (!ac) lm_trap_at("out of memory", __FILE__, __LINE__);
     ac->base.vt = &lm_arena_vtable;
     atomic_init(&ac->base.refcount, 1);
-    pthread_mutex_init(&ac->mu, NULL);
+    if (pthread_mutex_init(&ac->mu, NULL) != 0) {
+        free(ac);
+        lm_trap_at("pthread_mutex_init failed", __FILE__, __LINE__);
+    }
     ac->head = NULL;
+    ac->first = NULL;
     ac->default_cap = initial_cap;
     lm_arena a;
     a.handle.ctrl = &ac->base;
@@ -747,16 +647,21 @@ static inline void lm_arena_reset(lm_arena *a) {
         lm_trap_at("cannot reset Arena while allocations or Allocator handles are still live", __FILE__, __LINE__);
     }
     pthread_mutex_lock(&ac->mu);
+    lm_arena_chunk *first = ac->first;
     lm_arena_chunk *ch = ac->head;
-    if (ch) {
-        ch->used = 0;
-        lm_arena_chunk *extra = ch->next;
-        ch->next = NULL;
-        while (extra) {
-            lm_arena_chunk *next = extra->next;
-            free(extra);
-            extra = next;
+    while (ch) {
+        lm_arena_chunk *next = ch->next;
+        if (ch != first) {
+            free(ch);
         }
+        ch = next;
+    }
+    if (first) {
+        first->used = 0;
+        first->next = NULL;
+        ac->head = first;
+    } else {
+        ac->head = NULL;
     }
     pthread_mutex_unlock(&ac->mu);
 }
@@ -902,6 +807,14 @@ static inline void lm_rc_inc(lm_rc_hdr *h) {
  * Swappable Concurrency Shim (OS pthreads vs deterministic scheduler)
  * ========================================================================= */
 
+/* Shared Channel node & destructor function pointer */
+typedef struct lm_chan_node {
+    struct lm_chan_node *next;
+    _Alignas(max_align_t) uint8_t data[];
+} lm_chan_node;
+
+typedef void (*lm_drop_fn)(void *);
+
 #ifdef LUMEN_DETERMINISTIC
 #include "lumen_conc_det.h"
 #else
@@ -919,6 +832,10 @@ typedef struct {
     bool overflow;
 } lm_fmt_buf;
 
+typedef struct { lm_string *out; } lm_fmt_str_w;
+typedef struct { lm_fmt_buf *buf; } lm_fmt_buf_w;
+typedef struct { FILE *fp; } lm_fmt_file_w;
+
 static inline void lm_fmt_buf_write(lm_fmt_buf *b, lm_str s) {
     if (b->overflow || s.len == 0) return;
     if (s.len > b->len - b->pos) {
@@ -933,15 +850,14 @@ static inline void lm_fmt_file_write(FILE *f, lm_str s) {
     if (s.len > 0 && s.ptr) fwrite(s.ptr, 1, s.len, f);
 }
 
-static const char lm_dec_digits2[201] =
+static LM_UNUSED const char lm_dec_digits2[201] =
     "0001020304050607080910111213141516171819"
     "2021222324252627282930313233343536373839"
     "4041424344454647484950515253545556575859"
     "6061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
-static inline lm_str lm_fmt_u64_buf(uint64_t v, char buf[32]) {
-    char *end = buf + 32;
+static inline char *lm_fmt_u64_into(uint64_t v, char *end) {
     char *p = end;
     while (v >= 100u) {
         uint64_t q = v / 100u;
@@ -959,18 +875,25 @@ static inline lm_str lm_fmt_u64_buf(uint64_t v, char buf[32]) {
     } else {
         *--p = (char)('0' + v);
     }
+    return p;
+}
+
+static inline lm_str lm_fmt_u64_buf(uint64_t v, char buf[32]) {
+    char *end = buf + 32;
+    char *p = lm_fmt_u64_into(v, end);
     return lm_str_lit(p, (size_t)(end - p));
 }
 
 static inline lm_str lm_fmt_i64_buf(int64_t v, char buf[32]) {
+    char *end = buf + 32;
     if (v >= 0) {
-        return lm_fmt_u64_buf((uint64_t)v, buf);
+        char *p = lm_fmt_u64_into((uint64_t)v, end);
+        return lm_str_lit(p, (size_t)(end - p));
     }
     uint64_t uv = (uint64_t)0 - (uint64_t)v;
-    lm_str s = lm_fmt_u64_buf(uv, buf);
-    char *p = (char *)s.ptr - 1;
-    *p = '-';
-    return lm_str_lit(p, s.len + 1u);
+    char *p = lm_fmt_u64_into(uv, end);
+    *--p = '-';
+    return lm_str_lit(p, (size_t)(end - p));
 }
 
 static inline lm_str lm_fmt_hex_buf(uint64_t v, bool upper, char buf[32]) {
@@ -1006,8 +929,8 @@ static inline lm_str lm_fmt_char_buf(uint32_t cp, char buf[4]) {
  * Process argv storage initialized by generated main()
  * ========================================================================= */
 
-static int lm_g_argc = 0;
-static char **lm_g_argv = NULL;
+extern int lm_g_argc;
+extern char **lm_g_argv;
 
 static inline void lm_sys_init_args(int argc, char **argv) {
     lm_g_argc = argc;
@@ -1015,9 +938,268 @@ static inline void lm_sys_init_args(int argc, char **argv) {
 }
 
 /* =========================================================================
- * Custom Allocators (std.alloc)
+ * Public Runtime Function Declarations (single-TU & multi-TU safe)
  * ========================================================================= */
 
+/* Custom Allocators (std.alloc) */
+lm_allocator lm_alloc_fixed_new(uint8_t *buf, size_t cap);
+lm_allocator lm_alloc_fixed_owned_new(size_t cap);
+void lm_alloc_fixed_reset(const lm_allocator *a);
+void lm_alloc_fixed_check_unique(const lm_allocator *a);
+size_t lm_alloc_fixed_used(const lm_allocator *a);
+lm_allocator lm_alloc_aligned_new(const lm_allocator *parent, size_t min_align);
+lm_allocator lm_alloc_freelist_new(size_t initial_cap);
+lm_allocator lm_alloc_fallback_new(const lm_allocator *primary, const lm_allocator *secondary);
+lm_allocator lm_alloc_tracking_new(const lm_allocator *parent);
+void lm_alloc_tracking_stats(const lm_allocator *a, uint64_t *allocs, uint64_t *frees,
+                             uint64_t *b_alloc, uint64_t *b_freed, uint64_t *live, uint64_t *peak);
+
+/* POSIX / OS / I/O / FS / Time / Process / Signal / Net / Crypto Runtime Helpers */
+int32_t lm_rt_errno(void);
+void lm_rt_strerror(int32_t err, lm_string *out);
+int64_t lm_rt_fd_read(int32_t fd, lm_slice_mut_u8 buf);
+int64_t lm_rt_fd_write(int32_t fd, lm_slice_const_u8 data);
+int64_t lm_rt_sock_write(int32_t fd, lm_slice_const_u8 data);
+int32_t lm_rt_fd_close(int32_t fd);
+int64_t lm_rt_fd_seek(int32_t fd, int64_t off, int32_t whence);
+int32_t lm_rt_fd_sync(int32_t fd);
+int32_t lm_rt_fd_truncate(int32_t fd, uint64_t size);
+int32_t lm_rt_fd_flush_stdio(int32_t fd);
+int32_t lm_rt_poll_two_fds(int32_t fd1, int32_t fd2);
+int32_t lm_rt_fs_open(lm_slice_const_u8 path, int32_t mode);
+int32_t lm_rt_fs_stat(lm_slice_const_u8 path, bool follow, uint64_t *out_size, uint32_t *out_mode,
+                      int64_t *out_mtime, bool *out_is_file, bool *out_is_dir, bool *out_is_symlink);
+int32_t lm_rt_fs_fstat(int32_t fd, uint64_t *out_size, uint32_t *out_mode,
+                       int64_t *out_mtime, bool *out_is_file, bool *out_is_dir);
+bool lm_rt_fs_exists(lm_slice_const_u8 path);
+int32_t lm_rt_fs_mkdir(lm_slice_const_u8 path, uint32_t mode);
+int32_t lm_rt_fs_remove(lm_slice_const_u8 path);
+int32_t lm_rt_fs_rename(lm_slice_const_u8 old_p, lm_slice_const_u8 new_p);
+int32_t lm_rt_fs_symlink(lm_slice_const_u8 target, lm_slice_const_u8 link_p);
+int32_t lm_rt_fs_readlink(lm_slice_const_u8 path, lm_string *out);
+int32_t lm_rt_fs_chmod(lm_slice_const_u8 path, uint32_t mode);
+int32_t lm_rt_fs_readdir_nul(lm_slice_const_u8 path, lm_string *out);
+uint8_t *lm_rt_fs_mmap(int32_t fd, size_t len, bool writable);
+int32_t lm_rt_fs_munmap(uint8_t *ptr, size_t len);
+int32_t lm_rt_fs_mktemp(lm_slice_const_u8 prefix, lm_string *out_path);
+int32_t lm_rt_argc(void);
+bool lm_rt_argv(int32_t idx, lm_string *out);
+bool lm_rt_getenv(lm_slice_const_u8 key, lm_string *out);
+int32_t lm_rt_setenv(lm_slice_const_u8 key, lm_slice_const_u8 val);
+bool lm_rt_cwd(lm_string *out);
+int64_t lm_rt_pid(void);
+int32_t lm_rt_getrandom(lm_slice_mut_u8 dst);
+uint64_t lm_rt_monotonic_ns(void);
+int64_t lm_rt_realtime_secs(void);
+void lm_rt_sleep_ns(uint64_t ns);
+void lm_rt_black_box(const uint8_t *p);
+int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, bool clear_env,
+                         lm_slice_const_u8 cwd_s, bool pipe_in, bool pipe_out, bool pipe_err,
+                         int32_t *out_stdin_fd, int32_t *out_stdout_fd, int32_t *out_stderr_fd);
+int32_t lm_rt_proc_wait(int64_t pid, int32_t *out_code, int32_t *out_sig);
+int32_t lm_rt_proc_try_wait(int64_t pid, int32_t *out_code, int32_t *out_sig);
+int32_t lm_rt_proc_kill(int64_t pid, int32_t sig);
+int32_t lm_rt_sig_num(int32_t which);
+int32_t lm_rt_sig_listen(int32_t sig, int32_t *out_read_fd, int32_t *out_write_fd);
+int32_t lm_rt_sig_recv(int32_t read_fd);
+void lm_rt_sig_close(int32_t sig, int32_t read_fd, int32_t write_fd);
+int32_t lm_rt_sig_raise_self(int32_t sig);
+size_t lm_rt_cpu_count(void);
+lm_str lm_rt_os_name(void);
+lm_str lm_rt_arch_name(void);
+bool lm_rt_parse_f64(lm_slice_const_u8 s, double *out);
+bool lm_rt_parse_f32(lm_slice_const_u8 s, float *out);
+void lm_rt_fmt_f64(double v, lm_string *out);
+int64_t lm_rt_fmt_f64_buf(double v, lm_slice_mut_u8 dst);
+int64_t lm_rt_fork_quiet(void);
+void lm_rt_exit_raw(int32_t code);
+bool lm_rt_wait_trapped(int64_t pid);
+void lm_rt_zeroize(lm_slice_mut_u8 buf);
+bool lm_rt_consttime_equal(lm_slice_const_u8 a, lm_slice_const_u8 b);
+uint8_t lm_rt_consttime_select_u8(uint8_t cond, uint8_t a, uint8_t b);
+uint64_t lm_rt_realtime_ms(void);
+int32_t lm_rt_net_resolve(lm_slice_const_u8 host, lm_string *out_lines);
+int32_t lm_rt_tcp_connect(lm_slice_const_u8 host, uint16_t port);
+int32_t lm_rt_tcp_bind(lm_slice_const_u8 host, uint16_t port);
+int32_t lm_rt_tcp_accept(int32_t listen_fd);
+uint16_t lm_rt_sock_local_port(int32_t fd);
+int32_t lm_rt_sock_set_timeout_ms(int32_t fd, uint64_t ms);
+int32_t lm_rt_udp_bind(lm_slice_const_u8 host, uint16_t port);
+int64_t lm_rt_udp_send_to(int32_t fd, lm_slice_const_u8 data, lm_slice_const_u8 host, uint16_t port);
+int64_t lm_rt_udp_recv_from(int32_t fd, lm_slice_mut_u8 buf, lm_string *out_host, uint16_t *out_port);
+
+/* =========================================================================
+ * Runtime Implementation (define LUMEN_RT_IMPLEMENTATION in exactly one TU)
+ * ========================================================================= */
+#ifdef LUMEN_RT_IMPLEMENTATION
+
+int lm_g_argc = 0;
+char **lm_g_argv = NULL;
+
+int32_t lm_rt_utf8_validate(const uint8_t *p, size_t len) {
+    return (int32_t)lm_utf8_validate(p, len);
+}
+
+uint8_t *lm_alloc_try_bytes(const lm_allocator *a, size_t size, size_t align) {
+    return (uint8_t *)lm_try_alloc_raw(*a, size, align);
+}
+
+void lm_alloc_free_bytes(const lm_allocator *a, uint8_t *ptr, size_t size, size_t align) {
+    lm_free_raw(*a, ptr, size, align);
+}
+
+void lm_bytes_zero(uint8_t *dst, size_t n) {
+    if (n > 0) memset(dst, 0, n);
+}
+
+int32_t lm_rt_memcmp(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (n == 0) return 0;
+    int r = memcmp(a, b, n);
+    return (r < 0) ? -1 : (r > 0 ? 1 : 0);
+}
+
+bool lm_rt_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
+    if (n == 0) return true;
+    return memcmp(a, b, n) == 0;
+}
+
+size_t lm_rt_memchr(const uint8_t *h, size_t len, uint8_t b) {
+    if (len == 0) return len;
+    const uint8_t *found = (const uint8_t *)memchr(h, (int)b, len);
+    return found ? (size_t)(found - h) : len;
+}
+
+size_t lm_rt_memrchr(const uint8_t *h, size_t len, uint8_t b) {
+    size_t i = len;
+    while (i > 0) {
+        i -= 1;
+        if (h[i] == b) return i;
+    }
+    return len;
+}
+
+size_t lm_rt_memfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len) {
+    if (n_len == 0) return 0;
+    if (n_len > h_len) return h_len;
+    if (n_len == 1) return lm_rt_memchr(h, h_len, n[0]);
+    uint8_t first = n[0];
+    uint8_t last = n[n_len - 1];
+    size_t max_start = h_len - n_len;
+    size_t pos = 0;
+    while (pos <= max_start) {
+        const uint8_t *m = (const uint8_t *)memchr(h + pos, (int)first, max_start - pos + 1);
+        if (!m) return h_len;
+        size_t off = (size_t)(m - h);
+        if (h[off + n_len - 1] == last &&
+            (n_len == 2 || memcmp(m + 1, n + 1, n_len - 2) == 0)) {
+            return off;
+        }
+        pos = off + 1;
+    }
+    return h_len;
+}
+
+size_t lm_rt_memrfind(const uint8_t *h, size_t h_len, const uint8_t *n, size_t n_len) {
+    if (n_len == 0 || n_len > h_len) return h_len;
+    if (n_len == 1) return lm_rt_memrchr(h, h_len, n[0]);
+    uint8_t first = n[0];
+    uint8_t last = n[n_len - 1];
+    size_t i = h_len - n_len + 1;
+    while (i > 0) {
+        i -= 1;
+        if (h[i] == first && h[i + n_len - 1] == last &&
+            (n_len == 2 || memcmp(h + i + 1, n + 1, n_len - 2) == 0)) {
+            return i;
+        }
+    }
+    return h_len;
+}
+
+/* Built-in Arena vtable implementation */
+static void *lm_arena_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
+    lm_arena_ctrl *ac = (lm_arena_ctrl *)c;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    align = lm_next_pow2(align);
+    if (align == 0 || size > SIZE_MAX - align) return NULL;
+    pthread_mutex_lock(&ac->mu);
+    lm_arena_chunk *ch = ac->head;
+    if (ch != NULL) {
+        uintptr_t cur = (uintptr_t)(ch->data + ch->used);
+        if (cur <= UINTPTR_MAX - (align - 1)) {
+            uintptr_t aligned = (cur + align - 1) & ~(uintptr_t)(align - 1);
+            size_t pad = (size_t)(aligned - cur);
+            if (pad <= ch->cap - ch->used && size <= ch->cap - ch->used - pad) {
+                void *p = ch->data + ch->used + pad;
+                ch->used += pad + size;
+                pthread_mutex_unlock(&ac->mu);
+                return p;
+            }
+        }
+    }
+    size_t need = size + align;
+    size_t cap = ac->default_cap;
+    if (cap < need) cap = need;
+    if (cap > SIZE_MAX - sizeof(lm_arena_chunk)) {
+        pthread_mutex_unlock(&ac->mu);
+        return NULL;
+    }
+    lm_arena_chunk *nch = (lm_arena_chunk *)malloc(sizeof(lm_arena_chunk) + cap);
+    if (!nch) {
+        pthread_mutex_unlock(&ac->mu);
+        return NULL;
+    }
+    uintptr_t base_addr = (uintptr_t)nch->data;
+    if (base_addr > UINTPTR_MAX - (align - 1)) {
+        free(nch);
+        pthread_mutex_unlock(&ac->mu);
+        return NULL;
+    }
+    uintptr_t aligned = (base_addr + align - 1) & ~(uintptr_t)(align - 1);
+    size_t pad = (size_t)(aligned - base_addr);
+    nch->next = ac->head;
+    nch->cap = cap;
+    nch->used = pad + size;
+    ac->head = nch;
+    if (!ac->first) ac->first = nch;
+    void *p = nch->data + pad;
+    pthread_mutex_unlock(&ac->mu);
+    return p;
+}
+
+static void *lm_arena_realloc_fn(lm_alloc_ctrl *c, void *ptr, size_t old_size, size_t new_size, size_t align) {
+    void *np = lm_arena_alloc_fn(c, new_size, align);
+    if (!np) return NULL;
+    if (ptr != NULL) {
+        size_t cp = old_size < new_size ? old_size : new_size;
+        lm_memcpy(np, ptr, cp);
+    }
+    return np;
+}
+
+static void lm_arena_free_fn(lm_alloc_ctrl *c, void *ptr, size_t size, size_t align) {
+    (void)c; (void)ptr; (void)size; (void)align;
+}
+
+static void lm_arena_destroy_fn(lm_alloc_ctrl *c) {
+    lm_arena_ctrl *ac = (lm_arena_ctrl *)c;
+    lm_arena_chunk *ch = ac->head;
+    while (ch) {
+        lm_arena_chunk *next = ch->next;
+        free(ch);
+        ch = next;
+    }
+    pthread_mutex_destroy(&ac->mu);
+    free(ac);
+}
+
+const lm_alloc_vtable lm_arena_vtable = {
+    lm_arena_alloc_fn,
+    lm_arena_realloc_fn,
+    lm_arena_free_fn,
+    lm_arena_destroy_fn
+};
+
+/* Custom Allocators (std.alloc) */
 typedef struct {
     lm_alloc_ctrl base;
     uint8_t *buf;
@@ -1037,6 +1219,9 @@ static void *lm_fixed_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
     size_t cur = atomic_load_explicit(&fc->used, memory_order_relaxed);
     for (;;) {
         uintptr_t base_addr = (uintptr_t)(fc->buf + cur);
+        if (LM_UNLIKELY(base_addr > UINTPTR_MAX - (align - 1))) {
+            return NULL;
+        }
         uintptr_t aligned = (base_addr + align - 1) & ~(uintptr_t)(align - 1);
         size_t pad = (size_t)(aligned - base_addr);
         if (LM_UNLIKELY(pad > fc->cap - cur || size > fc->cap - cur - pad)) {
@@ -1228,50 +1413,74 @@ lm_allocator lm_alloc_aligned_new(const lm_allocator *parent, size_t min_align) 
     return a;
 }
 
-typedef struct lm_fl_node {
-    struct lm_fl_node *next;
-    size_t size;
-} lm_fl_node;
+typedef struct lm_fl_hdr {
+    struct lm_fl_hdr *next;
+    void *raw;
+    size_t capacity;
+} lm_fl_hdr;
 
 typedef struct {
     lm_alloc_ctrl base;
     pthread_mutex_t mu;
-    lm_fl_node *free_list;
+    lm_fl_hdr *free_list;
 } lm_freelist_ctrl;
 
 static void *lm_freelist_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
     lm_freelist_ctrl *fc = (lm_freelist_ctrl *)c;
-    (void)align;
-    size_t need = size < sizeof(lm_fl_node) ? sizeof(lm_fl_node) : size;
+    size_t req_align = align < _Alignof(lm_fl_hdr) ? _Alignof(lm_fl_hdr) : align;
+    req_align = lm_next_pow2(req_align);
+    if (req_align == 0 || req_align > SIZE_MAX - sizeof(lm_fl_hdr) ||
+        size > SIZE_MAX - req_align - sizeof(lm_fl_hdr)) {
+        return NULL;
+    }
     pthread_mutex_lock(&fc->mu);
-    lm_fl_node **pp = &fc->free_list;
+    lm_fl_hdr **pp = &fc->free_list;
     while (*pp) {
-        if ((*pp)->size >= need) {
-            lm_fl_node *n = *pp;
+        lm_fl_hdr *n = *pp;
+        void *payload = (void *)(n + 1);
+        if (n->capacity >= size && (((uintptr_t)payload) & (req_align - 1)) == 0) {
             *pp = n->next;
+            n->next = NULL;
             pthread_mutex_unlock(&fc->mu);
-            return (void *)n;
+            return payload;
         }
-        pp = &(*pp)->next;
+        pp = &n->next;
     }
     pthread_mutex_unlock(&fc->mu);
-    return malloc(need);
+    size_t total = size + req_align + sizeof(lm_fl_hdr);
+    void *raw = malloc(total);
+    if (!raw) return NULL;
+    uintptr_t start = (uintptr_t)raw + sizeof(lm_fl_hdr);
+    uintptr_t aligned = (start + req_align - 1) & ~(uintptr_t)(req_align - 1);
+    lm_fl_hdr *hdr = ((lm_fl_hdr *)aligned) - 1;
+    hdr->next = NULL;
+    hdr->raw = raw;
+    hdr->capacity = (size_t)(((uint8_t *)raw + total) - (uint8_t *)aligned);
+    return (void *)aligned;
 }
 
 static void lm_freelist_free_fn(lm_alloc_ctrl *c, void *ptr, size_t size, size_t align) {
     lm_freelist_ctrl *fc = (lm_freelist_ctrl *)c;
+    (void)size;
     (void)align;
     if (!ptr) return;
-    size_t sz = size < sizeof(lm_fl_node) ? sizeof(lm_fl_node) : size;
+    lm_fl_hdr *hdr = ((lm_fl_hdr *)ptr) - 1;
     pthread_mutex_lock(&fc->mu);
-    lm_fl_node *n = (lm_fl_node *)ptr;
-    n->size = sz;
-    n->next = fc->free_list;
-    fc->free_list = n;
+    hdr->next = fc->free_list;
+    fc->free_list = hdr;
     pthread_mutex_unlock(&fc->mu);
 }
 
 static void *lm_freelist_realloc_fn(lm_alloc_ctrl *c, void *ptr, size_t old_size, size_t new_size, size_t align) {
+    if (ptr != NULL) {
+        size_t req_align = align < _Alignof(lm_fl_hdr) ? _Alignof(lm_fl_hdr) : align;
+        req_align = lm_next_pow2(req_align);
+        if (req_align == 0) return NULL;
+        lm_fl_hdr *hdr = ((lm_fl_hdr *)ptr) - 1;
+        if (new_size <= hdr->capacity && (((uintptr_t)ptr) & (req_align - 1)) == 0) {
+            return ptr;
+        }
+    }
     void *np = lm_freelist_alloc_fn(c, new_size, align);
     if (!np) return NULL;
     if (ptr) {
@@ -1284,10 +1493,10 @@ static void *lm_freelist_realloc_fn(lm_alloc_ctrl *c, void *ptr, size_t old_size
 
 static void lm_freelist_destroy_fn(lm_alloc_ctrl *c) {
     lm_freelist_ctrl *fc = (lm_freelist_ctrl *)c;
-    lm_fl_node *n = fc->free_list;
+    lm_fl_hdr *n = fc->free_list;
     while (n) {
-        lm_fl_node *next = n->next;
-        free(n);
+        lm_fl_hdr *next = n->next;
+        free(n->raw);
         n = next;
     }
     pthread_mutex_destroy(&fc->mu);
@@ -1304,7 +1513,10 @@ lm_allocator lm_alloc_freelist_new(size_t initial_cap) {
     if (!fc) lm_trap_at("out of memory", __FILE__, __LINE__);
     fc->base.vt = &lm_freelist_vtable;
     atomic_init(&fc->base.refcount, 1);
-    pthread_mutex_init(&fc->mu, NULL);
+    if (pthread_mutex_init(&fc->mu, NULL) != 0) {
+        free(fc);
+        lm_trap_at("pthread_mutex_init failed", __FILE__, __LINE__);
+    }
     fc->free_list = NULL;
     lm_allocator a;
     a.ctrl = &fc->base;
@@ -1409,6 +1621,18 @@ static void *lm_tracking_alloc_fn(lm_alloc_ctrl *c, size_t size, size_t align) {
 
 static void *lm_tracking_realloc_fn(lm_alloc_ctrl *c, void *ptr, size_t old_size, size_t new_size, size_t align) {
     lm_tracking_ctrl *tc = (lm_tracking_ctrl *)c;
+    if (new_size == 0) {
+        if (ptr) {
+            pthread_mutex_lock(&tc->mu);
+            tc->free_count++;
+            tc->bytes_freed += old_size;
+            if (tc->live_bytes >= old_size) tc->live_bytes -= old_size;
+            else tc->live_bytes = 0;
+            pthread_mutex_unlock(&tc->mu);
+            lm_free_raw(tc->parent, ptr, old_size, align);
+        }
+        return NULL;
+    }
     void *p = lm_try_realloc_raw(tc->parent, ptr, old_size, new_size, align);
     if (p) {
         pthread_mutex_lock(&tc->mu);
@@ -1456,7 +1680,10 @@ lm_allocator lm_alloc_tracking_new(const lm_allocator *parent) {
     if (!tc) lm_trap_at("out of memory", __FILE__, __LINE__);
     tc->base.vt = &lm_tracking_vtable;
     atomic_init(&tc->base.refcount, 1);
-    pthread_mutex_init(&tc->mu, NULL);
+    if (pthread_mutex_init(&tc->mu, NULL) != 0) {
+        free(tc);
+        lm_trap_at("pthread_mutex_init failed", __FILE__, __LINE__);
+    }
     tc->parent = lm_allocator_clone(*parent);
     tc->alloc_count = 0;
     tc->free_count = 0;
@@ -1488,12 +1715,34 @@ void lm_alloc_tracking_stats(const lm_allocator *a, uint64_t *allocs, uint64_t *
  * std.time, std.process, std.signal, std.runtime, std.parse, std.fmt)
  * ========================================================================= */
 
-static inline char *lm_rt_cstr_dup(lm_slice_const_u8 s) {
+static void lm_rt_set_cloexec(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+}
+
+static void lm_rt_set_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int opt = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+#else
+    (void)fd;
+#endif
+}
+
+static char *lm_rt_cstr_dup(lm_slice_const_u8 s) {
     char *p = (char *)malloc(s.len + 1);
     if (!p) lm_trap_at("out of memory", __FILE__, __LINE__);
     lm_memcpy(p, s.ptr, s.len);
     p[s.len] = '\0';
     return p;
+}
+
+static bool lm_rt_has_nul(lm_slice_const_u8 s) {
+    if (s.len == 0 || !s.ptr) return false;
+    return memchr(s.ptr, '\0', s.len) != NULL;
 }
 
 int32_t lm_rt_errno(void) {
@@ -1504,9 +1753,16 @@ void lm_rt_strerror(int32_t err, lm_string *out) {
     char buf[256];
     buf[0] = '\0';
     lm_string_clear(out);
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *msg = strerror_r((int)err, buf, sizeof(buf));
+    if (msg != NULL && msg[0] != '\0') {
+        lm_string_push_str(out, lm_str_lit(msg, strlen(msg)));
+    }
+#else
     if (strerror_r((int)err, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
         lm_string_push_str(out, lm_str_lit(buf, strlen(buf)));
     }
+#endif
 }
 
 /* --- Low-level FD I/O --- */
@@ -1519,6 +1775,16 @@ int64_t lm_rt_fd_read(int32_t fd, lm_slice_mut_u8 buf) {
 int64_t lm_rt_fd_write(int32_t fd, lm_slice_const_u8 data) {
     if (data.len == 0) return 0;
     ssize_t n = write((int)fd, data.ptr, data.len);
+    return (int64_t)n;
+}
+
+int64_t lm_rt_sock_write(int32_t fd, lm_slice_const_u8 data) {
+    if (data.len == 0) return 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t n = send((int)fd, data.ptr, data.len, flags);
     return (int64_t)n;
 }
 
@@ -1548,21 +1814,60 @@ int32_t lm_rt_fd_flush_stdio(int32_t fd) {
     return 0;
 }
 
+int32_t lm_rt_poll_two_fds(int32_t fd1, int32_t fd2) {
+    struct pollfd pfds[2];
+    nfds_t nf = 0;
+    int idx1 = -1;
+    int idx2 = -1;
+    if (fd1 >= 0) {
+        idx1 = (int)nf;
+        pfds[nf].fd = (int)fd1;
+        pfds[nf].events = POLLIN;
+        pfds[nf].revents = 0;
+        nf++;
+    }
+    if (fd2 >= 0) {
+        idx2 = (int)nf;
+        pfds[nf].fd = (int)fd2;
+        pfds[nf].events = POLLIN;
+        pfds[nf].revents = 0;
+        nf++;
+    }
+    if (nf == 0) return 0;
+    int rc;
+    do {
+        rc = poll(pfds, nf, -1);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    int32_t mask = 0;
+    if (idx1 >= 0 && pfds[idx1].revents != 0) mask |= 1;
+    if (idx2 >= 0 && pfds[idx2].revents != 0) mask |= 2;
+    return mask;
+}
+
 /* --- Filesystem --- */
 int32_t lm_rt_fs_open(lm_slice_const_u8 path, int32_t mode) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     int flags = O_RDONLY;
     if (mode == 1) flags = O_WRONLY | O_CREAT | O_TRUNC;
     else if (mode == 2) flags = O_WRONLY | O_CREAT | O_APPEND;
     else if (mode == 3) flags = O_RDWR | O_CREAT;
     else if (mode == 4) flags = O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
     int fd = open(p, flags, 0644);
     free(p);
+#ifndef O_CLOEXEC
+    lm_rt_set_cloexec(fd);
+#endif
     return (int32_t)fd;
 }
 
 int32_t lm_rt_fs_stat(lm_slice_const_u8 path, bool follow, uint64_t *out_size, uint32_t *out_mode,
                       int64_t *out_mtime, bool *out_is_file, bool *out_is_dir, bool *out_is_symlink) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     struct stat st;
     int rc = follow ? stat(p, &st) : lstat(p, &st);
@@ -1590,6 +1895,7 @@ int32_t lm_rt_fs_fstat(int32_t fd, uint64_t *out_size, uint32_t *out_mode,
 }
 
 bool lm_rt_fs_exists(lm_slice_const_u8 path) {
+    if (lm_rt_has_nul(path)) return false;
     char *p = lm_rt_cstr_dup(path);
     struct stat st;
     bool ok = (stat(p, &st) == 0);
@@ -1598,6 +1904,7 @@ bool lm_rt_fs_exists(lm_slice_const_u8 path) {
 }
 
 int32_t lm_rt_fs_mkdir(lm_slice_const_u8 path, uint32_t mode) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     int rc = mkdir(p, (mode_t)mode);
     free(p);
@@ -1605,6 +1912,7 @@ int32_t lm_rt_fs_mkdir(lm_slice_const_u8 path, uint32_t mode) {
 }
 
 int32_t lm_rt_fs_remove(lm_slice_const_u8 path) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     int rc = remove(p);
     free(p);
@@ -1612,6 +1920,7 @@ int32_t lm_rt_fs_remove(lm_slice_const_u8 path) {
 }
 
 int32_t lm_rt_fs_rename(lm_slice_const_u8 old_p, lm_slice_const_u8 new_p) {
+    if (lm_rt_has_nul(old_p) || lm_rt_has_nul(new_p)) { errno = EINVAL; return -1; }
     char *op = lm_rt_cstr_dup(old_p);
     char *np = lm_rt_cstr_dup(new_p);
     int rc = rename(op, np);
@@ -1621,6 +1930,7 @@ int32_t lm_rt_fs_rename(lm_slice_const_u8 old_p, lm_slice_const_u8 new_p) {
 }
 
 int32_t lm_rt_fs_symlink(lm_slice_const_u8 target, lm_slice_const_u8 link_p) {
+    if (lm_rt_has_nul(target) || lm_rt_has_nul(link_p)) { errno = EINVAL; return -1; }
     char *tp = lm_rt_cstr_dup(target);
     char *lp = lm_rt_cstr_dup(link_p);
     int rc = symlink(tp, lp);
@@ -1630,17 +1940,32 @@ int32_t lm_rt_fs_symlink(lm_slice_const_u8 target, lm_slice_const_u8 link_p) {
 }
 
 int32_t lm_rt_fs_readlink(lm_slice_const_u8 path, lm_string *out) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
-    char buf[4096];
-    ssize_t n = readlink(p, buf, sizeof(buf));
+    size_t cap = 4096;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { free(p); lm_trap_at("out of memory", __FILE__, __LINE__); }
+    ssize_t n = -1;
+    for (;;) {
+        n = readlink(p, buf, cap);
+        if (n < 0) break;
+        if ((size_t)n < cap) break;
+        if (cap > SIZE_MAX / 2) { errno = ENAMETOOLONG; n = -1; break; }
+        cap *= 2;
+        char *nbuf = (char *)realloc(buf, cap);
+        if (!nbuf) { free(buf); free(p); lm_trap_at("out of memory", __FILE__, __LINE__); }
+        buf = nbuf;
+    }
     free(p);
-    if (n < 0) return -1;
+    if (n < 0) { free(buf); return -1; }
     lm_string_clear(out);
     lm_string_push_str(out, lm_str_lit(buf, (size_t)n));
+    free(buf);
     return 0;
 }
 
 int32_t lm_rt_fs_chmod(lm_slice_const_u8 path, uint32_t mode) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     int rc = chmod(p, (mode_t)mode);
     free(p);
@@ -1648,6 +1973,7 @@ int32_t lm_rt_fs_chmod(lm_slice_const_u8 path, uint32_t mode) {
 }
 
 int32_t lm_rt_fs_readdir_nul(lm_slice_const_u8 path, lm_string *out) {
+    if (lm_rt_has_nul(path)) { errno = EINVAL; return -1; }
     char *p = lm_rt_cstr_dup(path);
     DIR *d = opendir(p);
     free(p);
@@ -1688,15 +2014,15 @@ int32_t lm_rt_fs_munmap(uint8_t *ptr, size_t len) {
 }
 
 int32_t lm_rt_fs_mktemp(lm_slice_const_u8 prefix, lm_string *out_path) {
-    char *pre = lm_rt_cstr_dup(prefix);
-    size_t plen = strlen(pre);
-    char *tmpl = (char *)malloc(plen + 7);
-    if (!tmpl) { free(pre); lm_trap_at("out of memory", __FILE__, __LINE__); }
-    lm_memcpy(tmpl, pre, plen);
-    lm_memcpy(tmpl + plen, "XXXXXX", 7);
-    free(pre);
+    if (lm_rt_has_nul(prefix)) { errno = EINVAL; return -1; }
+    if (prefix.len > SIZE_MAX - 7) { errno = ENAMETOOLONG; return -1; }
+    char *tmpl = (char *)malloc(prefix.len + 7);
+    if (!tmpl) lm_trap_at("out of memory", __FILE__, __LINE__);
+    lm_memcpy(tmpl, prefix.ptr, prefix.len);
+    lm_memcpy(tmpl + prefix.len, "XXXXXX", 7);
     int fd = mkstemp(tmpl);
     if (fd >= 0) {
+        lm_rt_set_cloexec(fd);
         lm_string_clear(out_path);
         lm_string_push_str(out_path, lm_str_lit(tmpl, strlen(tmpl)));
     }
@@ -1718,6 +2044,7 @@ bool lm_rt_argv(int32_t idx, lm_string *out) {
 }
 
 bool lm_rt_getenv(lm_slice_const_u8 key, lm_string *out) {
+    if (lm_rt_has_nul(key)) return false;
     char *k = lm_rt_cstr_dup(key);
     const char *v = getenv(k);
     free(k);
@@ -1728,6 +2055,7 @@ bool lm_rt_getenv(lm_slice_const_u8 key, lm_string *out) {
 }
 
 int32_t lm_rt_setenv(lm_slice_const_u8 key, lm_slice_const_u8 val) {
+    if (lm_rt_has_nul(key) || lm_rt_has_nul(val)) { errno = EINVAL; return -1; }
     char *k = lm_rt_cstr_dup(key);
     char *v = lm_rt_cstr_dup(val);
     int rc = setenv(k, v, 1);
@@ -1737,11 +2065,25 @@ int32_t lm_rt_setenv(lm_slice_const_u8 key, lm_slice_const_u8 val) {
 }
 
 bool lm_rt_cwd(lm_string *out) {
-    char buf[4096];
-    if (!getcwd(buf, sizeof(buf))) return false;
-    lm_string_clear(out);
-    lm_string_push_str(out, lm_str_lit(buf, strlen(buf)));
-    return true;
+    size_t cap = 4096;
+    char *buf = (char *)malloc(cap);
+    if (!buf) lm_trap_at("out of memory", __FILE__, __LINE__);
+    for (;;) {
+        if (getcwd(buf, cap) != NULL) {
+            lm_string_clear(out);
+            lm_string_push_str(out, lm_str_lit(buf, strlen(buf)));
+            free(buf);
+            return true;
+        }
+        if (errno != ERANGE || cap > SIZE_MAX / 2) {
+            free(buf);
+            return false;
+        }
+        cap *= 2;
+        char *nbuf = (char *)realloc(buf, cap);
+        if (!nbuf) { free(buf); lm_trap_at("out of memory", __FILE__, __LINE__); }
+        buf = nbuf;
+    }
 }
 
 int64_t lm_rt_pid(void) {
@@ -1750,8 +2092,15 @@ int64_t lm_rt_pid(void) {
 
 int32_t lm_rt_getrandom(lm_slice_mut_u8 dst) {
     if (dst.len == 0) return 0;
-    int fd = open("/dev/urandom", O_RDONLY);
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open("/dev/urandom", flags);
     if (fd < 0) return -1;
+#ifndef O_CLOEXEC
+    lm_rt_set_cloexec(fd);
+#endif
     size_t got = 0;
     while (got < dst.len) {
         ssize_t n = read(fd, dst.ptr + got, dst.len - got);
@@ -1796,7 +2145,151 @@ void lm_rt_black_box(const uint8_t *p) {
 #endif
 }
 
-/* --- Process --- */
+/* --- Process (strictly async-signal-safe between fork() and execve()) --- */
+extern char **environ;
+
+static void lm_rt_free_envp(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        free(envp[i]);
+    }
+    free(envp);
+}
+
+static char **lm_rt_build_envp(lm_slice_const_u8 env_nul, bool clear_env, bool *out_owned) {
+    if (!clear_env && env_nul.len == 0) {
+        *out_owned = false;
+        return environ;
+    }
+    *out_owned = true;
+    size_t count = 0;
+    size_t cap = 16;
+    if (!clear_env && environ != NULL) {
+        while (environ[count] != NULL) count++;
+        if (count + 16 > cap) cap = count + 16;
+    }
+    char **envp = (char **)malloc((cap + 1) * sizeof(char *));
+    if (!envp) lm_trap_at("out of memory", __FILE__, __LINE__);
+    size_t len = 0;
+    if (!clear_env && environ != NULL) {
+        for (size_t i = 0; i < count; i++) {
+            size_t elen = strlen(environ[i]);
+            char *copy = (char *)malloc(elen + 1);
+            if (!copy) {
+                envp[len] = NULL;
+                lm_rt_free_envp(envp);
+                lm_trap_at("out of memory", __FILE__, __LINE__);
+            }
+            memcpy(copy, environ[i], elen + 1);
+            envp[len++] = copy;
+        }
+    }
+    if (env_nul.len > 0) {
+        char *ebuf = lm_rt_cstr_dup(env_nul);
+        size_t pos = 0;
+        while (pos < env_nul.len) {
+            char *k = ebuf + pos;
+            size_t kl = strlen(k);
+            pos += kl + 1;
+            if (pos >= env_nul.len) break;
+            char *v = ebuf + pos;
+            size_t vl = strlen(v);
+            pos += vl + 1;
+            if (kl == 0 || strchr(k, '=') != NULL) continue;
+            char *entry = (char *)malloc(kl + 1 + vl + 1);
+            if (!entry) {
+                free(ebuf);
+                envp[len] = NULL;
+                lm_rt_free_envp(envp);
+                lm_trap_at("out of memory", __FILE__, __LINE__);
+            }
+            memcpy(entry, k, kl);
+            entry[kl] = '=';
+            memcpy(entry + kl + 1, v, vl + 1);
+            bool replaced = false;
+            for (size_t j = 0; j < len; j++) {
+                if (strncmp(envp[j], k, kl) == 0 && envp[j][kl] == '=') {
+                    free(envp[j]);
+                    envp[j] = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                if (len == cap) {
+                    cap *= 2;
+                    char **nenvp = (char **)realloc(envp, (cap + 1) * sizeof(char *));
+                    if (!nenvp) {
+                        free(entry);
+                        free(ebuf);
+                        envp[len] = NULL;
+                        lm_rt_free_envp(envp);
+                        lm_trap_at("out of memory", __FILE__, __LINE__);
+                    }
+                    envp = nenvp;
+                }
+                envp[len++] = entry;
+            }
+        }
+        free(ebuf);
+    }
+    envp[len] = NULL;
+    return envp;
+}
+
+static char *lm_rt_resolve_exec(const char *prog, char **envp, const char *cwd_c) {
+    if (!prog || prog[0] == '\0' || strchr(prog, '/') != NULL) {
+        return NULL;
+    }
+    const char *path_val = NULL;
+    if (envp != NULL) {
+        for (size_t i = 0; envp[i] != NULL; i++) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) {
+                path_val = envp[i] + 5;
+                break;
+            }
+        }
+    }
+    if (path_val == NULL) {
+        path_val = "/bin:/usr/bin";
+    }
+    size_t prog_len = strlen(prog);
+    const char *p = path_val;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        const char *dir = p;
+        size_t dir_len = dlen;
+        if (dir_len == 0) {
+            dir = (cwd_c && cwd_c[0]) ? cwd_c : ".";
+            dir_len = strlen(dir);
+        }
+        bool need_slash = (dir_len > 0 && dir[dir_len - 1] != '/');
+        char *cand = (char *)malloc(dir_len + (need_slash ? 1 : 0) + prog_len + 1);
+        if (!cand) lm_trap_at("out of memory", __FILE__, __LINE__);
+        memcpy(cand, dir, dir_len);
+        size_t off = dir_len;
+        if (need_slash) cand[off++] = '/';
+        memcpy(cand + off, prog, prog_len + 1);
+        struct stat st;
+        if (access(cand, X_OK) == 0 && stat(cand, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            return cand;
+        }
+        free(cand);
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return NULL;
+}
+
+static int lm_rt_relocate_above_stdio(int fd) {
+    if (fd < 0 || fd > 2) return fd;
+    int nf = fcntl(fd, F_DUPFD, 3);
+    if (nf < 0) _exit(127);
+    close(fd);
+    return nf;
+}
+
 int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, bool clear_env,
                          lm_slice_const_u8 cwd_s, bool pipe_in, bool pipe_out, bool pipe_err,
                          int32_t *out_stdin_fd, int32_t *out_stdout_fd, int32_t *out_stderr_fd) {
@@ -1808,7 +2301,7 @@ int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, 
     for (size_t i = 0; i < args_nul.len; i++) {
         if (args_nul.ptr[i] == 0) argc++;
     }
-    if (argc == 0) return -1;
+    if (argc == 0) { errno = EINVAL; return -1; }
     char *abuf = lm_rt_cstr_dup(args_nul);
     char **argv = (char **)malloc((argc + 1) * sizeof(char *));
     if (!argv) { free(abuf); lm_trap_at("out of memory", __FILE__, __LINE__); }
@@ -1823,57 +2316,69 @@ int64_t lm_rt_proc_spawn(lm_slice_const_u8 args_nul, lm_slice_const_u8 env_nul, 
     argv[idx] = NULL;
 
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
-    if (pipe_in && pipe(in_p) != 0) { free(argv); free(abuf); return -1; }
-    if (pipe_out && pipe(out_p) != 0) {
-        if (pipe_in) { close(in_p[0]); close(in_p[1]); }
-        free(argv); free(abuf); return -1;
+    if (pipe_in) {
+        if (pipe(in_p) != 0) { free(argv); free(abuf); return -1; }
+        lm_rt_set_cloexec(in_p[0]); lm_rt_set_cloexec(in_p[1]);
     }
-    if (pipe_err && pipe(err_p) != 0) {
-        if (pipe_in) { close(in_p[0]); close(in_p[1]); }
-        if (pipe_out) { close(out_p[0]); close(out_p[1]); }
-        free(argv); free(abuf); return -1;
+    if (pipe_out) {
+        if (pipe(out_p) != 0) {
+            if (pipe_in) { close(in_p[0]); close(in_p[1]); }
+            free(argv); free(abuf); return -1;
+        }
+        lm_rt_set_cloexec(out_p[0]); lm_rt_set_cloexec(out_p[1]);
+    }
+    if (pipe_err) {
+        if (pipe(err_p) != 0) {
+            if (pipe_in) { close(in_p[0]); close(in_p[1]); }
+            if (pipe_out) { close(out_p[0]); close(out_p[1]); }
+            free(argv); free(abuf); return -1;
+        }
+        lm_rt_set_cloexec(err_p[0]); lm_rt_set_cloexec(err_p[1]);
     }
 
     char *cwd_c = cwd_s.len > 0 ? lm_rt_cstr_dup(cwd_s) : NULL;
-    char *ebuf = env_nul.len > 0 ? lm_rt_cstr_dup(env_nul) : NULL;
+    bool envp_owned = false;
+    char **envp = lm_rt_build_envp(env_nul, clear_env, &envp_owned);
+    char *resolved_exec = lm_rt_resolve_exec(argv[0], envp, cwd_c);
+    const char *exec_path = resolved_exec ? resolved_exec : argv[0];
+    char *empty_envp[1] = { NULL };
+    char **child_envp = envp ? envp : empty_envp;
 
     pid_t pid = fork();
     if (pid < 0) {
+        int saved = errno;
         if (pipe_in) { close(in_p[0]); close(in_p[1]); }
         if (pipe_out) { close(out_p[0]); close(out_p[1]); }
         if (pipe_err) { close(err_p[0]); close(err_p[1]); }
-        free(cwd_c); free(ebuf); free(argv); free(abuf);
+        free(resolved_exec);
+        if (envp_owned) lm_rt_free_envp(envp);
+        free(cwd_c); free(argv); free(abuf);
+        errno = saved;
         return -1;
     }
     if (pid == 0) {
-        if (pipe_in) { dup2(in_p[0], STDIN_FILENO); close(in_p[0]); close(in_p[1]); }
-        if (pipe_out) { dup2(out_p[1], STDOUT_FILENO); close(out_p[0]); close(out_p[1]); }
-        if (pipe_err) { dup2(err_p[1], STDERR_FILENO); close(err_p[0]); close(err_p[1]); }
+        /* Strictly async-signal-safe path: no malloc/setenv/environ mutation */
+        if (pipe_in) close(in_p[1]);
+        if (pipe_out) close(out_p[0]);
+        if (pipe_err) close(err_p[0]);
+
+        int c_in = pipe_in ? lm_rt_relocate_above_stdio(in_p[0]) : -1;
+        int c_out = pipe_out ? lm_rt_relocate_above_stdio(out_p[1]) : -1;
+        int c_err = pipe_err ? lm_rt_relocate_above_stdio(err_p[1]) : -1;
+
+        if (c_in >= 0) { if (dup2(c_in, STDIN_FILENO) < 0) _exit(127); close(c_in); }
+        if (c_out >= 0) { if (dup2(c_out, STDOUT_FILENO) < 0) _exit(127); close(c_out); }
+        if (c_err >= 0) { if (dup2(c_err, STDERR_FILENO) < 0) _exit(127); close(c_err); }
         if (cwd_c && chdir(cwd_c) != 0) _exit(127);
-        if (clear_env) {
-            extern char **environ;
-            if (environ) environ[0] = NULL;
-        }
-        if (ebuf) {
-            size_t pos = 0;
-            while (pos < env_nul.len) {
-                char *k = ebuf + pos;
-                size_t kl = strlen(k);
-                pos += kl + 1;
-                if (pos >= env_nul.len) break;
-                char *v = ebuf + pos;
-                size_t vl = strlen(v);
-                pos += vl + 1;
-                setenv(k, v, 1);
-            }
-        }
-        execvp(argv[0], argv);
+        execve(exec_path, argv, child_envp);
         _exit(127);
     }
     if (pipe_in) { close(in_p[0]); *out_stdin_fd = in_p[1]; }
     if (pipe_out) { close(out_p[1]); *out_stdout_fd = out_p[0]; }
     if (pipe_err) { close(err_p[1]); *out_stderr_fd = err_p[0]; }
-    free(cwd_c); free(ebuf); free(argv); free(abuf);
+    free(resolved_exec);
+    if (envp_owned) lm_rt_free_envp(envp);
+    free(cwd_c); free(argv); free(abuf);
     return (int64_t)pid;
 }
 
@@ -1906,13 +2411,26 @@ int32_t lm_rt_proc_kill(int64_t pid, int32_t sig) {
 }
 
 /* --- Signals (self-pipe trick for async-signal-safe buffered delivery) --- */
+/* Stores (fd + 1) so zero-initialized array cleanly represents -1 (allows fd == 0). */
 static atomic_int lm_sig_write_fds[64];
+
+int32_t lm_rt_sig_num(int32_t which) {
+    switch (which) {
+        case 1: return SIGHUP;
+        case 2: return SIGINT;
+        case 3: return SIGTERM;
+        case 4: return SIGUSR1;
+        case 5: return SIGUSR2;
+        default: return -1;
+    }
+}
 
 static void lm_sig_handler(int sig) {
     int saved_errno = errno;
     if (sig > 0 && sig < 64) {
-        int fd = atomic_load_explicit(&lm_sig_write_fds[sig], memory_order_relaxed);
-        if (fd > 0) {
+        int stored = atomic_load_explicit(&lm_sig_write_fds[sig], memory_order_relaxed);
+        if (stored > 0) {
+            int fd = stored - 1;
             uint8_t b = (uint8_t)sig;
             ssize_t _r = write(fd, &b, 1);
             (void)_r;
@@ -1922,19 +2440,21 @@ static void lm_sig_handler(int sig) {
 }
 
 int32_t lm_rt_sig_listen(int32_t sig, int32_t *out_read_fd, int32_t *out_write_fd) {
-    if (sig <= 0 || sig >= 64) return -1;
+    if (sig <= 0 || sig >= 64) { errno = EINVAL; return -1; }
     int p[2];
     if (pipe(p) != 0) return -1;
+    lm_rt_set_cloexec(p[0]);
+    lm_rt_set_cloexec(p[1]);
     int fl = fcntl(p[1], F_GETFL, 0);
-    if (fl >= 0) fcntl(p[1], F_SETFL, fl | O_NONBLOCK);
-    atomic_store_explicit(&lm_sig_write_fds[sig], p[1], memory_order_relaxed);
+    if (fl >= 0) (void)fcntl(p[1], F_SETFL, fl | O_NONBLOCK);
+    atomic_store_explicit(&lm_sig_write_fds[sig], p[1] + 1, memory_order_release);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = lm_sig_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     if (sigaction((int)sig, &sa, NULL) != 0) {
-        atomic_store_explicit(&lm_sig_write_fds[sig], 0, memory_order_relaxed);
+        atomic_store_explicit(&lm_sig_write_fds[sig], 0, memory_order_release);
         close(p[0]); close(p[1]);
         return -1;
     }
@@ -1954,9 +2474,14 @@ int32_t lm_rt_sig_recv(int32_t read_fd) {
 }
 
 void lm_rt_sig_close(int32_t sig, int32_t read_fd, int32_t write_fd) {
-    if (sig > 0 && sig < 64 && atomic_load_explicit(&lm_sig_write_fds[sig], memory_order_relaxed) == write_fd) {
-        atomic_store_explicit(&lm_sig_write_fds[sig], 0, memory_order_relaxed);
-        signal((int)sig, SIG_DFL);
+    if (sig > 0 && sig < 64 && write_fd >= 0 &&
+        atomic_load_explicit(&lm_sig_write_fds[sig], memory_order_acquire) == write_fd + 1) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction((int)sig, &sa, NULL);
+        atomic_store_explicit(&lm_sig_write_fds[sig], 0, memory_order_release);
     }
     if (read_fd >= 0) close((int)read_fd);
     if (write_fd >= 0) close((int)write_fd);
@@ -1996,14 +2521,50 @@ lm_str lm_rt_arch_name(void) {
 #endif
 }
 
-/* --- Float parse/format helpers --- */
+/* --- Float parse/format helpers (zero-alloc for inputs < 256 bytes) --- */
+static bool lm_rt_is_ascii_space(uint8_t b) {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
+}
+
 bool lm_rt_parse_f64(lm_slice_const_u8 s, double *out) {
-    if (s.len == 0) return false;
-    char *p = lm_rt_cstr_dup(s);
+    if (s.len == 0 || !s.ptr || lm_rt_is_ascii_space(s.ptr[0])) return false;
+    char sbuf[256];
+    char *p = sbuf;
+    bool heap = false;
+    if (s.len < sizeof(sbuf)) {
+        memcpy(sbuf, s.ptr, s.len);
+        sbuf[s.len] = '\0';
+    } else {
+        p = lm_rt_cstr_dup(s);
+        heap = true;
+    }
     char *end = NULL;
+    errno = 0;
     double v = strtod(p, &end);
-    bool ok = (end != p && *end == '\0');
-    free(p);
+    bool ok = (end != p && (size_t)(end - p) == s.len);
+    if (heap) free(p);
+    if (!ok) return false;
+    *out = v;
+    return true;
+}
+
+bool lm_rt_parse_f32(lm_slice_const_u8 s, float *out) {
+    if (s.len == 0 || !s.ptr || lm_rt_is_ascii_space(s.ptr[0])) return false;
+    char sbuf[256];
+    char *p = sbuf;
+    bool heap = false;
+    if (s.len < sizeof(sbuf)) {
+        memcpy(sbuf, s.ptr, s.len);
+        sbuf[s.len] = '\0';
+    } else {
+        p = lm_rt_cstr_dup(s);
+        heap = true;
+    }
+    char *end = NULL;
+    errno = 0;
+    float v = strtof(p, &end);
+    bool ok = (end != p && (size_t)(end - p) == s.len);
+    if (heap) free(p);
     if (!ok) return false;
     *out = v;
     return true;
@@ -2019,6 +2580,16 @@ void lm_rt_fmt_f64(double v, lm_string *out) {
     }
 }
 
+int64_t lm_rt_fmt_f64_buf(double v, lm_slice_mut_u8 dst) {
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.17g", v);
+    if (n <= 0) return -1;
+    size_t len = (size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n;
+    if (len > dst.len) return -1;
+    lm_memcpy(dst.ptr, buf, len);
+    return (int64_t)len;
+}
+
 /* --- Subprocess trap isolation helper for std.testing.expectTrap --- */
 int64_t lm_rt_fork_quiet(void) {
     fflush(stdout);
@@ -2027,8 +2598,10 @@ int64_t lm_rt_fork_quiet(void) {
     if (pid == 0) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            if (devnull != STDERR_FILENO) {
+                (void)dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
         }
     }
     return (int64_t)pid;
@@ -2050,7 +2623,7 @@ bool lm_rt_wait_trapped(int64_t pid) {
     return false;
 }
 
-/* --- Crypto volatile zeroize & wall-clock ms --- */
+/* --- Crypto volatile zeroize, constant-time ops, & wall-clock ms --- */
 void lm_rt_zeroize(lm_slice_mut_u8 buf) {
     volatile uint8_t *p = (volatile uint8_t *)buf.ptr;
     for (size_t i = 0; i < buf.len; i++) {
@@ -2058,14 +2631,30 @@ void lm_rt_zeroize(lm_slice_mut_u8 buf) {
     }
 }
 
+bool lm_rt_consttime_equal(lm_slice_const_u8 a, lm_slice_const_u8 b) {
+    if (a.len != b.len) return false;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < a.len; i++) {
+        diff |= (uint8_t)(a.ptr[i] ^ b.ptr[i]);
+    }
+    return diff == 0;
+}
+
+uint8_t lm_rt_consttime_select_u8(uint8_t cond, uint8_t a, uint8_t b) {
+    volatile uint8_t c = (uint8_t)(cond != 0);
+    uint8_t mask = (uint8_t)(0u - c);
+    return (uint8_t)((a & mask) | (b & (uint8_t)(~mask)));
+}
+
 uint64_t lm_rt_realtime_ms(void) {
     struct timespec ts = {0, 0};
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) return 0;
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 /* --- POSIX TCP / UDP / DNS helpers (std.net) --- */
 int32_t lm_rt_net_resolve(lm_slice_const_u8 host, lm_string *out_lines) {
+    if (lm_rt_has_nul(host)) { errno = EINVAL; return -1; }
     char *h = lm_rt_cstr_dup(host);
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -2074,7 +2663,10 @@ int32_t lm_rt_net_resolve(lm_slice_const_u8 host, lm_string *out_lines) {
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(h, NULL, &hints, &res);
     free(h);
-    if (rc != 0 || !res) return -1;
+    if (rc != 0 || !res) {
+        if (errno == 0) errno = EHOSTUNREACH;
+        return -1;
+    }
     lm_string_clear(out_lines);
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         char buf[INET6_ADDRSTRLEN];
@@ -2097,6 +2689,7 @@ int32_t lm_rt_net_resolve(lm_slice_const_u8 host, lm_string *out_lines) {
 }
 
 int32_t lm_rt_tcp_connect(lm_slice_const_u8 host, uint16_t port) {
+    if (lm_rt_has_nul(host)) { errno = EINVAL; return -1; }
     char *h = lm_rt_cstr_dup(host);
     char pstr[16];
     snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
@@ -2107,12 +2700,17 @@ int32_t lm_rt_tcp_connect(lm_slice_const_u8 host, uint16_t port) {
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(h, pstr, &hints, &res);
     free(h);
-    if (rc != 0 || !res) return -1;
+    if (rc != 0 || !res) {
+        if (errno == 0) errno = EHOSTUNREACH;
+        return -1;
+    }
     int fd = -1;
     int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s < 0) { last_err = errno; continue; }
+        lm_rt_set_cloexec(s);
+        lm_rt_set_nosigpipe(s);
         if (connect(s, p->ai_addr, p->ai_addrlen) == 0) {
             fd = s;
             break;
@@ -2121,11 +2719,12 @@ int32_t lm_rt_tcp_connect(lm_slice_const_u8 host, uint16_t port) {
         close(s);
     }
     freeaddrinfo(res);
-    if (fd < 0 && last_err != 0) errno = last_err;
+    if (fd < 0) errno = last_err ? last_err : ECONNREFUSED;
     return (int32_t)fd;
 }
 
 int32_t lm_rt_tcp_bind(lm_slice_const_u8 host, uint16_t port) {
+    if (lm_rt_has_nul(host)) { errno = EINVAL; return -1; }
     char *h = lm_rt_cstr_dup(host);
     char pstr[16];
     snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
@@ -2137,12 +2736,16 @@ int32_t lm_rt_tcp_bind(lm_slice_const_u8 host, uint16_t port) {
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(h[0] ? h : NULL, pstr, &hints, &res);
     free(h);
-    if (rc != 0 || !res) return -1;
+    if (rc != 0 || !res) {
+        if (errno == 0) errno = EINVAL;
+        return -1;
+    }
     int fd = -1;
     int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s < 0) { last_err = errno; continue; }
+        lm_rt_set_cloexec(s);
         int opt = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         if (bind(s, p->ai_addr, p->ai_addrlen) == 0 && listen(s, 128) == 0) {
@@ -2153,7 +2756,7 @@ int32_t lm_rt_tcp_bind(lm_slice_const_u8 host, uint16_t port) {
         close(s);
     }
     freeaddrinfo(res);
-    if (fd < 0 && last_err != 0) errno = last_err;
+    if (fd < 0) errno = last_err ? last_err : EADDRINUSE;
     return (int32_t)fd;
 }
 
@@ -2161,6 +2764,10 @@ int32_t lm_rt_tcp_accept(int32_t listen_fd) {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
     int cfd = accept((int)listen_fd, (struct sockaddr *)&ss, &sl);
+    if (cfd >= 0) {
+        lm_rt_set_cloexec(cfd);
+        lm_rt_set_nosigpipe(cfd);
+    }
     return (int32_t)cfd;
 }
 
@@ -2183,23 +2790,28 @@ int32_t lm_rt_sock_set_timeout_ms(int32_t fd, uint64_t ms) {
 }
 
 int32_t lm_rt_udp_bind(lm_slice_const_u8 host, uint16_t port) {
+    if (lm_rt_has_nul(host)) { errno = EINVAL; return -1; }
     char *h = lm_rt_cstr_dup(host);
     char pstr[16];
     snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_flags = AI_PASSIVE;
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(h[0] ? h : NULL, pstr, &hints, &res);
     free(h);
-    if (rc != 0 || !res) return -1;
+    if (rc != 0 || !res) {
+        if (errno == 0) errno = EINVAL;
+        return -1;
+    }
     int fd = -1;
     int last_err = 0;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
         int s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s < 0) { last_err = errno; continue; }
+        lm_rt_set_cloexec(s);
         int opt = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         if (bind(s, p->ai_addr, p->ai_addrlen) == 0) {
@@ -2210,39 +2822,70 @@ int32_t lm_rt_udp_bind(lm_slice_const_u8 host, uint16_t port) {
         close(s);
     }
     freeaddrinfo(res);
-    if (fd < 0 && last_err != 0) errno = last_err;
+    if (fd < 0) errno = last_err ? last_err : EADDRINUSE;
     return (int32_t)fd;
 }
 
 int64_t lm_rt_udp_send_to(int32_t fd, lm_slice_const_u8 data, lm_slice_const_u8 host, uint16_t port) {
+    if (lm_rt_has_nul(host)) { errno = EINVAL; return -1; }
     char *h = lm_rt_cstr_dup(host);
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(port);
-    int ok = inet_pton(AF_INET, h, &dst.sin_addr);
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
+    struct sockaddr_storage local_ss;
+    socklen_t local_sl = sizeof(local_ss);
+    int family = AF_UNSPEC;
+    if (getsockname((int)fd, (struct sockaddr *)&local_ss, &local_sl) == 0) {
+        if (local_ss.ss_family == AF_INET || local_ss.ss_family == AF_INET6) {
+            family = local_ss.ss_family;
+        }
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(h, pstr, &hints, &res);
     free(h);
-    if (ok != 1) return -1;
+    if (rc != 0 || !res) {
+        if (errno == 0) errno = EHOSTUNREACH;
+        return -1;
+    }
     uint8_t dummy = 0;
     const void *p = (data.len > 0 && data.ptr != NULL) ? (const void *)data.ptr : (const void *)&dummy;
-    ssize_t n = sendto((int)fd, p, data.len, 0, (struct sockaddr *)&dst, sizeof(dst));
+    ssize_t n = sendto((int)fd, p, data.len, 0, res->ai_addr, res->ai_addrlen);
+    int saved = errno;
+    freeaddrinfo(res);
+    if (n < 0) errno = saved;
     return (int64_t)n;
 }
 
 int64_t lm_rt_udp_recv_from(int32_t fd, lm_slice_mut_u8 buf, lm_string *out_host, uint16_t *out_port) {
-    struct sockaddr_in src;
+    struct sockaddr_storage src;
     socklen_t sl = sizeof(src);
     uint8_t dummy = 0;
     void *p = (buf.len > 0 && buf.ptr != NULL) ? (void *)buf.ptr : (void *)&dummy;
     ssize_t n = recvfrom((int)fd, p, buf.len, 0, (struct sockaddr *)&src, &sl);
     if (n < 0) return -1;
-    char ip[INET_ADDRSTRLEN];
+    char ip[INET6_ADDRSTRLEN];
     lm_string_clear(out_host);
-    if (inet_ntop(AF_INET, &src.sin_addr, ip, sizeof(ip))) {
-        lm_string_push_str(out_host, lm_str_lit(ip, strlen(ip)));
+    if (src.ss_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&src;
+        if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) {
+            lm_string_push_str(out_host, lm_str_lit(ip, strlen(ip)));
+        }
+        *out_port = ntohs(sin->sin_port);
+    } else if (src.ss_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&src;
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip))) {
+            lm_string_push_str(out_host, lm_str_lit(ip, strlen(ip)));
+        }
+        *out_port = ntohs(sin6->sin6_port);
+    } else {
+        *out_port = 0;
     }
-    *out_port = ntohs(src.sin_port);
     return (int64_t)n;
 }
+
+#endif /* LUMEN_RT_IMPLEMENTATION */
 
 #endif /* LUMEN_RT_H */

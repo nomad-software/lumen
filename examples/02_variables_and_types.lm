@@ -14,9 +14,9 @@ type Meters = f64;
 
 func minMax(a: i32, b: i32) -> (i32, i32) {
     if a <= b {
-        return(a, b);
+        return (a, b);
     }
-    return(b, a);
+    return (b, a);
 }
 
 func main() -> i32 {
@@ -39,7 +39,7 @@ func main() -> i32 {
     let exact: f64 = cast!(f64)(score) / cast!(f64)(MAX_SCORE);
 
     // Tuples group multiple values and are unpacked with pattern destructuring.
-    let(lo, hi) = minMax(42, 17);
+    let (lo, hi) = minMax(42, 17);
 
     // Fixed-size arrays `[N]T` are stored inline on the stack.
     let primes: [5]i32 = [2, 3, 5, 7, 11];

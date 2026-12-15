@@ -8,10 +8,10 @@ import std.hash.{write, finish};
 
 // Errors returned by GZIP decompression.
 pub enum Error {
-    InvalidHeader,     // Input is shorter than 18 bytes, lacks magic `0x1F 0x8B`, or has truncated optional header fields.
+    InvalidHeader,     // Input is shorter than 18 bytes, lacks magic `0x1F 0x8B`, sets reserved FLG bits, or has truncated header/trailing garbage.
     UnsupportedMethod, // Compression method byte is not `8` (DEFLATE).
     CorruptStream,     // Underlying DEFLATE payload failed to decompress.
-    CrcMismatch,       // Decompressed data IEEE CRC-32 does not match the 4-byte trailer CRC.
+    CrcMismatch,       // Header FHCRC or decompressed data IEEE CRC-32 did not match.
     SizeMismatch,      // Decompressed length (mod 2^32) does not match the 4-byte trailer ISIZE.
 }
 
@@ -43,49 +43,73 @@ pub func compress(src: in [u8]) -> List!(u8) {
     return out;
 }
 
-// Decompresses an RFC 1952 GZIP stream `src`, skipping optional `FEXTRA`, `FNAME`, `FCOMMENT`,
-// and `FHCRC` header fields and verifying the trailing IEEE CRC-32 and uncompressed size.
+// Decompresses an RFC 1952 GZIP stream `src` (including concatenated multi-member streams),
+// validating reserved FLG bits, optional `FEXTRA`, `FNAME`, `FCOMMENT`, and `FHCRC` header fields,
+// trailing IEEE CRC-32, uncompressed size, and rejecting trailing non-gzip garbage.
 pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
     if src.len() < 18usize { return Err(Error.InvalidHeader); }
-    if src[0usize] != 0x1Fu8 || src[1usize] != 0x8Bu8 { return Err(Error.InvalidHeader); }
-    if src[2usize] != 8u8 { return Err(Error.UnsupportedMethod); }
-    let flg = src[3usize];
-    var pos: usize = 10usize;
-    if (flg & 0x04u8) != 0u8 { // FEXTRA
-        if pos + 2usize > src.len() { return Err(Error.InvalidHeader); }
-        let xlen = cast!(usize)(binary.readU16Le(src[pos..(pos + 2usize)]).orPanic("xlen"));
-        pos += 2usize + xlen;
-        if pos > src.len() { return Err(Error.InvalidHeader); }
-    }
-    if (flg & 0x08u8) != 0u8 { // FNAME
-        while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
-        if pos >= src.len() { return Err(Error.InvalidHeader); }
-        pos += 1usize;
-    }
-    if (flg & 0x10u8) != 0u8 { // FCOMMENT
-        while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
-        if pos >= src.len() { return Err(Error.InvalidHeader); }
-        pos += 1usize;
-    }
-    if (flg & 0x02u8) != 0u8 { // FHCRC
-        if pos + 2usize > src.len() { return Err(Error.InvalidHeader); }
-        pos += 2usize;
-    }
-    if pos + 8usize > src.len() { return Err(Error.InvalidHeader); }
-    var inf_data = List.new!(u8)();
-    match deflate.decompressPrefix(src[pos..(src.len() - 8usize)]) {
-        Ok(x) => {
-            let Inflated { data, consumed: _ } = x;
-            inf_data = data;
+    var out = List.new!(u8)();
+    var member_start: usize = 0usize;
+    while member_start < src.len() {
+        if src.len() - member_start < 18usize { return Err(Error.InvalidHeader); }
+        if src[member_start] != 0x1Fu8 || src[member_start + 1usize] != 0x8Bu8 {
+            return Err(Error.InvalidHeader);
         }
-        Err(_) => { return Err(Error.CorruptStream); }
+        if src[member_start + 2usize] != 8u8 { return Err(Error.UnsupportedMethod); }
+        let flg = src[member_start + 3usize];
+        if (flg & 0xE0u8) != 0u8 { return Err(Error.InvalidHeader); }
+        var pos = member_start + 10usize;
+        if (flg & 0x04u8) != 0u8 { // FEXTRA
+            if src.len() - pos < 2usize { return Err(Error.InvalidHeader); }
+            let xlen = cast!(usize)(binary.readU16Le(src[pos..(pos + 2usize)]).orPanic("xlen"));
+            pos += 2usize;
+            if src.len() - pos < xlen { return Err(Error.InvalidHeader); }
+            pos += xlen;
+        }
+        if (flg & 0x08u8) != 0u8 { // FNAME
+            while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
+            if pos >= src.len() { return Err(Error.InvalidHeader); }
+            pos += 1usize;
+        }
+        if (flg & 0x10u8) != 0u8 { // FCOMMENT
+            while pos < src.len() && src[pos] != 0u8 { pos += 1usize; }
+            if pos >= src.len() { return Err(Error.InvalidHeader); }
+            pos += 1usize;
+        }
+        if (flg & 0x02u8) != 0u8 { // FHCRC (RFC 1952 §2.3.1.2: low 16 bits of CRC32 of header bytes)
+            if src.len() - pos < 2usize { return Err(Error.InvalidHeader); }
+            let calc_hcrc = cast!(u16)(crc32Ieee(src[member_start..pos]) & 0xFFFFu32);
+            let expect_hcrc = binary.readU16Le(src[pos..(pos + 2usize)]).orPanic("fhcrc");
+            if calc_hcrc != expect_hcrc { return Err(Error.CrcMismatch); }
+            pos += 2usize;
+        }
+        if src.len() - pos < 8usize { return Err(Error.InvalidHeader); }
+        let max_rem = deflate.DEFAULT_MAX_OUTPUT - out.len();
+        var member_data = List.new!(u8)();
+        var consumed: usize = 0usize;
+        match deflate.decompressPrefixMax(src[pos..src.len()], max_rem) {
+            Ok(x) => {
+                let Inflated { data, consumed: c } = x;
+                member_data = data;
+                consumed = c;
+            }
+            Err(_) => { return Err(Error.CorruptStream); }
+        }
+        let trailer_off = pos + consumed;
+        if src.len() - trailer_off < 8usize { return Err(Error.InvalidHeader); }
+        let expect_crc = binary.readU32Le(src[trailer_off..(trailer_off + 4usize)]).orPanic("crc");
+        let expect_sz = binary.readU32Le(src[(trailer_off + 4usize)..(trailer_off + 8usize)]).orPanic("isize");
+        let actual_crc = crc32Ieee(member_data);
+        if actual_crc != expect_crc { return Err(Error.CrcMismatch); }
+        let actual_sz = cast!(u32)(member_data.len() & 0xFFFFFFFFusize);
+        if actual_sz != expect_sz { return Err(Error.SizeMismatch); }
+
+        let next_start = trailer_off + 8usize;
+        if member_start == 0usize && next_start == src.len() {
+            return Ok(member_data);
+        }
+        for i in 0usize..member_data.len() { out.push(member_data[i]); }
+        member_start = next_start;
     }
-    let trailer_off = src.len() - 8usize;
-    let expect_crc = binary.readU32Le(src[trailer_off..(trailer_off + 4usize)]).orPanic("crc");
-    let expect_sz = binary.readU32Le(src[(trailer_off + 4usize)..src.len()]).orPanic("isize");
-    let actual_crc = crc32Ieee(inf_data);
-    if actual_crc != expect_crc { return Err(Error.CrcMismatch); }
-    let actual_sz = cast!(u32)(inf_data.len() & 0xFFFFFFFFusize);
-    if actual_sz != expect_sz { return Err(Error.SizeMismatch); }
-    return Ok(inf_data);
+    return Ok(out);
 }

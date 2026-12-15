@@ -2,6 +2,8 @@
 
 import std.io;
 import std.fs;
+import std.mem;
+import std.path;
 
 pub func strEq(a: in str, b: in str) -> bool {
     return a == b;
@@ -28,16 +30,54 @@ pub func spanZero() -> Span {
 pub struct StrPool {
     pub items: List!(String),
     pub hashes: List!(u64),
+    buckets: List!(i32),
+    intern_count: usize,
+}
+
+func strPoolInsertBucket(pool: inout StrPool, id: i32, h: u64) {
+    let cap = pool.buckets.len();
+    let mask = cap - 1usize;
+    var slot = cast!(usize)(h) & mask;
+    while true {
+        if pool.buckets[slot] < 0 {
+            pool.buckets[slot] = id;
+            return;
+        }
+        slot = (slot + 1usize) & mask;
+    }
+}
+
+func strPoolRehash(pool: inout StrPool, new_cap: usize) {
+    var nb = List.withCap!(i32)(new_cap);
+    for _ in 0usize..new_cap {
+        nb.push(-1);
+    }
+    let old = mem.replace(pool.buckets, nb);
+    for i in 0usize..old.len() {
+        let id = old[i];
+        if id >= 0 {
+            let h = pool.hashes[cast!(usize)(id)];
+            strPoolInsertBucket(pool, id, h);
+        }
+    }
 }
 
 pub func strPoolNew() -> StrPool {
+    var b = List.withCap!(i32)(256usize);
+    for _ in 0usize..256usize {
+        b.push(-1);
+    }
     var p = StrPool {
         items: List.new!(String)(),
         hashes: List.new!(u64)(),
+        buckets: b,
+        intern_count: 1usize,
     };
     // StrId 0 is always the empty string ""
+    let h0 = hashStr("");
     p.items.push(String.new());
-    p.hashes.push(hashStr(""));
+    p.hashes.push(h0);
+    strPoolInsertBucket(p, 0, h0);
     return p;
 }
 
@@ -45,9 +85,6 @@ func hashBytes(bs: in [u8]) -> u64 {
     var h: u64 = 14695981039346656037u64;
     for i in 0usize..bs.len() {
         h = (h ^ cast!(u64)(bs[i])) *% 1099511628211u64;
-    }
-    if h == 0u64 {
-        return 1u64;
     }
     return h;
 }
@@ -58,32 +95,43 @@ pub func hashStr(s: in str) -> u64 {
 
 pub func intern(pool: inout StrPool, s: in str) -> StrId {
     let h = hashStr(s);
-    let n = pool.items.len();
-    for i in 0usize..n {
-        if pool.hashes[i] == h {
+    let cap = pool.buckets.len();
+    let mask = cap - 1usize;
+    var slot = cast!(usize)(h) & mask;
+    while true {
+        let id = pool.buckets[slot];
+        if id < 0 {
+            break;
+        }
+        if pool.hashes[cast!(usize)(id)] == h {
             var matched = false;
-            pool.items.withRef(i, func(existing: in String) {
+            pool.items.withRef(cast!(usize)(id), func(existing: in String) {
                 if strEq(existing, s) {
                     matched = true;
                 }
             });
             if matched {
-                return cast!(i32)(i);
+                return id;
             }
         }
+        slot = (slot + 1usize) & mask;
     }
-    let id = cast!(i32)(n);
+    if (pool.intern_count + 1usize) * 10usize >= cap * 7usize {
+        strPoolRehash(pool, cap * 2usize);
+    }
+    let id = cast!(i32)(pool.items.len());
     pool.items.push(String.from(s));
     pool.hashes.push(h);
+    pool.intern_count += 1usize;
+    strPoolInsertBucket(pool, id, h);
     return id;
 }
 
-// Store a non-interned string (for arbitrary string literals that may contain NULs)
+// Store a non-interned string (for string literals, comments, diagnostics; does not pollute intern table)
 pub func storeRawStr(pool: inout StrPool, s: own String) -> StrId {
-    let h = hashStr(s);
     let id = cast!(i32)(pool.items.len());
     pool.items.push(s);
-    pool.hashes.push(h);
+    pool.hashes.push(0u64);
     return id;
 }
 
@@ -145,11 +193,12 @@ pub func srcMgrNew() -> SourceMgr {
     };
 }
 
-pub func srcMgrLoad(sm: inout SourceMgr, path: in str) -> i32 {
+pub func srcMgrLoad(sm: inout SourceMgr, raw_path: in str) -> i32 {
+    let norm = path.normalize(raw_path);
     for i in 0usize..sm.paths.len() {
         var same = false;
         sm.paths.withRef(i, func(p: in String) {
-            if strEq(p, path) {
+            if strEq(p, raw_path) || strEq(path.normalize(p), norm) {
                 same = true;
             }
         });
@@ -157,10 +206,10 @@ pub func srcMgrLoad(sm: inout SourceMgr, path: in str) -> i32 {
             return cast!(i32)(i);
         }
     }
-    match fs.readToString(path) {
+    match fs.readToString(raw_path) {
         Ok(content) => {
             let id = cast!(i32)(sm.paths.len());
-            sm.paths.push(String.from(path));
+            sm.paths.push(String.from(raw_path));
             sm.contents.push(content);
             return id;
         }
@@ -170,11 +219,12 @@ pub func srcMgrLoad(sm: inout SourceMgr, path: in str) -> i32 {
     }
 }
 
-pub func srcMgrAddMemory(sm: inout SourceMgr, path: in str, content: in str) -> i32 {
+pub func srcMgrAddMemory(sm: inout SourceMgr, raw_path: in str, content: in str) -> i32 {
+    let norm = path.normalize(raw_path);
     for i in 0usize..sm.paths.len() {
         var same = false;
         sm.paths.withRef(i, func(p: in String) {
-            if strEq(p, path) { same = true; }
+            if strEq(p, raw_path) || strEq(path.normalize(p), norm) { same = true; }
         });
         if same {
             let _ = sm.contents.replace(i, String.from(content));
@@ -182,7 +232,7 @@ pub func srcMgrAddMemory(sm: inout SourceMgr, path: in str, content: in str) -> 
         }
     }
     let id = cast!(i32)(sm.paths.len());
-    sm.paths.push(String.from(path));
+    sm.paths.push(String.from(raw_path));
     sm.contents.push(String.from(content));
     return id;
 }
@@ -233,7 +283,7 @@ pub func diagPrintAll(dl: in DiagList, sm: in SourceMgr, pool: in StrPool) {
 }
 
 // =========================================================================
-// Int pool (flat Copy child list storage for AST / Types / IR)
+// SliceRange (flat Copy child list range for AST / Types / IR)
 // =========================================================================
 
 pub struct SliceRange {

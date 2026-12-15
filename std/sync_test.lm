@@ -191,6 +191,60 @@ func test_waitgroup_negative_panics() {
         wg.done();
         wg.done();
     }, "extra done() past zero panics");
+
+    assert.panics(func() {
+        let wg = WaitGroup.new();
+        wg.add(9223372036854775807i64);
+        wg.add(1i64);
+    }, "WaitGroup counter overflow panics");
+}
+
+@test
+func test_rwlock_writer_preference_no_starvation() {
+    let rw = RwLock.new!(i64)(0i64);
+    let writer_done = Atomic.new!(i64)(0i64);
+    let (r1_in_tx, r1_in_rx) = channel!(u8)();
+    let (r1_go_tx, r1_go_rx) = channel!(u8)();
+    let r2_saw = Atomic.new!(i64)(-1i64);
+
+    scope {
+        // Reader 1 holds read lock until released
+        spawn {
+            rw.read(func(v: in i64) {
+                let _ = v;
+                let _ = r1_in_tx.send(1u8);
+                let _ = r1_go_rx.recv();
+            });
+        }
+        // Writer queues behind Reader 1, then Reader 2 arrives while writer is pending
+        spawn {
+            let _ = r1_in_rx.recv();
+            scope {
+                spawn {
+                    rw.write(func(v: inout i64) {
+                        v = 42i64;
+                        writer_done.store(1i64);
+                    });
+                }
+                spawn {
+                    // Wait until writer is queued (pending_writers > 0)
+                    var queued = false;
+                    while !queued {
+                        rw.state.lock(func(st: inout RwState) {
+                            if st.pending_writers > 0usize { queued = true; }
+                        });
+                    }
+                    // Release Reader 1, then try to read: Reader 2 must not barge ahead of the pending writer
+                    let _ = r1_go_tx.send(1u8);
+                    rw.read(func(v: in i64) {
+                        r2_saw.store(v);
+                    });
+                }
+            }
+        }
+    }
+    assert.eqI64(writer_done.load(), 1i64, "writer ran");
+    assert.eqI64(r2_saw.load(), 42i64, "reader arriving behind pending writer waited for writer handoff");
 }
 
 @test

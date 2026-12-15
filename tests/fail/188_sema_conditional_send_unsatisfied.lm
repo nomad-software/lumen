@@ -1,0 +1,25 @@
+// EXPECT_ERROR: Send
+interface Marker {
+    func mark(self: in Self) -> i32;
+}
+
+struct Wrap!(T) {
+    p: *const T,
+}
+
+unsafe impl!(T: Marker) Send for Wrap!(T);
+
+struct Plain {
+    x: i32,
+}
+
+func main() -> i32 {
+    let p = Plain { x: 1 };
+    let w = Wrap!(Plain) { p: unsafe(__addrOf!(Plain)(p)) };
+    scope {
+        spawn {
+            let _ = w.p;
+        }
+    }
+    return 0;
+}

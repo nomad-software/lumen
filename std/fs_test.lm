@@ -312,6 +312,17 @@ func testOsFsConfinementAndMemFs() {
     }
     assert.isFalse(ofs.pathExists("escape_link"), "pathExists rejects symlink");
 
+    // Interior NUL bytes in OsFs paths MUST be rejected with InvalidInput
+    match ofs.readFile("sub/note.txt\0ignored") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on NUL in OsFs.readFile"); }
+    }
+    match ofs.writeText("sub/bad\0name.txt", "x") {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on NUL in OsFs.writeText"); }
+    }
+    assert.isFalse(ofs.pathExists("sub/note.txt\0ignored"), "OsFs.pathExists rejects NUL");
+
     // Cleanup OsFs dirs
     let _ = assert.isOk(remove(sym), "rm sym");
     let _ = assert.isOk(remove(path.join(sub, "note.txt")), "rm note");

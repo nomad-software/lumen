@@ -114,7 +114,13 @@ pub func trimSpaceBounds(bs: in [u8]) -> (usize, usize) {
 }
 
 // Returns a newly allocated `List!(u8)` containing `bs` repeated `n` times.
+// Panics on capacity overflow (`bs.len() * n` exceeding `usize` max).
 pub func repeat(bs: in [u8], n: usize) -> List!(u8) {
+    if n == 0usize || bs.len() == 0usize { return List.new!(u8)(); }
+    let max_u: usize = ~0usize;
+    if n > max_u / bs.len() {
+        panic("bytes.repeat: capacity overflow");
+    }
     var out = List.withCap!(u8)(bs.len() * n);
     for _ in 0usize..n {
         for i in 0usize..bs.len() { out.push(bs[i]); }

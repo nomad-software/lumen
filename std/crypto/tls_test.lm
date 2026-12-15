@@ -133,6 +133,24 @@ func test_tls_rfc8448_key_schedule_vectors() {
     var too_big = List.withCap!(u8)(8161usize);
     for _ in 0usize..8161usize { too_big.push(0u8); }
     assert.isFalse(hkdfExpandLabel(derived, "key", empty, too_big), "oversized hkdfExpandLabel returns false");
+
+    // Over-length label ("tls13 " + label > 255 bytes => label > 249 bytes) returns false
+    var long_label = String.new();
+    for _ in 0usize..250usize { long_label.push('a'); }
+    assert.isFalse(hkdfExpandLabel(derived, long_label, empty, k16), "label > 249 bytes rejected");
+
+    // Exact max label length (249 bytes -> 6 + 249 = 255) succeeds
+    var max_label = String.new();
+    for _ in 0usize..249usize { max_label.push('a'); }
+    assert.isTrue(hkdfExpandLabel(derived, max_label, empty, k16), "label == 249 bytes allowed");
+
+    // Over-length context (> 255 bytes) returns false
+    var long_ctx = List.withCap!(u8)(256usize);
+    for _ in 0usize..256usize { long_ctx.push(0x41u8); }
+    assert.isFalse(hkdfExpandLabel(derived, "key", long_ctx, k16), "context > 255 bytes rejected");
+
+    // Exact max context length (255 bytes) succeeds
+    assert.isTrue(hkdfExpandLabel(derived, "key", long_ctx[0usize..255usize], k16), "context == 255 bytes allowed");
 }
 
 func runProtectorSuiteTest(suite: CipherSuite) {
@@ -188,12 +206,26 @@ func runProtectorSuiteTest(suite: CipherSuite) {
     let e_ct = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_ct_rec), "tampered ct");
     assert.eqI64(cast!(i64)(errTag(e_ct)), 4i64, "tampered ct DecryptFailed");
 
-    // Tampered AAD (outer content_type changed) rejected
+    // Invalid outer content_type rejected with InvalidRecord
     var bad_aad_payload = List.withCap!(u8)(r4.payload.len());
     for i in 0usize..r4.payload.len() { bad_aad_payload.push(r4.payload[i]); }
     let bad_aad_rec = Record { content_type: CONTENT_HANDSHAKE, legacy_version: r4.legacy_version, payload: bad_aad_payload };
-    let e_aad = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_aad_rec), "tampered aad");
-    assert.eqI64(cast!(i64)(errTag(e_aad)), 4i64, "tampered aad DecryptFailed");
+    let e_aad = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_aad_rec), "bad outer content_type");
+    assert.eqI64(cast!(i64)(errTag(e_aad)), 1i64, "bad outer content_type InvalidRecord");
+
+    // Invalid outer legacy_version rejected with InvalidRecord
+    var bad_ver_payload = List.withCap!(u8)(r4.payload.len());
+    for i in 0usize..r4.payload.len() { bad_ver_payload.push(r4.payload[i]); }
+    let bad_ver_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: 0x0301u16, payload: bad_ver_payload };
+    let e_ver = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(bad_ver_rec), "bad legacy_version");
+    assert.eqI64(cast!(i64)(errTag(e_ver)), 1i64, "bad legacy_version InvalidRecord");
+
+    // Oversized ciphertext payload (> 16640 bytes) rejected with PayloadTooLarge
+    var over_pl = List.withCap!(u8)(16641usize);
+    for _ in 0usize..16641usize { over_pl.push(0u8); }
+    let over_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: over_pl };
+    let e_over = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(over_rec), "oversized ciphertext");
+    assert.eqI64(cast!(i64)(errTag(e_over)), 2i64, "oversized ciphertext PayloadTooLarge");
 
     // Short payload (< 17 bytes) rejected
     var short_pl = List.withCap!(u8)(16usize);
@@ -255,4 +287,39 @@ func test_tls_open_record_zero_padding_and_invalid_all_zero_inner() {
 
     // Touch Error.CryptoError variant for enum coverage
     assert.eqI64(cast!(i64)(errTag(Error.CryptoError)), 3i64, "CryptoError variant");
+}
+
+@test
+func test_tls_record_limits_and_seq_exhaustion() {
+    let secret: [32]u8 = [0x33u8; 32];
+    var sender = RecordProtector.fromTrafficSecret(CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+    var receiver = RecordProtector.fromTrafficSecret(CipherSuite.TlsChaCha20Poly1305Sha256, secret);
+
+    // inner_type == 0 rejected
+    let e_ztype = assert.isErr!(Record, Error)(sender.sealRecord(0u8, "hi".bytes()), "inner_type 0");
+    assert.eqI64(cast!(i64)(errTag(e_ztype)), 1i64, "inner_type 0 -> InvalidRecord");
+
+    // plaintext == 16384 succeeds; 16385 -> PayloadTooLarge
+    var pt_max = List.withCap!(u8)(16384usize);
+    for _ in 0usize..16384usize { pt_max.push(0x42u8); }
+    let r_max = assert.isOk!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, pt_max), "16384-byte plaintext ok");
+    let (_, dec_max) = assert.isOk!((u8, List!(u8)), Error)(receiver.openRecord(r_max), "open 16384-byte plaintext");
+    assert.eqUsize(dec_max.len(), 16384usize, "16384-byte roundtrip");
+
+    var pt_over = List.withCap!(u8)(16385usize);
+    for _ in 0usize..16385usize { pt_over.push(0x42u8); }
+    let e_over = assert.isErr!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, pt_over), "16385-byte plaintext rejected");
+    assert.eqI64(cast!(i64)(errTag(e_over)), 2i64, "plaintext > 16384 -> PayloadTooLarge");
+
+    // Sequence exhaustion at u64::MAX must return CryptoError (no wraparound / nonce reuse)
+    sender.seq = 0xFFFFFFFFFFFFFFFFu64;
+    let e_smax = assert.isErr!(Record, Error)(sender.sealRecord(CONTENT_APP_DATA, "x".bytes()), "seal at u64::MAX");
+    assert.eqI64(cast!(i64)(errTag(e_smax)), 3i64, "seal at u64::MAX -> CryptoError");
+
+    var valid_pl = List.withCap!(u8)(20usize);
+    for _ in 0usize..20usize { valid_pl.push(0u8); }
+    let dummy_rec = Record { content_type: CONTENT_APP_DATA, legacy_version: LEGACY_VERSION, payload: valid_pl };
+    receiver.seq = 0xFFFFFFFFFFFFFFFFu64;
+    let e_rmax = assert.isErr!((u8, List!(u8)), Error)(receiver.openRecord(dummy_rec), "open at u64::MAX");
+    assert.eqI64(cast!(i64)(errTag(e_rmax)), 3i64, "open at u64::MAX -> CryptoError");
 }

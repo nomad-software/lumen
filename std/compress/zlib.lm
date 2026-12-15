@@ -34,22 +34,28 @@ pub func compress(src: in [u8]) -> List!(u8) {
     return out;
 }
 
-// Decompresses an RFC 1950 ZLIB stream `src`, validating header FCHECK and trailing Adler-32 checksum.
+// Decompresses an RFC 1950 ZLIB stream `src`, validating CM/CINFO, header FCHECK, trailing Adler-32 checksum, and absence of trailing garbage.
 pub func decompress(src: in [u8]) -> Result!(List!(u8), Error) {
     if src.len() < 6usize { return Err(Error.InvalidHeader); }
     let cmf = src[0usize];
     let flg = src[1usize];
     if (cmf & 0x0Fu8) != 8u8 { return Err(Error.InvalidHeader); }
+    if (cmf >> 4u8) > 7u8 { return Err(Error.InvalidHeader); }
     let hdr_u16 = (cast!(u16)(cmf) << 8u16) | cast!(u16)(flg);
     if (hdr_u16 % 31u16) != 0u16 { return Err(Error.InvalidHeader); }
     if (flg & 0x20u8) != 0u8 { return Err(Error.UnsupportedPresetDict); }
     var inf_data = List.new!(u8)();
+    var consumed: usize = 0usize;
     match deflate.decompressPrefix(src[2usize..(src.len() - 4usize)]) {
         Ok(x) => {
-            let Inflated { data, consumed: _ } = x;
+            let Inflated { data, consumed: c } = x;
             inf_data = data;
+            consumed = c;
         }
         Err(_) => { return Err(Error.CorruptStream); }
+    }
+    if 2usize + consumed + 4usize != src.len() {
+        return Err(Error.CorruptStream);
     }
     let expect_sum = binary.readU32Be(src[(src.len() - 4usize)..src.len()]).orPanic("adler");
     let actual_sum = adler32Sum(inf_data);

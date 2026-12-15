@@ -48,13 +48,32 @@ pub func mul(self: Complex64, other: Complex64) -> Complex64 {
     };
 }
 
-// Returns the quotient `self / other`. Produces `NaN` or `Inf` components when dividing by zero.
+// Returns the quotient `self / other` using Smith's scaled complex division
+// to avoid spurious intermediate overflow or underflow on huge or tiny components.
+// Produces `NaN` or `Inf` components when dividing by zero.
 pub func div(self: Complex64, other: Complex64) -> Complex64 {
-    let denom = other.re * other.re + other.im * other.im;
-    return Complex64 {
-        re: (self.re * other.re + self.im * other.im) / denom,
-        im: (self.im * other.re - self.re * other.im) / denom,
-    };
+    let a = self.re;
+    let b = self.im;
+    let c = other.re;
+    let d = other.im;
+    if c == 0.0 && d == 0.0 {
+        return Complex64 { re: a / 0.0, im: b / 0.0 };
+    }
+    if math.abs(c) >= math.abs(d) {
+        let r = d / c;
+        let denom = c + d * r;
+        return Complex64 {
+            re: (a + b * r) / denom,
+            im: (b - a * r) / denom,
+        };
+    } else {
+        let r = c / d;
+        let denom = d + c * r;
+        return Complex64 {
+            re: (a * r + b) / denom,
+            im: (b * r - a) / denom,
+        };
+    }
 }
 
 // Returns the complex conjugate `re - im * i`.
@@ -83,6 +102,16 @@ pub func Complex32.new(re: f32, im: f32) -> Complex32 {
     return Complex32 { re: re, im: im };
 }
 
+// Constructs a `Complex32` from polar coordinates `(r, theta)` as `r * (cos(theta) + i * sin(theta))`.
+pub func Complex32.fromPolar(r: f32, theta: f32) -> Complex32 {
+    let rf = cast!(f64)(r);
+    let tf = cast!(f64)(theta);
+    return Complex32 {
+        re: cast!(f32)(rf * math.cosF64(tf)),
+        im: cast!(f32)(rf * math.sinF64(tf)),
+    };
+}
+
 // Returns the sum `self + other`.
 pub func add(self: Complex32, other: Complex32) -> Complex32 {
     return Complex32 { re: self.re + other.re, im: self.im + other.im };
@@ -101,13 +130,13 @@ pub func mul(self: Complex32, other: Complex32) -> Complex32 {
     };
 }
 
-// Returns the quotient `self / other`. Produces `NaN` or `Inf` components when dividing by zero.
+// Returns the quotient `self / other` using Smith's scaled complex division.
+// Produces `NaN` or `Inf` components when dividing by zero.
 pub func div(self: Complex32, other: Complex32) -> Complex32 {
-    let denom = other.re * other.re + other.im * other.im;
-    return Complex32 {
-        re: (self.re * other.re + self.im * other.im) / denom,
-        im: (self.im * other.re - self.re * other.im) / denom,
-    };
+    let a = Complex64.new(cast!(f64)(self.re), cast!(f64)(self.im));
+    let b = Complex64.new(cast!(f64)(other.re), cast!(f64)(other.im));
+    let q = a.div(b);
+    return Complex32 { re: cast!(f32)(q.re), im: cast!(f32)(q.im) };
 }
 
 // Returns the complex conjugate `re - im * i`.
@@ -123,4 +152,14 @@ pub func abs(self: Complex32) -> f32 {
 // Returns the principal phase angle `atan2(im, re)` in radians within `[-pi, pi]`.
 pub func arg(self: Complex32) -> f32 {
     return cast!(f32)(math.atan2F64(cast!(f64)(self.im), cast!(f64)(self.re)));
+}
+
+// Returns the complex exponential `e^(re + im * i) = e^re * (cos(im) + i * sin(im))`.
+pub func exp(self: Complex32) -> Complex32 {
+    let er = math.expF64(cast!(f64)(self.re));
+    let im = cast!(f64)(self.im);
+    return Complex32 {
+        re: cast!(f32)(er * math.cosF64(im)),
+        im: cast!(f32)(er * math.sinF64(im)),
+    };
 }

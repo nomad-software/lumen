@@ -11,6 +11,8 @@ pub enum Error {
     Interrupted,
     // Invalid argument, malformed UTF-8, or invalid seek position.
     InvalidInput,
+    // Underlying writer returned 0 bytes written when more bytes remained.
+    WriteZero,
     // Platform-specific or custom error message.
     Other(String),
 }
@@ -98,18 +100,28 @@ pub func stdout() -> Stdout { return Stdout { fd: 1 }; }
 // Returns a handle to standard error.
 pub func stderr() -> Stderr { return Stderr { fd: 2 }; }
 
-// Reads bytes from standard input into `buf`, returning the byte count or an error.
+// Reads bytes from standard input into `buf`, retrying on `EINTR`, returning the byte count or an error.
 pub func read(self: inout Stdin, buf: inout [u8]) -> Result!(usize, Error) {
-    let n = unsafe(lm_rt_fd_read(self.fd, buf));
-    if n < 0i64 { return Err(lastError()); }
-    return Ok(cast!(usize)(n));
+    while true {
+        let n = unsafe(lm_rt_fd_read(self.fd, buf));
+        if n >= 0i64 { return Ok(cast!(usize)(n)); }
+        let e = unsafe(lm_rt_errno());
+        if e == 4 { continue; }
+        return Err(Error.fromErrno(e));
+    }
+    return Ok(0usize);
 }
 
-// Writes bytes from `data` to standard output, returning the number of bytes written.
+// Writes bytes from `data` to standard output, retrying on `EINTR`, returning the number of bytes written.
 pub func write(self: inout Stdout, data: in [u8]) -> Result!(usize, Error) {
-    let n = unsafe(lm_rt_fd_write(self.fd, data));
-    if n < 0i64 { return Err(lastError()); }
-    return Ok(cast!(usize)(n));
+    while true {
+        let n = unsafe(lm_rt_fd_write(self.fd, data));
+        if n >= 0i64 { return Ok(cast!(usize)(n)); }
+        let e = unsafe(lm_rt_errno());
+        if e == 4 { continue; }
+        return Err(Error.fromErrno(e));
+    }
+    return Ok(0usize);
 }
 
 // Flushes the C stdio buffer associated with standard output.
@@ -118,11 +130,16 @@ pub func flush(self: inout Stdout) -> Result!(void, Error) {
     return Ok(());
 }
 
-// Writes bytes from `data` to standard error, returning the number of bytes written.
+// Writes bytes from `data` to standard error, retrying on `EINTR`, returning the number of bytes written.
 pub func write(self: inout Stderr, data: in [u8]) -> Result!(usize, Error) {
-    let n = unsafe(lm_rt_fd_write(self.fd, data));
-    if n < 0i64 { return Err(lastError()); }
-    return Ok(cast!(usize)(n));
+    while true {
+        let n = unsafe(lm_rt_fd_write(self.fd, data));
+        if n >= 0i64 { return Ok(cast!(usize)(n)); }
+        let e = unsafe(lm_rt_errno());
+        if e == 4 { continue; }
+        return Err(Error.fromErrno(e));
+    }
+    return Ok(0usize);
 }
 
 // Flushes the C stdio buffer associated with standard error.
@@ -165,20 +182,27 @@ pub func eprintln(s: in str) {
     let _ = writeAll!(Stderr)(err, "\n".bytes());
 }
 
-// Reads a single UTF-8 line from standard input, stripping trailing `'\n'` and `'\r'`.
+// Reads a single UTF-8 line from standard input, stripping trailing `'\n'` and optional `'\r'` before `'\n'`.
 // Returns `Ok(None)` on immediate EOF, or `Err(Error.InvalidInput)` if the line is not valid UTF-8.
 pub func readLine() -> Result!(Option!(String), Error) {
     var inp = stdin();
     var bytes = List.new!(u8)();
     var b: [1]u8 = [0u8; 1];
+    var saw_nl = false;
     while true {
         let n = inp.read(b)?;
         if n == 0usize {
             if bytes.len() == 0usize { return Ok(None); }
             break;
         }
-        if b[0usize] == 10u8 { break; }
-        if b[0usize] != 13u8 { bytes.push(b[0usize]); }
+        if b[0usize] == 10u8 {
+            saw_nl = true;
+            break;
+        }
+        bytes.push(b[0usize]);
+    }
+    if saw_nl && bytes.len() > 0usize && bytes[bytes.len() - 1usize] == 13u8 {
+        let _ = bytes.pop();
     }
     match String.fromUtf8(bytes[0usize..bytes.len()]) {
         Ok(s) => { return Ok(Some(s)); }
@@ -352,6 +376,7 @@ pub func ChainReader.new!(R1: Reader, R2: Reader)(r1: own R1, r2: own R2) -> Cha
 
 // Reads from the first reader until it reaches EOF, then reads from the second reader.
 pub func read!(R1: Reader, R2: Reader)(self: inout ChainReader!(R1, R2), buf: inout [u8]) -> Result!(usize, Error) {
+    if buf.len() == 0usize { return Ok(0usize); }
     if !self.first_done {
         let n = self.first.read(buf)?;
         if n > 0usize { return Ok(n); }
@@ -397,8 +422,13 @@ pub func read(self: inout MemStream, buf: inout [u8]) -> Result!(usize, Error) {
     return Ok(n);
 }
 
-// Writes `data` at `self.pos`, overwriting existing bytes or extending `self.data` at the end.
+// Writes `data` at `self.pos`, zero-filling any gap if `self.pos > self.data.len()`,
+// overwriting existing bytes or extending `self.data` at the end.
 pub func write(self: inout MemStream, data: in [u8]) -> Result!(usize, Error) {
+    if data.len() == 0usize { return Ok(0usize); }
+    while self.data.len() < self.pos {
+        self.data.push(0u8);
+    }
     for i in 0usize..data.len() {
         if self.pos < self.data.len() {
             self.data[self.pos] = data[i];
@@ -410,16 +440,47 @@ pub func write(self: inout MemStream, data: in [u8]) -> Result!(usize, Error) {
     return Ok(data.len());
 }
 
-// Moves `self.pos` according to `whence`, returning `Err(Error.InvalidInput)` if the target offset is negative.
-pub func seek(self: inout MemStream, whence: SeekFrom) -> Result!(u64, Error) {
-    var target: i64 = 0i64;
-    match whence {
-        SeekFrom.Start(off) => { target = cast!(i64)(off); }
-        SeekFrom.Current(off) => { target = cast!(i64)(self.pos) + off; }
-        SeekFrom.End(off) => { target = cast!(i64)(self.data.len()) + off; }
+func memSeekAdd(base: usize, off: i64) -> Result!(usize, Error) {
+    let base_u = cast!(u64)(base);
+    var max_pos: u64 = 9223372036854775807u64;
+    let usize_max_u = cast!(u64)(~0usize);
+    if usize_max_u < max_pos { max_pos = usize_max_u; }
+    if off >= 0i64 {
+        let add_u = cast!(u64)(off);
+        if base_u > max_pos || add_u > max_pos - base_u {
+            return Err(Error.InvalidInput);
+        }
+        return Ok(cast!(usize)(base_u + add_u));
     }
-    if target < 0i64 { return Err(Error.InvalidInput); }
-    self.pos = cast!(usize)(target);
+    var sub_u: u64 = 0u64;
+    if off == -9223372036854775807i64 - 1i64 {
+        sub_u = 9223372036854775808u64;
+    } else {
+        sub_u = cast!(u64)(-off);
+    }
+    if sub_u > base_u { return Err(Error.InvalidInput); }
+    return Ok(cast!(usize)(base_u - sub_u));
+}
+
+// Moves `self.pos` according to `whence`, returning `Err(Error.InvalidInput)` if the target offset is negative or overflows.
+pub func seek(self: inout MemStream, whence: SeekFrom) -> Result!(u64, Error) {
+    var max_pos: u64 = 9223372036854775807u64;
+    let usize_max_u = cast!(u64)(~0usize);
+    if usize_max_u < max_pos { max_pos = usize_max_u; }
+    var target: usize = 0usize;
+    match whence {
+        SeekFrom.Start(off) => {
+            if off > max_pos { return Err(Error.InvalidInput); }
+            target = cast!(usize)(off);
+        }
+        SeekFrom.Current(off) => {
+            target = memSeekAdd(self.pos, off)?;
+        }
+        SeekFrom.End(off) => {
+            target = memSeekAdd(self.data.len(), off)?;
+        }
+    }
+    self.pos = target;
     return Ok(cast!(u64)(self.pos));
 }
 

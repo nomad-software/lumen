@@ -18,6 +18,9 @@ func isInvalidHuffman(e: Error) -> bool {
 func isInvalidDistance(e: Error) -> bool {
     return match e { InvalidDistance => true, _ => false };
 }
+func isCorruptStream(e: Error) -> bool {
+    return match e { CorruptStream => true, _ => false };
+}
 
 func makePseudoRandom(n: usize) -> List!(u8) {
     var out = List.withCap!(u8)(n);
@@ -144,4 +147,93 @@ func testCorruptionAndErrorPaths() {
     // bits 0..2: BFINAL=1, BTYPE=01 (1, 1, 0); bits 3..10: 1,1,0,0,0,1,1,0 -> byte0 = 0x1B, byte1 = 0x03
     let bad_sym: [3]u8 = [0x1Bu8, 0x03u8, 0x00u8];
     assert.isTrue(isInvalidHuffman(assert.isErr(decompress(bad_sym), "bad sym 286")), "bad sym 286");
+}
+
+@test
+func testKraftInequalityDynamicLimitsTrailingAndMaxOutput() {
+    // 1. Kraft's inequality: oversubscribed tree (three symbols of length 1 -> 3/2 > 1)
+    let oversub: [3]u8 = [1u8, 1u8, 1u8];
+    assert.isTrue(isInvalidHuffman(assert.isErr(huffBuild(oversub), "oversubscribed")), "oversubscribed");
+
+    // Incomplete tree (two symbols of length 2 -> 2/4 < 1)
+    let incomp: [2]u8 = [2u8, 2u8];
+    assert.isTrue(isInvalidHuffman(assert.isErr(huffBuild(incomp), "incomplete")), "incomplete");
+
+    // Empty tree rejected by strict huffBuild
+    let zero_lens: [4]u8 = [0u8; 4];
+    assert.isTrue(isInvalidHuffman(assert.isErr(huffBuild(zero_lens), "empty huff")), "empty huff");
+
+    // Complete tree passes (two symbols of length 1 -> 2/2 == 1)
+    let good_lens: [2]u8 = [1u8, 1u8];
+    let _ = assert.isOk(huffBuild(good_lens), "valid complete huff");
+
+    // 2. Dynamic Huffman block with hlit = 287 (> 286):
+    // BFINAL=1 (1b), BTYPE=2 (2b: 0,1), HLIT=30 (5b: 11110), HDIST=0 (5b), HCLEN=0 (4b)
+    var bw_hlit = BitWriter { out: List.new!(u8)(), bit_buf: 0u64, bit_cnt: 0u32 };
+    bwWrite(bw_hlit, 1u32, 1u32);
+    bwWrite(bw_hlit, 2u32, 2u32);
+    bwWrite(bw_hlit, 30u32, 5u32); // hlit = 287
+    bwWrite(bw_hlit, 0u32, 5u32);  // hdist = 1
+    bwWrite(bw_hlit, 0u32, 4u32);  // hclen = 4
+    bwFlush(bw_hlit);
+    assert.isTrue(isInvalidHuffman(assert.isErr(decompress(bw_hlit.out), "hlit > 286")), "hlit > 286");
+
+    // 3. Dynamic Huffman block with hdist = 31 (> 30):
+    var bw_hdist = BitWriter { out: List.new!(u8)(), bit_buf: 0u64, bit_cnt: 0u32 };
+    bwWrite(bw_hdist, 1u32, 1u32);
+    bwWrite(bw_hdist, 2u32, 2u32);
+    bwWrite(bw_hdist, 0u32, 5u32);  // hlit = 257
+    bwWrite(bw_hdist, 30u32, 5u32); // hdist = 31
+    bwWrite(bw_hdist, 0u32, 4u32);  // hclen = 4
+    bwFlush(bw_hdist);
+    assert.isTrue(isInvalidHuffman(assert.isErr(decompress(bw_hdist.out), "hdist > 30")), "hdist > 30");
+
+    // 4. Dynamic Huffman block where EOB symbol 256 has code length 0:
+    // cl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    // Give cl symbols 18 (idx 2) and 1 (idx 17) length 1 each -> complete 2-symbol cl_tree:
+    // symbol 1 -> code 0, symbol 18 -> code 1.
+    // Then encode litlen[0]=1, litlen[1]=1, followed by 256 zeros (using sym 18 twice: 138 + 118 = 256)
+    // so total = 258 (hlit=257, hdist=1) and all_lens[256] == 0!
+    var bw_noeob = BitWriter { out: List.new!(u8)(), bit_buf: 0u64, bit_cnt: 0u32 };
+    bwWrite(bw_noeob, 1u32, 1u32);   // BFINAL=1
+    bwWrite(bw_noeob, 2u32, 2u32);   // BTYPE=2
+    bwWrite(bw_noeob, 0u32, 5u32);   // hlit = 257
+    bwWrite(bw_noeob, 0u32, 5u32);   // hdist = 1
+    bwWrite(bw_noeob, 14u32, 4u32);  // hclen = 18 (covers cl_order[0..18], including idx 17 -> sym 1)
+    for idx in 0usize..18usize {
+        if idx == 2usize || idx == 17usize { bwWrite(bw_noeob, 1u32, 3u32); }
+        else { bwWrite(bw_noeob, 0u32, 3u32); }
+    }
+    // Emit two 1s (sym 1 -> bit 0) for litlen[0], litlen[1]
+    bwWrite(bw_noeob, 0u32, 1u32);
+    bwWrite(bw_noeob, 0u32, 1u32);
+    // Emit 138 zeros (sym 18 -> bit 1, extra 7 bits = 127)
+    bwWrite(bw_noeob, 1u32, 1u32);
+    bwWrite(bw_noeob, 127u32, 7u32);
+    // Emit 118 zeros (sym 18 -> bit 1, extra 7 bits = 107) -> total 2 + 138 + 118 = 258
+    bwWrite(bw_noeob, 1u32, 1u32);
+    bwWrite(bw_noeob, 107u32, 7u32);
+    bwFlush(bw_noeob);
+    assert.isTrue(isInvalidHuffman(assert.isErr(decompress(bw_noeob.out), "missing EOB")), "missing EOB");
+
+    // 5. Trailing garbage rejected by decompress (but accepted by decompressPrefix)
+    let clean = compress("hello".bytes());
+    var with_extra = List.withCap!(u8)(clean.len() + 2usize);
+    for i in 0usize..clean.len() { with_extra.push(clean[i]); }
+    with_extra.push(0xAAu8);
+    with_extra.push(0xBBu8);
+    assert.isTrue(isCorruptStream(assert.isErr(decompress(with_extra), "trailing garbage")), "trailing garbage");
+    let pref = assert.isOk(decompressPrefix(with_extra), "prefix ignores trailing");
+    assert.eqUsize(pref.consumed, clean.len(), "prefix consumed");
+
+    // 6. decompressMax / zip-bomb output cap enforcement
+    var rle = List.withCap!(u8)(2000usize);
+    for _ in 0usize..2000usize { rle.push(65u8); }
+    let c_rle = compress(rle);
+    assert.isTrue(isCorruptStream(assert.isErr(decompressMax(c_rle, 1999usize), "max cap match")), "max cap match");
+    assert.eqBytes(assert.isOk(decompressMax(c_rle, 2000usize), "exact cap match"), rle, "exact cap match");
+
+    let s_stored = compressStored("0123456789".bytes());
+    assert.isTrue(isCorruptStream(assert.isErr(decompressMax(s_stored, 9usize), "max cap stored")), "max cap stored");
+    assert.eqBytes(assert.isOk(decompressMax(s_stored, 10usize), "exact cap stored"), "0123456789".bytes(), "exact cap stored");
 }

@@ -17,19 +17,61 @@ pub struct MediaType {
     pub boundary: String,
 }
 
+func isTokenChar(b: u8) -> bool {
+    if ascii.isAlphaNum(b) { return true; }
+    // RFC 9110 tchar: ! # $ % & ' * + - . ^ _ ` | ~
+    return b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 ||
+           b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 ||
+           b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8;
+}
+
+func isValidTokenBytes(bs: in [u8]) -> bool {
+    if bs.len() == 0usize { return false; }
+    for i in 0usize..bs.len() {
+        if !isTokenChar(bs[i]) { return false; }
+    }
+    return true;
+}
+
+func hasCrlfBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 { return true; }
+    }
+    return false;
+}
+
+func appendParamValue(out: inout String, bs: in [u8]) {
+    if isValidTokenBytes(bs) {
+        for i in 0usize..bs.len() {
+            out.push(cast!(char)(bs[i]));
+        }
+        return;
+    }
+    out.push('"');
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if b == 13u8 || b == 10u8 { continue; }
+        if b == 34u8 || b == 92u8 {
+            out.push('\\');
+        }
+        out.push(cast!(char)(b));
+    }
+    out.push('"');
+}
+
 // Formats `self` as a Content-Type header value (`main/sub`, plus `; charset=...` and/or
-// `; boundary=...` when non-empty).
+// `; boundary=...` when non-empty), quoting parameter values containing special characters.
 pub func toString(self: in MediaType) -> String {
     var out = String.from(self.main_type);
     out.push('/');
     out.pushStr(self.sub_type);
     if self.charset.len() > 0usize {
         out.pushStr("; charset=");
-        out.pushStr(self.charset);
+        appendParamValue(out, self.charset.bytes());
     }
     if self.boundary.len() > 0usize {
         out.pushStr("; boundary=");
-        out.pushStr(self.boundary);
+        appendParamValue(out, self.boundary.bytes());
     }
     return out;
 }
@@ -68,12 +110,77 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
     return String.fromUtf8(bs[lo..hi]).orPanic("mime utf8");
 }
 
+func splitSemicolonQuoteAware(bs: in [u8]) -> Option!(List!(String)) {
+    var out = List.new!(String)();
+    var start: usize = 0usize;
+    var in_quotes = false;
+    var escaped = false;
+    for i in 0usize..bs.len() {
+        let b = bs[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == 92u8 {
+                escaped = true;
+            } else if b == 34u8 {
+                in_quotes = false;
+            }
+        } else {
+            if b == 34u8 {
+                in_quotes = true;
+            } else if b == 59u8 {
+                match String.fromUtf8(bs[start..i]) {
+                    Ok(s) => { out.push(s); }
+                    Err(_) => { return None; }
+                }
+                start = i + 1usize;
+            }
+        }
+    }
+    if in_quotes || escaped { return None; }
+    match String.fromUtf8(bs[start..bs.len()]) {
+        Ok(s) => { out.push(s); }
+        Err(_) => { return None; }
+    }
+    return Some(out);
+}
+
+func unquoteParamBytes(bs: in [u8]) -> Option!(String) {
+    if bs.len() >= 2usize && bs[0usize] == 34u8 && bs[bs.len() - 1usize] == 34u8 {
+        var out = List.withCap!(u8)(bs.len() - 2usize);
+        var i: usize = 1usize;
+        let end = bs.len() - 1usize;
+        while i < end {
+            if bs[i] == 92u8 && i + 1usize < end {
+                out.push(bs[i + 1usize]);
+                i += 2usize;
+            } else {
+                out.push(bs[i]);
+                i += 1usize;
+            }
+        }
+        match String.fromUtf8(out) {
+            Ok(s) => { return Some(s); }
+            Err(_) => { return None; }
+        }
+    }
+    match String.fromUtf8(bs) {
+        Ok(s) => { return Some(s); }
+        Err(_) => { return None; }
+    }
+}
+
 // Parses a `Content-Type` header such as `"text/html; charset=utf-8"` or
 // `"multipart/form-data; boundary=\"abc\""`.
-// Normalizes the type and subtype to ASCII lowercase and strips optional surrounding quotes
-// from `charset` and `boundary` parameters. Returns `None` if the `main/sub` type is missing or malformed.
+// Normalizes the type and subtype to ASCII lowercase, splits parameters quote-aware, rejects CRLF
+// and multiple slashes, and unquotes `charset` and `boundary` parameters.
 pub func MediaType.parse(header: in str) -> Option!(MediaType) {
-    let parts = strings.split(header, ";");
+    if hasCrlfBytes(header.bytes()) { return None; }
+    var parts = List.new!(String)();
+    match splitSemicolonQuoteAware(header.bytes()) {
+        Some(p) => { parts = p; }
+        None => { return None; }
+    }
     if parts.len() == 0usize { return None; }
     let main_part = strings.trim(parts[0usize]);
     var mtype = String.new();
@@ -82,22 +189,27 @@ pub func MediaType.parse(header: in str) -> Option!(MediaType) {
         mtype = strings.toAsciiLower(strings.trim(a));
         stype = strings.toAsciiLower(strings.trim(b));
     });
-    if !ok || mtype.len() == 0usize || stype.len() == 0usize { return None; }
+    if !ok || !isValidTokenBytes(mtype.bytes()) || !isValidTokenBytes(stype.bytes()) {
+        return None;
+    }
     var mt = MediaType { main_type: mtype, sub_type: stype, charset: String.new(), boundary: String.new() };
     for i in 1usize..parts.len() {
         let param = strings.trim(parts[i]);
+        if param.len() == 0usize { continue; }
         var k = String.new();
         var v = String.new();
         let has_eq = strings.splitOnce(param, "=", func(a: in str, b: in str) {
             k = strings.toAsciiLower(strings.trim(a));
             v = strings.trim(b);
         });
-        if !has_eq { continue; }
-        if v.len() >= 2usize && strings.startsWith(v, "\"") && strings.endsWith(v, "\"") {
-            v = sliceStr(v.bytes(), 1usize, v.len() - 1usize);
+        if !has_eq || !isValidTokenBytes(k.bytes()) { continue; }
+        var unq = String.new();
+        match unquoteParamBytes(v.bytes()) {
+            Some(s) => { unq = s; }
+            None => { return None; }
         }
-        if ascii.equalIgnoreCase(k, "charset") { mt.charset = v; }
-        else if ascii.equalIgnoreCase(k, "boundary") { mt.boundary = v; }
+        if ascii.equalIgnoreCase(k, "charset") { mt.charset = unq; }
+        else if ascii.equalIgnoreCase(k, "boundary") { mt.boundary = unq; }
     }
     return Some(mt);
 }

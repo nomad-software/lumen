@@ -64,9 +64,9 @@ func test_empty_writer_and_no_boundary_in_body() {
     let parts = assert.isOk(parseParts(body, "B_EMPTY"), "empty multipart");
     assert.eqUsize(parts.len(), 0usize, "0 parts");
 
-    // Body without any matching boundary returns empty list
-    let parts2 = assert.isOk(parseParts("just some text".bytes(), "OTHER"), "no boundary found");
-    assert.eqUsize(parts2.len(), 0usize, "0 parts when boundary absent");
+    // Body without any matching boundary returns Err (closing delimiter required)
+    let e_absent = assert.isErr(parseParts("just some text".bytes(), "OTHER"), "no boundary found must error");
+    assert.contains(e_absent, "missing closing", "missing closing boundary error");
 }
 
 @test
@@ -107,4 +107,37 @@ func test_parse_parts_errors() {
     pushStr(bad_utf8, "\r\n\r\nbody\r\n--B--\r\n");
     let e4 = assert.isErr(parseParts(bad_utf8, "B"), "invalid utf8 header");
     assert.contains(e4, "utf8", "utf8 error msg");
+
+    // Boundary with CRLF rejected
+    let e5 = assert.isErr(parseParts("--B--\r\n".bytes(), "B\r\nX"), "CRLF in boundary");
+    assert.contains(e5, "invalid boundary", "CRLF boundary error");
+
+    // Ending with non-closing boundary (missing trailing "--") rejected
+    let no_close = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nval\r\n--B\r\n";
+    let e6 = assert.isErr(parseParts(no_close.bytes(), "B"), "missing closing --");
+    assert.contains(e6, "unterminated", "missing closing -- error");
+}
+
+@test
+func test_exact_boundary_matching_param_lexer_and_writer_crlf_checks() {
+    // Longer boundary token "--B2" inside part body must NOT match boundary "B"
+    let raw = "--B\r\nContent-Disposition: form-data; filename=\"f; name=\\\"spoof\\\"\"; name=\"real\"\r\n\r\nline1\r\n--B2\r\nline2\r\n--B--\r\n";
+    let parts = assert.isOk(parseParts(raw.bytes(), "B"), "exact boundary and lexer");
+    assert.eqUsize(parts.len(), 1usize, "1 part");
+    parts.withRef(0usize, func(p: in Part) {
+        assert.eqStr(p.name, "real", "lexer ignores name= inside quoted filename");
+        assert.eqStr(p.filename, "f; name=\"spoof\"", "lexer unescapes quoted filename");
+        assert.eqStr(String.fromUtf8(p.body).orPanic("utf8"), "line1\r\n--B2\r\nline2", "--B2 stayed in body");
+    });
+
+    // Writer panics on CRLF injection in boundary, field name, filename, content_type
+    assert.panics(func() { let _ = Writer.new("bad\r\nboundary"); }, "Writer.new rejects CRLF boundary");
+    assert.panics(func() {
+        var w = Writer.new("GOOD");
+        w.writeField("bad\r\nname", "val");
+    }, "writeField rejects CRLF name");
+    assert.panics(func() {
+        var w = Writer.new("GOOD");
+        w.writeFile("ok", "bad\nfile.txt", "text/plain", "x".bytes());
+    }, "writeFile rejects LF filename");
 }

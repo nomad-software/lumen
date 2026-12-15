@@ -1,7 +1,7 @@
 // Predicate and comparator combinators, function composition, and explicit local memoization.
 // Combinator helpers are freestanding; `Memoizer` uses a heap-backed `List` cache.
 
-import std.cmp.{Eq, Ordering, reverse, then};
+import std.cmp.{Eq, Ordering, reverse};
 import std.mem.{Clone};
 
 // Returns `x` unchanged.
@@ -38,11 +38,17 @@ pub func byKey!(T, K)(a: in T, b: in T,
     return cmp_fn(ka, kb);
 }
 
-// Combines `primary` and `secondary` comparators lexicographically, returning `secondary(a, b)` when `primary(a, b)` is `Equal`.
+// Combines `primary` and `secondary` comparators lexicographically, short-circuiting so
+// `secondary(a, b)` is only evaluated when `primary(a, b)` returns `Ordering.Equal`.
 pub func thenBy!(T)(a: in T, b: in T,
                     primary: inout func(in T, in T) -> Ordering,
                     secondary: inout func(in T, in T) -> Ordering) -> Ordering {
-    return primary(a, b).then(secondary(a, b));
+    let ord = primary(a, b);
+    return match ord {
+        Ordering.Equal => secondary(a, b),
+        Ordering.Less => Ordering.Less,
+        Ordering.Greater => Ordering.Greater,
+    };
 }
 
 // Applies `f` to `x` and returns the result (`f(x)`).

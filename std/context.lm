@@ -138,7 +138,13 @@ pub func Context.withDeadline(deadline: Instant) -> (Context, CancelGuard) {
 // Creates a `Context` that automatically expires after `timeout` elapses, paired with a `CancelGuard` for early cancellation.
 pub func Context.withTimeout(timeout: Duration) -> (Context, CancelGuard) {
     let cur = time.Instant.now();
-    let dl = Instant { ticks_ns: cur.ticks_ns +% timeout.asNs() };
+    let max_u64 = 18446744073709551615u64;
+    let add = timeout.asNs();
+    var ticks = max_u64;
+    if add <= max_u64 - cur.ticks_ns {
+        ticks = cur.ticks_ns + add;
+    }
+    let dl = Instant { ticks_ns: ticks };
     return Context.withDeadline(dl);
 }
 

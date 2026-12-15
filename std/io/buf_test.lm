@@ -188,3 +188,101 @@ func testLineScannerLinesUntilWordsAndLimits() {
         _ => { assert.fail("expected InvalidInput on invalid UTF-8 in nextWord"); }
     }
 }
+
+struct FailOnSecondRead {
+    calls: usize,
+}
+
+func read(self: inout FailOnSecondRead, buf: inout [u8]) -> Result!(usize, Error) {
+    self.calls += 1usize;
+    if self.calls == 1usize {
+        if buf.len() >= 2usize {
+            buf[0usize] = 65u8; // 'A'
+            buf[1usize] = 66u8; // 'B'
+            return Ok(2usize);
+        }
+        return Ok(0usize);
+    }
+    return Err(Error.BrokenPipe);
+}
+
+impl io.Reader for FailOnSecondRead;
+
+struct PartialThenFailWriter {
+    out: List!(u8),
+    allow_bytes: usize,
+    zero_mode: bool,
+}
+
+func write(self: inout PartialThenFailWriter, data: in [u8]) -> Result!(usize, Error) {
+    if self.allow_bytes == 0usize {
+        if self.zero_mode { return Ok(0usize); }
+        return Err(Error.BrokenPipe);
+    }
+    var n = data.len();
+    if n > self.allow_bytes { n = self.allow_bytes; }
+    for i in 0usize..n { self.out.push(data[i]); }
+    self.allow_bytes -= n;
+    return Ok(n);
+}
+
+impl io.Writer for PartialThenFailWriter;
+
+@test
+func testBufReaderEmptyDstAndFillBufErrorNoStaleBytes() {
+    var br = BufReader.withCap!(FailOnSecondRead)(FailOnSecondRead { calls: 0usize }, 4usize);
+
+    // Empty dst returns Ok(0) immediately without calling fillBuf/inner.read
+    var empty: [0]u8 = [];
+    let z = assert.isOk(br.read(empty), "empty dst read");
+    assert.eqUsize(z, 0usize, "empty dst returns 0");
+    assert.eqUsize(br.inner.calls, 0usize, "empty dst did not invoke inner.read");
+
+    // Read first 2 bytes ('A', 'B')
+    var dst2: [2]u8 = [0u8; 2];
+    let n1 = assert.isOk(br.read(dst2), "read AB");
+    assert.eqUsize(n1, 2usize, "read 2 bytes");
+    assert.eqBytes(dst2, "AB".bytes(), "read AB bytes");
+
+    // Second refill fails with BrokenPipe; subsequent read must NOT replay stale 'A', 'B'!
+    match br.read(dst2) {
+        Err(Error.BrokenPipe) => {}
+        _ => { assert.fail("expected BrokenPipe on second fillBuf"); }
+    }
+    assert.eqUsize(br.buffered(), 0usize, "buffered == 0 after failed fillBuf");
+    match br.read(dst2) {
+        Err(Error.BrokenPipe) => {}
+        _ => { assert.fail("expected BrokenPipe again, not stale bytes"); }
+    }
+}
+
+@test
+func testBufWriterPartialFlushDrainAndWriteZero() {
+    // Partial write (3 bytes) followed by BrokenPipe must drain the 3 written bytes from buffer
+    let w1 = PartialThenFailWriter { out: List.new!(u8)(), allow_bytes: 3usize, zero_mode: false };
+    var bw = BufWriter.withCap!(PartialThenFailWriter)(w1, 16usize);
+    let _ = assert.isOk(bw.writeStr("abcdef"), "buffer abcdef");
+    match bw.flush() {
+        Err(Error.BrokenPipe) => {}
+        _ => { assert.fail("expected BrokenPipe after partial flush"); }
+    }
+    assert.eqBytes(bw.inner.out[0usize..bw.inner.out.len()], "abc".bytes(), "first 3 bytes written");
+    assert.eqUsize(bw.buffered(), 3usize, "only 3 unwritten bytes remain buffered");
+
+    // Allow remaining bytes and retry flush -> no duplicate "abc"!
+    bw.inner.allow_bytes = 10usize;
+    let _ = assert.isOk(bw.flush(), "retry flush succeeds");
+    assert.eqUsize(bw.buffered(), 0usize, "buffer drained after retry");
+    assert.eqBytes(bw.inner.out[0usize..bw.inner.out.len()], "abcdef".bytes(), "exact bytes without duplication");
+
+    // Write returning 0 bytes during flush returns Error.WriteZero and drains partial progress
+    let w2 = PartialThenFailWriter { out: List.new!(u8)(), allow_bytes: 2usize, zero_mode: true };
+    var bw2 = BufWriter.withCap!(PartialThenFailWriter)(w2, 16usize);
+    let _ = assert.isOk(bw2.writeStr("hello"), "buffer hello");
+    match bw2.flush() {
+        Err(Error.WriteZero) => {}
+        _ => { assert.fail("expected WriteZero when inner writer returns 0"); }
+    }
+    assert.eqBytes(bw2.inner.out[0usize..bw2.inner.out.len()], "he".bytes(), "first 2 bytes flushed");
+    assert.eqUsize(bw2.buffered(), 3usize, "remaining 3 bytes still buffered");
+}

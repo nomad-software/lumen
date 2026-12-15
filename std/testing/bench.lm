@@ -116,7 +116,7 @@ pub func format(self: in BenchResult) -> String {
         let t = fmt.sprintf(" throughput=%f MB/s", mb_s);
         out.pushStr(t);
     }
-    if self.allocs_per_op > 0.0 {
+    if self.allocs_per_op > 0.0 || self.alloc_bytes_per_op > 0.0 {
         let a = fmt.sprintf(" allocs=%f/op bytes=%f/op", self.allocs_per_op, self.alloc_bytes_per_op);
         out.pushStr(a);
     }
@@ -287,6 +287,12 @@ func quantile(sorted: in List!(u64), pct: usize) -> u64 {
     return sorted[idx];
 }
 
+func msToNsSat(ms: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615u64;
+    if ms > max_u64 / 1000000u64 { return max_u64; }
+    return ms * 1000000u64;
+}
+
 func computeResultFromRaw(name: in str, raw_dts: inout List!(u64), iters_per_sample: usize,
                           bytes_per_op: u64, allocs_per_op: f64, alloc_bytes_per_op: f64) -> BenchResult {
     let iters_u64 = cast!(u64)(iters_per_sample);
@@ -297,7 +303,11 @@ func computeResultFromRaw(name: in str, raw_dts: inout List!(u64), iters_per_sam
         let dt = raw_dts[i];
         total_dt += dt;
         if dt > max_dt { max_dt = dt; }
-        per_op.push(dt / iters_u64);
+        if iters_u64 > 0u64 {
+            per_op.push(dt / iters_u64);
+        } else {
+            per_op.push(0u64);
+        }
     }
     sortU64(per_op);
 
@@ -312,7 +322,9 @@ func computeResultFromRaw(name: in str, raw_dts: inout List!(u64), iters_per_sam
     if per_op.len() > 0usize {
         min_v = per_op[0usize];
         // Round max_v up so mean_ns <= max_ns always holds even for sub-nanosecond ops
-        max_v = (max_dt + iters_u64 - 1u64) / iters_u64;
+        if iters_u64 > 0u64 && max_dt > 0u64 {
+            max_v = (max_dt - 1u64) / iters_u64 + 1u64;
+        }
     }
 
     return BenchResult {
@@ -333,7 +345,7 @@ func computeResultFromRaw(name: in str, raw_dts: inout List!(u64), iters_per_sam
 
 func chooseAdaptivePlan(probe_iters: usize, probe_ns: u64, target_ms: u64,
                         desired_samples: usize, out_samples: inout usize, out_iters: inout usize) {
-    let target_ns = target_ms * 1000000u64;
+    let target_ns = msToNsSat(target_ms);
     var samples = desired_samples;
     if samples == 0usize { samples = 25usize; }
 
@@ -376,7 +388,7 @@ func calibrateRun(target_ms: u64, desired_samples: usize, f: inout func(),
     // One unmeasured warmup invocation
     f();
 
-    var probe_limit_ns = (target_ms * 1000000u64) / 10u64;
+    var probe_limit_ns = msToNsSat(target_ms) / 10u64;
     if probe_limit_ns < 1000000u64 { probe_limit_ns = 1000000u64; }
     if probe_limit_ns > 50000000u64 { probe_limit_ns = 50000000u64; }
 
@@ -406,7 +418,7 @@ func calibrateRunTracked(target_ms: u64, desired_samples: usize, f: inout func(i
     let g = Allocator.global();
     f(g);
 
-    var probe_limit_ns = (target_ms * 1000000u64) / 10u64;
+    var probe_limit_ns = msToNsSat(target_ms) / 10u64;
     if probe_limit_ns < 1000000u64 { probe_limit_ns = 1000000u64; }
     if probe_limit_ns > 50000000u64 { probe_limit_ns = 50000000u64; }
 
@@ -438,6 +450,7 @@ pub func run(self: in Runner, name: in str, f: inout func()) -> BenchResult {
     if self.target_ms > 0u64 {
         calibrateRun(self.target_ms, self.samples, f, num_samples, iters);
     } else {
+        if iters == 0usize { iters = 1usize; }
         for _ in 0usize..self.warmup_iters {
             f();
         }
@@ -460,6 +473,7 @@ pub func runTracked(self: in Runner, name: in str, f: inout func(in Allocator)) 
     if self.target_ms > 0u64 {
         calibrateRunTracked(self.target_ms, self.samples, f, num_samples, iters);
     } else {
+        if iters == 0usize { iters = 1usize; }
         let g = Allocator.global();
         for _ in 0usize..self.warmup_iters {
             f(g);

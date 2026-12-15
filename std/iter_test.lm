@@ -74,6 +74,48 @@ func testRangeAndRangeStep() {
 }
 
 @test
+func testRangeIterExtremeBoundsNoOverflow() {
+    let i64_max: i64 = 9223372036854775807i64;
+    let i64_min: i64 = -9223372036854775807i64 - 1i64;
+
+    // Near i64::MAX with step larger than gap
+    var r1 = rangeStep(i64_max - 2i64, i64_max, 5i64);
+    assert.eqUsize(r1.len(), 1usize, "near MAX step 5 len");
+    assert.eqI64(assert.isSome!(i64)(r1.next(), "near MAX next"), i64_max - 2i64, "near MAX val");
+    assert.isNone!(i64)(r1.next(), "near MAX exhausted");
+    assert.eqUsize(r1.len(), 0usize, "near MAX len 0");
+
+    // Near i64::MIN with negative step larger than gap
+    var r2 = rangeStep(i64_min + 2i64, i64_min, -5i64);
+    assert.eqUsize(r2.len(), 1usize, "near MIN step -5 len");
+    assert.eqI64(assert.isSome!(i64)(r2.next(), "near MIN next"), i64_min + 2i64, "near MIN val");
+    assert.isNone!(i64)(r2.next(), "near MIN exhausted");
+
+    // step == i64::MIN from i64::MAX down to i64::MIN
+    var r3 = rangeStep(i64_max, i64_min, i64_min);
+    assert.eqUsize(r3.len(), 2usize, "step i64::MIN len");
+    assert.eqI64(assert.isSome!(i64)(r3.next(), "step i64::MIN #1"), i64_max, "first is MAX");
+    assert.eqI64(assert.isSome!(i64)(r3.next(), "step i64::MIN #2"), -1i64, "second is -1");
+    assert.isNone!(i64)(r3.next(), "step i64::MIN done");
+
+    // Same from the back
+    var r3b = rangeStep(i64_max, i64_min, i64_min);
+    assert.eqI64(assert.isSome!(i64)(r3b.nextBack(), "step i64::MIN back #1"), -1i64, "back first is -1");
+    assert.eqI64(assert.isSome!(i64)(r3b.nextBack(), "step i64::MIN back #2"), i64_max, "back second is MAX");
+    assert.isNone!(i64)(r3b.nextBack(), "step i64::MIN back done");
+
+    // Full span [i64::MIN, i64::MAX) with large positive step
+    var r4 = rangeStep(i64_min, i64_max, i64_max);
+    assert.eqUsize(r4.len(), 3usize, "full span step MAX len");
+    assertListI64(collectList!(i64, RangeIter)(r4), [i64_min, -1i64, i64_max - 1i64], "full span step MAX items");
+
+    // Full span [i64::MIN, i64::MAX) step 1 front and back endpoints
+    var r5 = range(i64_min, i64_max);
+    assert.eqI64(assert.isSome!(i64)(r5.next(), "full front"), i64_min, "full front MIN");
+    assert.eqI64(assert.isSome!(i64)(r5.nextBack(), "full back"), i64_max - 1i64, "full back MAX-1");
+}
+
+@test
 func testRangeStepZeroPanics() {
     assert.panics(func() {
         let _ = rangeStep(0i64, 10i64, 0i64);

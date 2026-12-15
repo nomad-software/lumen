@@ -220,3 +220,17 @@ func test_guard_sent_to_spawned_task() {
     assert.isTrue(ctx.isCancelled(), "context cancelled by spawned task holding CancelGuard");
     assert.isTrue(isCancelledReason(ctx.reason()), "reason is Cancelled");
 }
+
+@test
+func test_with_timeout_saturates_on_huge_duration() {
+    let max_dur = time.Duration.ns(18446744073709551615u64);
+    let (ctx, guard_init) = Context.withTimeout(max_dur);
+    var guard = guard_init;
+    assert.isFalse(ctx.isCancelled(), "max u64 timeout must saturate and not immediately expire");
+    assert.isNone!(CancelReason)(ctx.reason(), "huge timeout has no cancel reason");
+    let rem = assert.isSome!(Duration)(ctx.remaining(), "huge timeout has remaining duration");
+    assert.isTrue(rem.asNs() > 0u64, "huge timeout remaining > 0");
+    guard.cancel();
+    assert.isTrue(ctx.isCancelled(), "explicit cancel still works on saturated timeout");
+    assert.isTrue(isCancelledReason(ctx.reason()), "explicit cancel reason is Cancelled");
+}

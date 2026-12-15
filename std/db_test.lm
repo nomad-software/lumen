@@ -521,3 +521,80 @@ func test_conn_pool_closed_conn_and_concurrent_use() {
     assert.eqI64(ok_ops.load(), 20i64, "all 20 concurrent pool operations succeeded");
     assert.isTrue(pool.idleCount() >= 1usize && pool.idleCount() <= 4usize, "idleCount within [1, 4]");
 }
+
+struct TrackingConn {
+    id: i64,
+    closed_tx: Option!(Sender!(i64)),
+    closed: bool,
+}
+
+unsafe impl Send for TrackingConn;
+
+func exec(self: inout TrackingConn, sql: in str, params: in [Value]) -> Result!(ExecResult, Error) {
+    let _ = sql.len();
+    let _ = params.len();
+    if self.closed { return Err(Error.Closed); }
+    return Ok(ExecResult { rows_affected: 0u64, last_insert_id: self.id });
+}
+
+func ping(self: inout TrackingConn) -> Result!(void, Error) {
+    if self.closed { return Err(Error.Closed); }
+    return Ok(());
+}
+
+func close(self: inout TrackingConn) {
+    if !self.closed {
+        self.closed = true;
+        match self.closed_tx {
+            Some(tx) => { let _ = tx.send(self.id); }
+            None => {}
+        }
+    }
+}
+
+impl Conn for TrackingConn;
+
+func trackingOpener(dsn: in str) -> Result!(TrackingConn, Error) {
+    let _ = dsn;
+    return Ok(TrackingConn {
+        id: 1i64,
+        closed_tx: None,
+        closed: false,
+    });
+}
+
+@test
+func test_conn_pool_closes_excess_and_enforces_total_capacity() {
+    let pool = ConnPool.new!(TrackingConn)("track://db", 2usize, trackingOpener);
+    let (tx, rx) = channel!(i64)();
+
+    // Acquire 2 connections (in_use = 2, idle = 0)
+    let c1 = assert.isOk!(TrackingConn, Error)(pool.acquire(), "acq c1");
+    let c2 = assert.isOk!(TrackingConn, Error)(pool.acquire(), "acq c2");
+
+    // Release c1 and c2 -> both cached (in_use = 0, idle = 2)
+    pool.release(c1);
+    pool.release(c2);
+    assert.eqUsize(pool.idleCount(), 2usize, "2 idle after releasing c1, c2");
+
+    // Releasing an excess connection when idle + in_use == max_open must call close() on it!
+    let extra = TrackingConn { id: 101i64, closed_tx: Some(tx.clone()), closed: false };
+    pool.release(extra);
+    assert.eqUsize(pool.idleCount(), 2usize, "idle still capped at 2");
+    let closed_id1 = assert.isSome!(i64)(rx.recv(), "excess connection 1 was closed");
+    assert.eqI64(closed_id1, 101i64, "closed id 101");
+
+    // Re-acquire 2 (in_use = 2, idle = 0), release 1 (in_use = 1, idle = 1), release 2nd (in_use = 0, idle = 2)
+    let a1 = assert.isOk!(TrackingConn, Error)(pool.acquire(), "re-acq a1");
+    let a2 = assert.isOk!(TrackingConn, Error)(pool.acquire(), "re-acq a2");
+    pool.release(a1);
+    assert.eqUsize(pool.idleCount(), 1usize, "1 idle while a2 in use");
+    pool.release(a2);
+    assert.eqUsize(pool.idleCount(), 2usize, "2 idle after a2 released");
+
+    // Release another excess connection -> must also call close()
+    let extra2 = TrackingConn { id: 202i64, closed_tx: Some(tx.clone()), closed: false };
+    pool.release(extra2);
+    let closed_id2 = assert.isSome!(i64)(rx.recv(), "excess connection 2 was closed");
+    assert.eqI64(closed_id2, 202i64, "closed id 202");
+}

@@ -12,6 +12,18 @@ pub enum Error {
     BufferTooSmall,
     // GCM authentication tag verification failed or input was shorter than 16 bytes.
     AuthFailed,
+    // Plaintext or AAD length exceeded NIST SP 800-38D limits or would overflow buffer size.
+    InputTooLarge,
+}
+
+// NIST SP 800-38D §5.2.1.1:
+// - plaintext <= 2^39 - 256 bits = (2^32 - 2) * 16 bytes = 68719476704 bytes.
+// - AAD <= 2^64 - 1 bits => at most 2^61 - 1 whole bytes.
+const MAX_PLAINTEXT_LEN: u64 = 68719476704u64;
+const MAX_AAD_LEN: u64 = 0x1FFFFFFFFFFFFFFFu64;
+
+func validateLengths(pt_len: u64, aad_len: u64) -> bool {
+    return pt_len <= MAX_PLAINTEXT_LEN && aad_len <= MAX_AAD_LEN;
 }
 
 func sbox(x: u8) -> u8 {
@@ -162,10 +174,11 @@ func gctr(ak: in AesKey, icb: [16]u8, src: in [u8], dst: inout [u8]) {
     var cb = icb;
     var pos: usize = 0usize;
     while pos < src.len() {
-        let ks = aesEncryptBlock(ak, cb);
+        var ks = aesEncryptBlock(ak, cb);
         var n = src.len() - pos;
         if n > 16usize { n = 16usize; }
         for i in 0usize..n { dst[pos + i] = src[pos + i] ^ ks[i]; }
+        consttime.zeroize(ks);
         pos += n;
         // Increment 32-bit big-endian counter in bytes 12..16
         var c = (cast!(u32)(cb[12usize]) << 24u32) | (cast!(u32)(cb[13usize]) << 16u32) |
@@ -176,11 +189,12 @@ func gctr(ak: in AesKey, icb: [16]u8, src: in [u8], dst: inout [u8]) {
         cb[14usize] = cast!(u8)((c >> 8u32) & 0xFFu32);
         cb[15usize] = cast!(u8)(c & 0xFFu32);
     }
+    consttime.zeroize(cb);
 }
 
 func gcmTag(ak: in AesKey, j0: [16]u8, aad: in [u8], ct: in [u8]) -> [16]u8 {
     let zeros: [16]u8 = [0u8; 16];
-    let h = aesEncryptBlock(ak, zeros);
+    var h = aesEncryptBlock(ak, zeros);
     var s: [16]u8 = [0u8; 16];
     ghashUpdate(h, s, aad);
     ghashUpdate(h, s, ct);
@@ -197,9 +211,12 @@ func gcmTag(ak: in AesKey, j0: [16]u8, aad: in [u8], ct: in [u8]) -> [16]u8 {
         cast!(u8)((cbits >> 8u64) & 0xFFu64),  cast!(u8)(cbits & 0xFFu64),
     ];
     ghashUpdate(h, s, len_blk);
-    let mask = aesEncryptBlock(ak, j0);
+    var mask = aesEncryptBlock(ak, j0);
     var tag: [16]u8 = [0u8; 16];
     for i in 0usize..16usize { tag[i] = s[i] ^ mask[i]; }
+    consttime.zeroize(h);
+    consttime.zeroize(s);
+    consttime.zeroize(mask);
     return tag;
 }
 
@@ -211,19 +228,27 @@ func makeJ0(nonce: in [u8]) -> [16]u8 {
 }
 
 // Encrypts `plaintext` and authenticates `aad` with AES-128-GCM (16-byte key) or AES-256-GCM (32-byte key), writing ciphertext and 16-byte tag into `dst`.
-// Requires a 12-byte `nonce` and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
+// Requires a 12-byte `nonce`, NIST SP 800-38D length bounds, and `dst.len() >= plaintext.len() + 16`; returns total bytes written.
 pub func sealInto(key: in [u8], nonce: in [u8], aad: in [u8], plaintext: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
     if key.len() != 16usize && key.len() != 32usize { return Err(Error.InvalidKeyLen); }
     if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
+    if !validateLengths(cast!(u64)(plaintext.len()), cast!(u64)(aad.len())) {
+        return Err(Error.InputTooLarge);
+    }
+    if (0usize -% 1usize) - plaintext.len() < 16usize { return Err(Error.InputTooLarge); }
     let need = plaintext.len() + 16usize;
     if dst.len() < need { return Err(Error.BufferTooSmall); }
-    let ak = aesExpandKey(key);
-    let j0 = makeJ0(nonce);
+    var ak = aesExpandKey(key);
+    var j0 = makeJ0(nonce);
     var icb = j0;
     icb[15usize] = 2u8;
     gctr(ak, icb, plaintext, dst[0usize..plaintext.len()]);
-    let tag = gcmTag(ak, j0, aad, dst[0usize..plaintext.len()]);
+    var tag = gcmTag(ak, j0, aad, dst[0usize..plaintext.len()]);
     for i in 0usize..16usize { dst[plaintext.len() + i] = tag[i]; }
+    consttime.zeroize(tag);
+    consttime.zeroize(icb);
+    consttime.zeroize(j0);
+    consttime.zeroize(ak.rk);
     return Ok(need);
 }
 
@@ -234,15 +259,25 @@ pub func openInto(key: in [u8], nonce: in [u8], aad: in [u8], ciphertext_and_tag
     if nonce.len() != 12usize { return Err(Error.InvalidNonceLen); }
     if ciphertext_and_tag.len() < 16usize { return Err(Error.AuthFailed); }
     let pt_len = ciphertext_and_tag.len() - 16usize;
+    if !validateLengths(cast!(u64)(pt_len), cast!(u64)(aad.len())) {
+        return Err(Error.InputTooLarge);
+    }
     if dst.len() < pt_len { return Err(Error.BufferTooSmall); }
-    let ak = aesExpandKey(key);
-    let j0 = makeJ0(nonce);
-    let expect = gcmTag(ak, j0, aad, ciphertext_and_tag[0usize..pt_len]);
-    if !consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]) {
+    var ak = aesExpandKey(key);
+    var j0 = makeJ0(nonce);
+    var expect = gcmTag(ak, j0, aad, ciphertext_and_tag[0usize..pt_len]);
+    let eq = consttime.equal(expect, ciphertext_and_tag[pt_len..ciphertext_and_tag.len()]);
+    consttime.zeroize(expect);
+    if !eq {
+        consttime.zeroize(j0);
+        consttime.zeroize(ak.rk);
         return Err(Error.AuthFailed);
     }
     var icb = j0;
     icb[15usize] = 2u8;
     gctr(ak, icb, ciphertext_and_tag[0usize..pt_len], dst[0usize..pt_len]);
+    consttime.zeroize(icb);
+    consttime.zeroize(j0);
+    consttime.zeroize(ak.rk);
     return Ok(pt_len);
 }

@@ -242,3 +242,37 @@ func test_map_reduce_pipeline_consistency() {
     assert.eqI64(par_total, seq_total, "map + reduce matches sequential sum of squares");
     assert.eqI64(par_total, 338350i64, "sum of squares 1..=100 == 338350");
 }
+
+struct HighRangeTracker {
+    base: usize,
+    counts: Mutex!(List!(u8)),
+}
+
+func recordHighVisit(tr: in HighRangeTracker, idx: usize) {
+    let rel = idx - tr.base;
+    tr.counts.lock(func(xs: inout List!(u8)) {
+        xs[rel] = xs[rel] + 1u8;
+    });
+}
+
+@test
+func test_for_range_overflow_safe_near_usize_max() {
+    let max_u: usize = ~0usize;
+    let base = max_u - 10usize;
+    var xs = List.withCap!(u8)(10usize);
+    for _ in 0usize..10usize {
+        xs.push(0u8);
+    }
+    let tr = HighRangeTracker {
+        base: base,
+        counts: Mutex.new!(List!(u8))(xs),
+    };
+    forRangeCtx!(HighRangeTracker)(base, max_u, tr, recordHighVisit);
+    var bad: usize = 0usize;
+    tr.counts.lock(func(c: inout List!(u8)) {
+        for i in 0usize..10usize {
+            if c[i] != 1u8 { bad += 1usize; }
+        }
+    });
+    assert.eqUsize(bad, 0usize, "every index near usize::MAX visited exactly once without overflow");
+}

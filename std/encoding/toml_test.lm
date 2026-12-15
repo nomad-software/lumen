@@ -120,4 +120,69 @@ func testMalformedSyntaxErrors() {
     // Empty / comment-only doc is valid
     let empty = assert.isOk(parseDoc("  \n# only comments\n\n"), "empty doc");
     assert.eqUsize(empty.keysWithPrefix("").len(), 0usize, "0 keys");
+
+    // Empty / malformed table headers
+    let _ = assert.isErr(parseDoc("[]\na = 1"), "empty header []");
+    let _ = assert.isErr(parseDoc("[   ]\na = 1"), "blank header");
+    let _ = assert.isErr(parseDoc("[[]]\na = 1"), "empty array table [[]]");
+    let _ = assert.isErr(parseDoc("[.bad]\na = 1"), "leading dot header");
+    let _ = assert.isErr(parseDoc("[bad.]\na = 1"), "trailing dot header");
+
+    // Unquoted / empty / malformed array items
+    let _ = assert.isErr(parseDoc("a = [unquoted]"), "unquoted array item");
+    let _ = assert.isErr(parseDoc("a = [\"ok\", bare]"), "mixed unquoted item");
+    let _ = assert.isErr(parseDoc("a = [,]"), "leading comma empty item");
+    let _ = assert.isErr(parseDoc("a = [\"a\", , \"b\"]"), "double comma empty item");
+    let _ = assert.isErr(parseDoc("a = [\"a\" \"b\"]"), "missing comma");
+    let _ = assert.isErr(parseDoc("a = [\"a\"] trailing"), "trailing after array");
+    let _ = assert.isErr(parseDoc("s = 'unterminated"), "unterminated literal str");
+    let _ = assert.isErr(parseDoc("s = \"\\uD800\""), "surrogate \\u escape rejected");
+}
+
+@test
+func testQuoteAwareMultilineArraysEscapesLiteralsAndSpecialKeys() {
+    var src = String.new();
+    src.pushStr("esc = \"\\b\\f\\n\\r\\t\\\"\\\\\\u0041\\u00e9\\U0001F600\"\n");
+    src.pushStr("lit = 'C:\\Users\\lumen # keep hash' # strip comment\n");
+    src.pushStr("inline_arr = [\"a, b\", \"c]d[e\", 'f, g\\h']\n");
+    src.pushStr("multi_arr = [\n");
+    src.pushStr("  \"first, item\", # comment 1\n");
+    src.pushStr("  \"has ] bracket\",\n");
+    src.pushStr("  'literal \\path',\n");
+    src.pushStr("]\n");
+
+    let doc = assert.isOk(parseDoc(src), "parse advanced toml");
+    let esc_v = assert.isSome(doc.getStr("esc"), "esc");
+    assert.contains(esc_v, "\n\r\t\"\\Aé😀", "toml escapes decoded");
+    assert.eqStr(assert.isSome(doc.getStr("lit"), "lit"), "C:\\Users\\lumen # keep hash", "literal string");
+
+    let in_arr = assert.isSome(doc.getArray("inline_arr"), "inline_arr");
+    assert.eqUsize(in_arr.len(), 3usize, "inline_arr len");
+    assert.eqStr(in_arr[0usize], "a, b", "in_arr 0");
+    assert.eqStr(in_arr[1usize], "c]d[e", "in_arr 1");
+    assert.eqStr(in_arr[2usize], "f, g\\h", "in_arr 2");
+
+    let m_arr = assert.isSome(doc.getArray("multi_arr"), "multi_arr");
+    assert.eqUsize(m_arr.len(), 3usize, "multi_arr len");
+    assert.eqStr(m_arr[0usize], "first, item", "m_arr 0");
+    assert.eqStr(m_arr[1usize], "has ] bracket", "m_arr 1");
+    assert.eqStr(m_arr[2usize], "literal \\path", "m_arr 2");
+
+    // Keys with special characters are quoted in stringify and round-trip cleanly
+    let ctrl_bytes: [10]u8 = [120u8, 1u8, 121u8, 9u8, 122u8, 8u8, 12u8, 13u8, 10u8, 34u8];
+    let ctrl_str = String.fromUtf8(ctrl_bytes).orPanic("ctrl utf8");
+    var d = Doc.new();
+    d.setStr("host name", "localhost");
+    d.setInt("section.a=b", 42i64);
+    d.setStr("ctrl", ctrl_str);
+    let ser = stringify(d);
+    assert.contains(ser, "\"host name\" = ", "space key quoted");
+    assert.contains(ser, "section.\"a=b\" = 42", "equals key segment quoted");
+    assert.contains(ser, "\\b\\f\\r\\n\\\"", "toml escapes serialized");
+    assert.contains(ser, "\\u0001", "control char serialized as \\u0001");
+
+    let rt = assert.isOk(parseDoc(ser), "reparse special keys");
+    assert.eqStr(assert.isSome(rt.getStr("host name"), "rt space key"), "localhost", "rt space key val");
+    assert.eqI64(assert.isSome(rt.getInt("section.a=b"), "rt eq key"), 42i64, "rt eq key val");
+    assert.eqStr(assert.isSome(rt.getStr("ctrl"), "rt ctrl"), ctrl_str, "rt ctrl val");
 }

@@ -98,4 +98,26 @@ func test_parse_content_type_invalid() {
     assert.isNone(MediaType.parse("text/"), "empty sub type");
     assert.isNone(MediaType.parse("/"), "slash only");
     assert.isNone(MediaType.parse("; charset=utf-8"), "missing media type");
+    assert.isNone(MediaType.parse("text/html/extra"), "multiple slashes rejected");
+    assert.isNone(MediaType.parse("text/html\r\nX-Inject: 1"), "CRLF rejected");
+    assert.isNone(MediaType.parse("text/html; charset=utf-8\nEvil: 1"), "LF rejected");
+    assert.isNone(MediaType.parse("text/html; boundary=\"unclosed"), "unclosed quote rejected");
+}
+
+@test
+func test_quote_aware_semicolon_and_quoting_in_to_string() {
+    // Semicolon and escaped quote inside quoted parameter value must not split the parameter
+    let mt = assert.isSome(
+        MediaType.parse("multipart/form-data; boundary=\"a;b=c\\\"d\"; charset=\"utf-8\""),
+        "quote-aware semicolon splitting"
+    );
+    assert.eqStr(mt.boundary, "a;b=c\"d", "boundary preserved with semicolon and escaped quote");
+    assert.eqStr(mt.charset, "utf-8", "charset parsed after quoted boundary");
+
+    // toString quotes special characters and round-trips cleanly
+    let formatted = mt.toString();
+    assert.eqStr(formatted, "multipart/form-data; charset=utf-8; boundary=\"a;b=c\\\"d\"", "toString quotes special chars");
+    let rt = assert.isSome(MediaType.parse(formatted), "round-trip parse of quoted toString");
+    assert.eqStr(rt.boundary, "a;b=c\"d", "round-trip boundary");
+    assert.eqStr(rt.charset, "utf-8", "round-trip charset");
 }

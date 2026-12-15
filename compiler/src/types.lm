@@ -62,6 +62,9 @@ pub const BTY_SEND_ERROR: i32 = 19;
 pub const BTY_TRY_SEND_ERROR: i32 = 20;
 pub const BTY_TRY_RECV_ERROR: i32 = 21;
 pub const BTY_UTF8_ERROR: i32 = 22;
+pub const BTY_FMT_STR_WRITER: i32 = 23;
+pub const BTY_FMT_BUF_WRITER: i32 = 24;
+pub const BTY_FMT_FILE_WRITER: i32 = 25;
 
 // SymbolKind
 pub const SYM_VAR: i32 = 0;
@@ -848,7 +851,7 @@ pub func matchPatternType(tc: in TypeCtx, pat: TypeId, concrete: TypeId,
     return typeEq(tc, pat, concrete);
 }
 
-func checkUnsafeSendImpls(tc: inout TypeCtx, tid: TypeId, sym_id: SymId, depth: i32) -> bool {
+func checkUnsafeSendImpls(tc: inout TypeCtx, tid: TypeId, sym_id: SymId, visited: inout List!(TypeId), depth: i32) -> bool {
     let n = tc.unsafe_send_impls.len();
     for i in 0usize..n {
         let u = tc.unsafe_send_impls[i];
@@ -865,10 +868,14 @@ func checkUnsafeSendImpls(tc: inout TypeCtx, tid: TypeId, sym_id: SymId, depth: 
             for b in 0..tpi.items.count {
                 let bt = tc.types[cast!(usize)(tc.ints[cast!(usize)(tpi.items.start + b)])];
                 if bt.kind == TY_IFACE && bt.sym >= 0 && tc.syms[cast!(usize)(bt.sym)].builtin_id == BTY_SEND_IFACE {
-                    if !typeIsSendRec(tc, arg_ty, depth + 1) {
+                    if !typeIsSendRec(tc, arg_ty, visited, depth + 1) {
                         ok = false;
                         break;
                     }
+                } else if bt.kind == TY_IFACE {
+                    // Non-Send bounds on unsafe impl Send cannot be verified here without sema conformances
+                    ok = false;
+                    break;
                 }
             }
             if !ok { break; }
@@ -878,7 +885,7 @@ func checkUnsafeSendImpls(tc: inout TypeCtx, tid: TypeId, sym_id: SymId, depth: 
     return false;
 }
 
-func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
+func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, visited: inout List!(TypeId), depth: i32) -> bool {
     if tid < 0 || depth > 64 { return false; }
     let t = tc.types[cast!(usize)(tid)];
     if t.kind == TY_ERROR || t.kind == TY_VOID || t.kind == TY_NEVER ||
@@ -890,12 +897,12 @@ func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
     if t.kind == TY_PTR { return false; }
     if t.kind == TY_FUNC { return !t.is_closure; }
     if t.kind == TY_SLICE || t.kind == TY_ARRAY {
-        return typeIsSendRec(tc, t.elem, depth + 1);
+        return typeIsSendRec(tc, t.elem, visited, depth + 1);
     }
     if t.kind == TY_TUPLE {
         for i in 0..t.items.count {
             let e = tc.ints[cast!(usize)(t.items.start + i)];
-            if !typeIsSendRec(tc, e, depth + 1) { return false; }
+            if !typeIsSendRec(tc, e, visited, depth + 1) { return false; }
         }
         return true;
     }
@@ -912,41 +919,66 @@ func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
     }
     if t.kind == TY_STRUCT {
         if t.sym < 0 { return false; }
-        if checkUnsafeSendImpls(tc, tid, t.sym, depth) { return true; }
+        for vi in 0usize..visited.len() {
+            if visited[vi] == tid { return true; }
+        }
+        visited.push(tid);
+        if checkUnsafeSendImpls(tc, tid, t.sym, visited, depth) {
+            let _ = visited.pop();
+            return true;
+        }
         let sym = tc.syms[cast!(usize)(t.sym)];
         if sym.is_builtin {
             let bid = sym.builtin_id;
-            if bid == BTY_STRING || bid == BTY_ALLOCATOR || bid == BTY_ARENA { return true; }
-            if bid == BTY_RC { return false; }
-            if bid == BTY_ATOMIC || bid == BTY_ALLOC || bid == BTY_LIST || bid == BTY_MUTEX ||
-               bid == BTY_SENDER || bid == BTY_RECEIVER ||
-               bid == BTY_ALLOC_ERROR || bid == BTY_SEND_ERROR {
+            var res = false;
+            if bid == BTY_STRING || bid == BTY_ALLOCATOR || bid == BTY_ARENA {
+                res = true;
+            } else if bid == BTY_RC {
+                res = false;
+            } else if bid == BTY_ATOMIC || bid == BTY_ALLOC || bid == BTY_LIST || bid == BTY_MUTEX ||
+                      bid == BTY_SENDER || bid == BTY_RECEIVER ||
+                      bid == BTY_ALLOC_ERROR || bid == BTY_SEND_ERROR {
                 if t.items.count == 1 {
                     let ta0 = tc.ints[cast!(usize)(t.items.start)];
-                    return typeIsSendRec(tc, ta0, depth + 1);
+                    res = typeIsSendRec(tc, ta0, visited, depth + 1);
                 }
-                return false;
             }
-            return false;
+            let _ = visited.pop();
+            return res;
         }
         for i in 0..sym.fields.count {
             var ft = tc.fields[cast!(usize)(sym.fields.start + i)].ty;
             if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
                 ft = typeSubstRange(tc, ft, sym.type_params, t.items);
             }
-            if !typeIsSendRec(tc, ft, depth + 1) { return false; }
+            if !typeIsSendRec(tc, ft, visited, depth + 1) {
+                let _ = visited.pop();
+                return false;
+            }
         }
+        let _ = visited.pop();
         return true;
     }
     if t.kind == TY_ENUM {
         if t.sym < 0 { return false; }
-        if checkUnsafeSendImpls(tc, tid, t.sym, depth) { return true; }
+        for vi in 0usize..visited.len() {
+            if visited[vi] == tid { return true; }
+        }
+        visited.push(tid);
+        if checkUnsafeSendImpls(tc, tid, t.sym, visited, depth) {
+            let _ = visited.pop();
+            return true;
+        }
         let sym = tc.syms[cast!(usize)(t.sym)];
         if sym.is_builtin {
             for i in 0..t.items.count {
                 let ta = tc.ints[cast!(usize)(t.items.start + i)];
-                if !typeIsSendRec(tc, ta, depth + 1) { return false; }
+                if !typeIsSendRec(tc, ta, visited, depth + 1) {
+                    let _ = visited.pop();
+                    return false;
+                }
             }
+            let _ = visited.pop();
             return true;
         }
         for i in 0..sym.variants.count {
@@ -956,19 +988,25 @@ func typeIsSendRec(tc: inout TypeCtx, tid: TypeId, depth: i32) -> bool {
                 if sym.type_params.count > 0 && t.items.count == sym.type_params.count {
                     pt = typeSubstRange(tc, pt, sym.type_params, t.items);
                 }
-                if !typeIsSendRec(tc, pt, depth + 1) { return false; }
+                if !typeIsSendRec(tc, pt, visited, depth + 1) {
+                    let _ = visited.pop();
+                    return false;
+                }
             }
         }
+        let _ = visited.pop();
         return true;
     }
     return false;
 }
 
 pub func typeIsSend(tc: inout TypeCtx, tid: TypeId) -> bool {
-    return typeIsSendRec(tc, tid, 0);
+    var visited = List.new!(TypeId)();
+    return typeIsSendRec(tc, tid, visited, 0);
 }
 
 pub func typeHasDrop(tc: inout TypeCtx, tid: TypeId) -> bool {
+    if typeIsSecondClass(tc, tid) { return false; }
     return !typeIsCopy(tc, tid);
 }
 
@@ -1011,7 +1049,7 @@ func typeIsCAbiSafeParamRec(tc: in TypeCtx, tid: TypeId, depth: i32) -> bool {
     if t.kind == TY_STRUCT {
         if t.sym < 0 { return false; }
         let sym = tc.syms[cast!(usize)(t.sym)];
-        if sym.is_builtin || !sym.layout_c || sym.type_params.count > 0 { return false; }
+        if sym.is_builtin || !sym.layout_c || sym.type_params.count > 0 || sym.drop_fn >= 0 { return false; }
         for i in 0..sym.fields.count {
             if !typeIsCAbiSafeParamRec(tc, tc.fields[cast!(usize)(sym.fields.start + i)].ty, depth + 1) {
                 return false;
@@ -1184,7 +1222,8 @@ pub func mangleIdentId(pool: in StrPool, sid: StrId, out: inout String) {
 pub func typeMangle(tc: in TypeCtx, ast: in AstStore, pool: in StrPool, tid: TypeId, out: inout String) {
     if tid < 0 { out.pushStr("null"); return; }
     let t = tc.types[cast!(usize)(tid)];
-    if t.kind == TY_VOID || t.kind == TY_NEVER { out.pushStr("void"); return; }
+    if t.kind == TY_VOID { out.pushStr("void"); return; }
+    if t.kind == TY_NEVER { out.pushStr("never"); return; }
     if t.kind == TY_BOOL { out.pushStr("bool"); return; }
     if t.kind == TY_CHAR { out.pushStr("char"); return; }
     if t.kind == TY_I8 { out.pushStr("i8"); return; }

@@ -183,4 +183,62 @@ func testInvalidSyntaxErrors() {
     for _ in 0usize..270usize { deep.push('['); }
     for _ in 0usize..270usize { deep.push(']'); }
     let _ = assert.isErr(parse(deep), "max depth exceeded");
+
+    // Non-finite numbers rejected by parseNumber (overflow to Inf / -Inf)
+    let _ = assert.isErr(parse("1e400"), "overflow +Inf rejected");
+    let _ = assert.isErr(parse("-1e400"), "overflow -Inf rejected");
+    let _ = assert.isErr(parse("NaN"), "NaN rejected");
+    let _ = assert.isErr(parse("Infinity"), "Infinity rejected");
+}
+
+@test
+func testNonFiniteStringifyKindChecksAndDepthCap() {
+    // 1. Non-finite floats in DOM: tryStringify returns Err, stringify emits valid JSON "null"
+    var zero: f64 = 0.0;
+    var one: f64 = 1.0;
+    let pos_inf = one / zero;
+    let neg_inf = -one / zero;
+    let nan_val = zero / zero;
+
+    var d_inf = JsonDoc.new();
+    let fi = d_inf.addFloat(pos_inf);
+    d_inf.setRoot(fi);
+    let _ = assert.isErr(tryStringify(d_inf), "tryStringify +Inf");
+    assert.eqStr(stringify(d_inf), "null", "stringify +Inf -> null");
+
+    var d_ninf = JsonDoc.new();
+    let fni = d_ninf.addFloat(neg_inf);
+    d_ninf.setRoot(fni);
+    let _ = assert.isErr(tryStringify(d_ninf), "tryStringify -Inf");
+    assert.eqStr(stringify(d_ninf), "null", "stringify -Inf -> null");
+
+    var d_nan = JsonDoc.new();
+    let fnan = d_nan.addFloat(nan_val);
+    d_nan.setRoot(fnan);
+    let _ = assert.isErr(tryStringify(d_nan), "tryStringify NaN");
+    assert.eqStr(stringify(d_nan), "null", "stringify NaN -> null");
+
+    // 2. Kind verification in arrayPush and objectSet prevents invariant corruption
+    var d_kind = JsonDoc.new();
+    let obj = d_kind.addObject();
+    let arr = d_kind.addArray();
+    let v = d_kind.addInt(7i64);
+    d_kind.arrayPush(obj, v);          // must be ignored (obj is KIND_OBJECT, not KIND_ARRAY)
+    d_kind.arrayPush(9999usize, v);    // out-of-bounds ignored
+    d_kind.objectSet(arr, "k", v);     // must be ignored (arr is KIND_ARRAY, not KIND_OBJECT)
+    d_kind.objectSet(9999usize, "k", v); // out-of-bounds ignored
+    d_kind.setRoot(obj);
+    assert.eqStr(stringify(d_kind), "{}", "object unaffected by arrayPush");
+    d_kind.setRoot(arr);
+    assert.eqUsize(d_kind.arrayLen(arr), 0usize, "array unaffected by objectSet");
+    assert.eqStr(stringify(d_kind), "[]", "array still empty");
+
+    // 3. Recursion depth cap in stringifyNode handles cycles and >256 nesting safely
+    var d_cyc = JsonDoc.new();
+    let cyc_arr = d_cyc.addArray();
+    d_cyc.arrayPush(cyc_arr, cyc_arr); // self-referential cycle!
+    d_cyc.setRoot(cyc_arr);
+    let _ = assert.isErr(tryStringify(d_cyc), "tryStringify detects cycle/depth");
+    let safe_cyc = stringify(d_cyc);
+    assert.isTrue(safe_cyc.len() > 0usize, "stringify terminates safely on cycle");
 }

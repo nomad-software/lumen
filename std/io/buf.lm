@@ -35,13 +35,16 @@ func fillBuf!(R: Reader)(self: inout BufReader!(R)) -> Result!(usize, Error) {
         return Ok(self.filled - self.pos);
     }
     self.pos = 0usize;
+    self.filled = 0usize;
     let n = self.inner.read(self.buf)?;
     self.filled = n;
     return Ok(n);
 }
 
 // Reads up to `dst.len()` bytes from the buffer, refilling from the inner reader if empty.
+// Returns `Ok(0)` immediately when `dst` is empty without invoking the underlying reader.
 pub func read!(R: Reader)(self: inout BufReader!(R), dst: inout [u8]) -> Result!(usize, Error) {
+    if dst.len() == 0usize { return Ok(0usize); }
     let avail = fillBuf!(R)(self)?;
     if avail == 0usize { return Ok(0usize); }
     var n = dst.len();
@@ -112,8 +115,10 @@ pub func readLine!(R: Reader)(self: inout BufReader!(R)) -> Result!(Option!(Stri
         None => { return Ok(None); }
         Some(raw) => {
             var end = raw.len();
-            if end > 0usize && raw[end - 1usize] == 10u8 { end -= 1usize; }
-            if end > 0usize && raw[end - 1usize] == 13u8 { end -= 1usize; }
+            if end > 0usize && raw[end - 1usize] == 10u8 {
+                end -= 1usize;
+                if end > 0usize && raw[end - 1usize] == 13u8 { end -= 1usize; }
+            }
             match String.fromUtf8(raw[0usize..end]) {
                 Ok(s) => { return Ok(Some(s)); }
                 Err(_) => { return Err(Error.InvalidInput); }
@@ -156,13 +161,40 @@ pub func available!(W: Writer)(self: in BufWriter!(W)) -> usize {
     return self.cap - self.buf.len();
 }
 
-// Writes all buffered bytes to the inner writer and clears the buffer.
+// Writes all buffered bytes to the inner writer, incrementally draining already-written bytes
+// on partial writes or errors, and returning `Err(Error.WriteZero)` if the inner writer writes 0 bytes.
 pub func flush!(W: Writer)(self: inout BufWriter!(W)) -> Result!(void, Error) {
-    if self.buf.len() > 0usize {
-        writeAll!(W)(self.inner, self.buf)?;
-        self.buf.clear();
+    var written: usize = 0usize;
+    let total = self.buf.len();
+    var err_opt: Option!(Error) = None;
+    while written < total {
+        match self.inner.write(self.buf[written..total]) {
+            Ok(n) => {
+                if n == 0usize {
+                    err_opt = Some(Error.WriteZero);
+                    break;
+                }
+                written += n;
+            }
+            Err(e) => {
+                err_opt = Some(e);
+                break;
+            }
+        }
     }
-    return Ok(());
+    if written >= total {
+        self.buf.clear();
+    } else if written > 0usize {
+        let rem = total - written;
+        for i in 0usize..rem {
+            self.buf[i] = self.buf[written + i];
+        }
+        self.buf.truncate(rem);
+    }
+    match err_opt {
+        Some(e) => { return Err(e); }
+        None => { return Ok(()); }
+    }
 }
 
 // Buffers `data`, flushing first if it does not fit and writing directly when `data.len() >= cap`.

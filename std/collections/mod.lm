@@ -295,11 +295,29 @@ func mapFindSlot!(K: Hash + Eq, V)(self: in Map!(K, V), key: in K) -> Option!(us
 // Fallibly inserts `(key, val)`, returning `Ok(Some(old_val))` on replacement or `Ok(None)` on new insertion.
 // Returns `Err(AllocError)` carrying `(key, val)` back to the caller if growing the table fails.
 pub func tryInsert!(K: Hash + Eq, V)(self: inout Map!(K, V), key: own K, val: own V) -> Result!(Option!(V), alloc.AllocError!((K, V))) {
+    if self.raw.cap > 0usize {
+        match mapFindSlot!(K, V)(self, key) {
+            Some(idx) => {
+                let ep = unsafe(self.raw.entries.offset(cast!(isize)(idx)));
+                let prev = unsafe(__ptrRead!(MapEntry!(K, V))(cast!(*const MapEntry!(K, V))(ep)));
+                unsafe(__ptrWrite!(MapEntry!(K, V))(ep, MapEntry!(K, V) { key: key, val: val }));
+                let MapEntry { key: _, val: old_v } = prev;
+                return Ok(Some(old_v));
+            }
+            None => {}
+        }
+    }
     if self.raw.cap == 0usize || (self.count + self.tombstones + 1usize) * 8usize >= self.raw.cap * 7usize {
         var ncap: usize = 16usize;
         if self.raw.cap > 0usize {
-            if self.count * 2usize < self.raw.cap { ncap = self.raw.cap; }
-            else { ncap = self.raw.cap * 2usize; }
+            if self.count * 2usize < self.raw.cap {
+                ncap = self.raw.cap;
+            } else {
+                if self.raw.cap > (0usize -% 1usize) / 2usize {
+                    return Err(alloc.AllocError!((K, V)) { value: (key, val) });
+                }
+                ncap = self.raw.cap * 2usize;
+            }
         }
         if !mapRehash!(K, V)(self, ncap) {
             return Err(alloc.AllocError!((K, V)) { value: (key, val) });
@@ -611,7 +629,10 @@ pub func clear!(T)(self: inout Deque!(T)) {
 func dequeGrow!(T)(self: inout Deque!(T)) -> bool {
     var ncap: usize = 8usize;
     let ocap = self.buf.len();
-    if ocap > 0usize { ncap = ocap * 2usize; }
+    if ocap > 0usize {
+        if ocap > (0usize -% 1usize) / 2usize { return false; }
+        ncap = ocap * 2usize;
+    }
     var nb = List.newIn!(Option!(T))(self.alloc.clone());
     for _ in 0usize..ncap {
         if nb.tryPush(None).isErr() { return false; }
@@ -718,10 +739,21 @@ pub func with!(T)(self: inout Deque!(T), i: usize, f: inout func(inout T)) {
 pub func rotateLeft!(T)(self: inout Deque!(T), k: usize) {
     if self.count <= 1usize { return; }
     let steps = k % self.count;
-    for _ in 0usize..steps {
-        match self.popFront() {
-            Some(v) => { self.pushBack(v); }
-            None => {}
+    if steps == 0usize { return; }
+    if steps <= self.count - steps {
+        for _ in 0usize..steps {
+            match self.popFront() {
+                Some(v) => { self.pushBack(v); }
+                None => {}
+            }
+        }
+    } else {
+        let rsteps = self.count - steps;
+        for _ in 0usize..rsteps {
+            match self.popBack() {
+                Some(v) => { self.pushFront(v); }
+                None => {}
+            }
         }
     }
 }
@@ -730,12 +762,8 @@ pub func rotateLeft!(T)(self: inout Deque!(T), k: usize) {
 pub func rotateRight!(T)(self: inout Deque!(T), k: usize) {
     if self.count <= 1usize { return; }
     let steps = k % self.count;
-    for _ in 0usize..steps {
-        match self.popBack() {
-            Some(v) => { self.pushFront(v); }
-            None => {}
-        }
-    }
+    if steps == 0usize { return; }
+    self.rotateLeft(self.count - steps);
 }
 
 // =========================================================================
@@ -912,11 +940,7 @@ pub func test(self: in BitSet, bit: usize) -> bool {
 pub func countOnes(self: in BitSet) -> usize {
     var total: usize = 0usize;
     for i in 0usize..self.words.len() {
-        var v = self.words[i];
-        while v != 0u64 {
-            v = v & (v - 1u64);
-            total += 1usize;
-        }
+        total += cast!(usize)(bits.countOnes(self.words[i]));
     }
     return total;
 }
@@ -926,11 +950,7 @@ pub func firstSet(self: in BitSet) -> Option!(usize) {
     for i in 0usize..self.words.len() {
         let w = self.words[i];
         if w != 0u64 {
-            for b in 0usize..64usize {
-                if(w & (1u64 << cast!(u64)(b))) != 0u64 {
-                    return Some(i * 64usize + b);
-                }
-            }
+            return Some(i * 64usize + cast!(usize)(bits.trailingZeros(w)));
         }
     }
     return None;
@@ -1333,7 +1353,11 @@ pub func insert!(T)(self: inout Pool!(T), val: own T) -> Handle!(T) {
             return Handle!(T) { index: idx, generation: gen };
         }
         None => {
-            let idx = cast!(u32)(self.slots.len());
+            let n = self.slots.len();
+            if n > 4294967295usize {
+                panic("Pool.insert capacity overflow (exceeds u32 index limit)");
+            }
+            let idx = cast!(u32)(n);
             self.slots.push(PoolSlot!(T) { generation: 1u32, value: Some(val) });
             self.count += 1usize;
             return Handle!(T) { index: idx, generation: 1u32 };
@@ -1343,6 +1367,7 @@ pub func insert!(T)(self: inout Pool!(T), val: own T) -> Handle!(T) {
 
 // Returns `true` if `h` refers to a currently occupied slot with a matching generation.
 pub func contains!(T)(self: in Pool!(T), h: Handle!(T)) -> bool {
+    if h.generation == 0u32 { return false; }
     let idx = cast!(usize)(h.index);
     if idx >= self.slots.len() { return false; }
     var ok = false;
@@ -1357,7 +1382,8 @@ pub func contains!(T)(self: in Pool!(T), h: Handle!(T)) -> bool {
 pub func remove!(T)(self: inout Pool!(T), h: Handle!(T)) -> Option!(T) {
     if !self.contains(h) { return None; }
     let idx = cast!(usize)(h.index);
-    let next_gen = h.generation +% 1u32;
+    var next_gen = h.generation +% 1u32;
+    if next_gen == 0u32 { next_gen = 1u32; }
     let empty_v: Option!(T) = None;
     let old = self.slots.replace(idx, PoolSlot!(T) { generation: next_gen, value: empty_v });
     self.free_list.push(h.index);
@@ -1687,8 +1713,14 @@ pub func tryInsert!(K: Hash + Eq, V)(self: inout IndexedMap!(K, V), key: own K, 
     if self.table.cap == 0usize || (self.entries.len() + self.tombstones + 1usize) * 8usize >= self.table.cap * 7usize {
         var ncap: usize = 16usize;
         if self.table.cap > 0usize {
-            if self.entries.len() * 2usize < self.table.cap { ncap = self.table.cap; }
-            else { ncap = self.table.cap * 2usize; }
+            if self.entries.len() * 2usize < self.table.cap {
+                ncap = self.table.cap;
+            } else {
+                if self.table.cap > (0usize -% 1usize) / 2usize {
+                    return Err(alloc.AllocError!((K, V)) { value: (key, val) });
+                }
+                ncap = self.table.cap * 2usize;
+            }
         }
         if !indexedRehash!(K, V)(self, ncap) {
             return Err(alloc.AllocError!((K, V)) { value: (key, val) });

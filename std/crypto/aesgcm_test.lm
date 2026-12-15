@@ -9,6 +9,7 @@ func errTag(e: Error) -> i32 {
         Error.InvalidNonceLen => 2,
         Error.BufferTooSmall => 3,
         Error.AuthFailed => 4,
+        Error.InputTooLarge => 5,
     };
 }
 
@@ -140,4 +141,10 @@ func test_aesgcm_tampering_and_errors() {
     assert.eqI64(cast!(i64)(errTag(assert.isErr(sealInto(key, nonce, aad_s.bytes(), pt_s.bytes(), small_ct), "seal small"))), 3i64, "seal BufferTooSmall");
     var small_out: [27]u8 = [0u8; 27];
     assert.eqI64(cast!(i64)(errTag(assert.isErr(openInto(key, nonce, aad_s.bytes(), ct, small_out), "open small"))), 3i64, "open BufferTooSmall");
+
+    // NIST SP 800-38D plaintext & AAD length limits
+    assert.isTrue(validateLengths(68719476704u64, 0x1FFFFFFFFFFFFFFFu64), "NIST max pt and aad allowed");
+    assert.isFalse(validateLengths(68719476705u64, 0u64), "NIST pt > (2^32-2)*16 rejected");
+    assert.isFalse(validateLengths(0u64, 0x2000000000000000u64), "NIST aad >= 2^61 bytes rejected");
+    assert.eqI64(cast!(i64)(errTag(Error.InputTooLarge)), 5i64, "InputTooLarge variant");
 }

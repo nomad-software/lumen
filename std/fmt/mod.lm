@@ -4,6 +4,19 @@
 
 extern "C" {
     func lm_rt_fmt_f64(v: f64, out: inout String);
+    func lm_rt_fmt_f64_buf(v: f64, dst: inout [u8]) -> i64;
+}
+
+struct RawStrView {
+    ptr: *const u8,
+    len: usize,
+}
+
+func bytesAsStrUnchecked(bs: in [u8]) -> str {
+    unsafe {
+        var raw = RawStrView { ptr: __slicePtr!(u8)(bs), len: bs.len() };
+        return __ptrRead!(str)(cast!(*const str)(__addrOfMut!(RawStrView)(raw)));
+    }
 }
 
 // Formats a boolean as the static string `"true"` or `"false"`.
@@ -66,19 +79,12 @@ pub func f64Str(v: f64) -> String {
     return out;
 }
 
-func copyBytesInto(bs: in [u8], dst: inout [u8]) -> Result!(usize, Error) {
-    if bs.len() > dst.len() { return Err(Error.BufferTooSmall); }
-    for i in 0usize..bs.len() {
-        dst[i] = bs[i];
-    }
-    return Ok(bs.len());
-}
-
 // Formats an `f64` value into `dst`, returning the number of bytes written.
 // Returns `Err(Error.BufferTooSmall)` if `dst` is too small.
 pub func f64Into(v: f64, dst: inout [u8]) -> Result!(usize, Error) {
-    let s = f64Str(v);
-    return copyBytesInto(s.bytes(), dst);
+    let n = unsafe(lm_rt_fmt_f64_buf(v, dst));
+    if n < 0i64 { return Err(Error.BufferTooSmall); }
+    return Ok(cast!(usize)(n));
 }
 
 // Formats an unsigned 64-bit integer in base 10 into a newly allocated `String`.
@@ -160,20 +166,23 @@ pub func writeStr!(W: Writer)(w: inout W, s: in str) -> Result!(void, Error) {
 
 // Formats a signed 64-bit integer in base 10 and writes it to `w`.
 pub func writeI64!(W: Writer)(w: inout W, v: i64) -> Result!(void, Error) {
-    let s = i64Str(v);
-    return w.writeStr(s);
+    var buf: [24]u8 = [0u8; 24];
+    let n = i64Into(v, buf).orPanic("i64 buffer");
+    return w.writeStr(bytesAsStrUnchecked(buf[0usize..n]));
 }
 
 // Formats an unsigned 64-bit integer in base 10 and writes it to `w`.
 pub func writeU64!(W: Writer)(w: inout W, v: u64) -> Result!(void, Error) {
-    let s = u64Str(v);
-    return w.writeStr(s);
+    var buf: [24]u8 = [0u8; 24];
+    let n = u64Into(v, buf).orPanic("u64 buffer");
+    return w.writeStr(bytesAsStrUnchecked(buf[0usize..n]));
 }
 
 // Formats an `f64` value and writes it to `w`.
 pub func writeF64!(W: Writer)(w: inout W, v: f64) -> Result!(void, Error) {
-    let s = f64Str(v);
-    return w.writeStr(s);
+    var buf: [64]u8 = [0u8; 64];
+    let n = f64Into(v, buf).orPanic("f64 buffer");
+    return w.writeStr(bytesAsStrUnchecked(buf[0usize..n]));
 }
 
 // Writes `s` followed by a trailing newline (`"\n"`) to `w`.

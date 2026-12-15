@@ -10,6 +10,10 @@ func isUnexpectedQuote(e: Error) -> bool {
     return match e { UnexpectedQuote => true, _ => false };
 }
 
+func isInvalidDelimiter(e: Error) -> bool {
+    return match e { InvalidDelimiter => true, _ => false };
+}
+
 @test
 func testBasicAndCrlfParsing() {
     var r = Reader.new("a,b,c\r\n1,2,3\n4,5,6");
@@ -70,7 +74,7 @@ func testEmptyInputAndEmptyFields() {
 @test
 func testCustomDelimiterAndNextRecord() {
     var r = Reader.new("name;note\nAlice;\"a;b\"\n");
-    r.setDelimiter(59u8); // ';'
+    assert.isTrue(r.setDelimiter(59u8).isOk(), "setDelimiter ;"); // ';'
     let r0 = assert.isSome(r.nextRecord(), "nextRecord 0");
     assert.eqStr(r0[0usize], "name", "h0");
     assert.eqStr(r0[1usize], "note", "h1");
@@ -78,6 +82,20 @@ func testCustomDelimiterAndNextRecord() {
     assert.eqStr(r1[0usize], "Alice", "d0");
     assert.eqStr(r1[1usize], "a;b", "d1");
     assert.isNone(r.nextRecord(), "nextRecord eof");
+
+    // Reject invalid delimiters (NUL, '"', '\r', '\n', non-ASCII >= 0x80) and preserve prior delimiter
+    var r2 = Reader.new("a\tb\n");
+    assert.isTrue(r2.setDelimiter(9u8).isOk(), "setDelimiter tab");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(0u8), "NUL delim")), "NUL delim");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(34u8), "quote delim")), "quote delim");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(10u8), "LF delim")), "LF delim");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(13u8), "CR delim")), "CR delim");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(128u8), "0x80 delim")), "0x80 delim");
+    assert.isTrue(isInvalidDelimiter(assert.isErr(r2.setDelimiter(255u8), "0xFF delim")), "0xFF delim");
+    let tab_row = assert.isSome(assert.isOk(r2.tryNextRecord(), "preserved tab"), "some tab");
+    assert.eqUsize(tab_row.len(), 2usize, "tab split preserved");
+    assert.eqStr(tab_row[0usize], "a", "tab c0");
+    assert.eqStr(tab_row[1usize], "b", "tab c1");
 }
 
 @test

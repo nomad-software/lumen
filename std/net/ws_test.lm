@@ -25,13 +25,17 @@ func isPayloadTooLarge(e: Error) -> bool {
     match e { Error.PayloadTooLarge => { return true; } _ => { return false; } }
 }
 
+func isProtocolError(e: Error) -> bool {
+    match e { Error.ProtocolError => { return true; } _ => { return false; } }
+}
+
 @test
 func test_rfc6455_accept_key_and_handshake() {
     // RFC 6455 Section 1.3 canonical test vector
     let key = "dGhlIHNhbXBsZSBub25jZQ==";
     assert.eqStr(acceptKey(key), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 accept key");
 
-    let req = buildUpgradeRequest("server.example.com", "/chat", key);
+    let req = assert.isOk(buildUpgradeRequest("server.example.com", "/chat", key), "valid upgrade req");
     assert.startsWith(req, "GET /chat HTTP/1.1\r\n", "upgrade request line");
     assert.contains(req, "Host: server.example.com\r\n", "Host header");
     assert.contains(req, "Upgrade: websocket\r\n", "Upgrade header");
@@ -39,6 +43,12 @@ func test_rfc6455_accept_key_and_handshake() {
     assert.contains(req, "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "Sec-WebSocket-Key");
     assert.contains(req, "Sec-WebSocket-Version: 13\r\n", "Sec-WebSocket-Version");
     assert.endsWith(req, "\r\n\r\n", "upgrade request terminator");
+
+    // Reject CRLF / whitespace injection in upgrade request inputs
+    assert.isTrue(isProtocolError(assert.isErr(buildUpgradeRequest("evil.com\r\nX-Hdr: 1", "/chat", key), "CRLF host")), "CRLF host rejected");
+    assert.isTrue(isProtocolError(assert.isErr(buildUpgradeRequest("example.com", "/chat\r\nEvil: 1", key), "CRLF path")), "CRLF path rejected");
+    assert.isTrue(isProtocolError(assert.isErr(buildUpgradeRequest("example.com", "/chat HTTP/1.1", key), "space in path")), "space in path rejected");
+    assert.isTrue(isProtocolError(assert.isErr(buildUpgradeRequest("example.com", "/chat", "key\nInject: 1"), "LF key")), "LF key rejected");
 
     let resp = buildUpgradeResponse(key);
     assert.startsWith(resp, "HTTP/1.1 101 Switching Protocols\r\n", "101 status line");
@@ -221,4 +231,33 @@ func test_decode_frame_errors() {
 
     // Truncated payload
     assert.isTrue(isUnexpectedEof(assert.isErr(decodeFrame([0x81u8, 0x05u8, 0x48u8, 0x65u8]), "trunc payload")), "trunc payload");
+
+    // Non-zero RSV1 / RSV2 / RSV3 bits -> ProtocolError
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0xC1u8, 0x00u8]), "RSV1 set")), "RSV1 rejected");
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0xA1u8, 0x00u8]), "RSV2 set")), "RSV2 rejected");
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x91u8, 0x00u8]), "RSV3 set")), "RSV3 rejected");
+
+    // Fragmented control frames (fin=0 with Close/Ping/Pong) -> ProtocolError
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x08u8, 0x00u8]), "fragmented Close")), "fragmented Close rejected");
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x09u8, 0x00u8]), "fragmented Ping")), "fragmented Ping rejected");
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x0Au8, 0x00u8]), "fragmented Pong")), "fragmented Pong rejected");
+
+    // Control frame payload > 125 bytes (126-byte Ping) -> ProtocolError
+    var big_ping = List.withCap!(u8)(130usize);
+    big_ping.push(0x89u8);
+    big_ping.push(126u8);
+    big_ping.push(0u8);
+    big_ping.push(126u8);
+    for _ in 0usize..126usize { big_ping.push(0u8); }
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame(big_ping), "126-byte Ping")), "control frame >125 rejected");
+
+    // 1-byte Close payload -> ProtocolError (0-byte Close is valid)
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x88u8, 0x01u8, 0x03u8]), "1-byte Close")), "1-byte Close rejected");
+    let (empty_close, _) = assert.isOk(decodeFrame([0x88u8, 0x00u8]), "0-byte Close allowed");
+    assert.eqUsize(empty_close.payload.len(), 0usize, "0-byte Close payload");
+
+    // Non-minimal payload length encodings (126 for <126, 127 for <65536) -> ProtocolError
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame([0x82u8, 126u8, 0u8, 100u8]), "non-minimal 126")), "126 with len 100 rejected");
+    let nonmin_127: [10]u8 = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8];
+    assert.isTrue(isProtocolError(assert.isErr(decodeFrame(nonmin_127), "non-minimal 127")), "127 with len 65535 rejected");
 }

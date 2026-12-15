@@ -138,6 +138,29 @@ func testMapHashCollisionsAndOom() {
     let(rk, rv) = value;
     assert.eqI64(rk, 123i64, "returned key on OOM");
     assert.eqStr(rv, "payload", "returned value on OOM");
+
+    // Updating an existing key via tryInsert must NOT trigger rehash or fail on OOM!
+    // 16-slot Map!(i64, i64) takes 16 + 16*16 = 272 bytes; 320 bytes allows initial cap=16 but rejects cap=32.
+    let tight = alloc.FixedBufferAllocator.owned(320usize);
+    var full_map = Map.newIn!(i64, i64)(alloc.allocator(tight));
+    for i in 0i64..13i64 {
+        let r = assert.isOk!(Option!(i64), alloc.AllocError!((i64, i64)))(
+            full_map.tryInsert(i, i * 10i64),
+            "fill initial 16-slot map"
+        );
+        assert.isNone!(i64)(r, "initial insert is new");
+    }
+    // Inserting a 14th NEW key crosses 87.5% load -> attempts rehash to 32 -> OOM
+    let oom_new = full_map.tryInsert(999i64, 1i64);
+    assert.isTrue(oom_new.isErr(), "new key at load threshold fails OOM on tight buffer");
+    // Updating an EXISTING key MUST succeed without allocating!
+    let upd = assert.isOk!(Option!(i64), alloc.AllocError!((i64, i64)))(
+        full_map.tryInsert(5i64, 5555i64),
+        "updating existing key on full map must not OOM"
+    );
+    assert.eqI64(assert.isSome!(i64)(upd, "old val returned"), 50i64, "old val was 50");
+    assert.eqI64(assert.isSome!(i64)(full_map.get(5i64), "updated val"), 5555i64, "new val is 5555");
+    assert.eqUsize(full_map.len(), 13usize, "len unchanged on update");
 }
 
 @test
@@ -557,6 +580,21 @@ func testPoolAndGenerationalHandles() {
     var gp = Pool.new!(i64)();
     let gh = gp.insert(42i64);
     assert.eqI64(assert.isSome!(i64)(gp.get(gh), "gp get"), 42i64, "gp val");
+
+    // Zero generation handle is always invalid
+    let zero_gen = Handle!(i64) { index: 0u32, generation: 0u32 };
+    assert.isFalse(gp.contains(zero_gen), "generation 0 handle always invalid");
+    assert.isNone!(i64)(gp.get(zero_gen), "generation 0 get None");
+
+    // Verify Deque rotateLeft/rotateRight optimal-direction branches (both < n/2 and > n/2)
+    var dq = Deque.new!(i64)();
+    for i in 0i64..7i64 { dq.pushBack(i); }
+    dq.rotateLeft(5usize); // > 7/2 -> rotates right by 2: [5, 6, 0, 1, 2, 3, 4]
+    assert.eqI64(assert.isSome!(i64)(dq.front(), "dq front after rotateLeft(5)"), 5i64, "front 5");
+    assert.eqI64(assert.isSome!(i64)(dq.back(), "dq back after rotateLeft(5)"), 4i64, "back 4");
+    dq.rotateRight(5usize); // restores [0, 1, 2, 3, 4, 5, 6]
+    assert.eqI64(assert.isSome!(i64)(dq.front(), "dq front restored"), 0i64, "front 0");
+    assert.eqI64(assert.isSome!(i64)(dq.back(), "dq back restored"), 6i64, "back 6");
 }
 
 @test

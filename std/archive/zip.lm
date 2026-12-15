@@ -68,6 +68,20 @@ func pushBytes(dst: inout List!(u8), bs: in [u8]) {
     for i in 0usize..bs.len() { dst.push(bs[i]); }
 }
 
+func hasRange(total: usize, off: usize, need: usize) -> bool {
+    return off <= total && need <= total - off;
+}
+
+func bytesEq(a: in [u8], b: in [u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+const FLAG_UTF8: u16 = 0x0800u16;
+
 // In-memory ZIP archive builder supporting STORE and DEFLATE entries.
 pub struct Writer {
     buf: List!(u8),
@@ -80,9 +94,14 @@ pub func Writer.new() -> Writer {
 }
 
 // Adds a file entry with `name` and `data`, compressing with DEFLATE when `compress_flag` is `true`.
-// Returns `Error.UnsafePath` if `name` fails zip-slip path validation.
+// Returns `Error.UnsafePath` if `name` fails zip-slip path validation, or `Error.InvalidArchive` if
+// classic 32-bit/16-bit ZIP limits would be exceeded.
 pub func addFile(self: inout Writer, name: in str, data: in [u8], compress_flag: bool) -> Result!(void, Error) {
     if !tar.isSafePath(name) { return Err(Error.UnsafePath); }
+    if self.recs.len() >= 65534usize { return Err(Error.InvalidArchive); }
+    if name.len() > 65535usize { return Err(Error.InvalidArchive); }
+    if cast!(u64)(data.len()) >= 0xFFFFFFFFu64 { return Err(Error.InvalidArchive); }
+    if cast!(u64)(self.buf.len()) >= 0xFFFFFFFFu64 { return Err(Error.InvalidArchive); }
     let crc = crc32Ieee(data);
     let local_off = cast!(u32)(self.buf.len());
     var method: u16 = METHOD_STORE;
@@ -93,6 +112,9 @@ pub func addFile(self: inout Writer, name: in str, data: in [u8], compress_flag:
     } else {
         pushBytes(payload, data);
     }
+    if cast!(u64)(payload.len()) >= 0xFFFFFFFFu64 { return Err(Error.InvalidArchive); }
+    let entry_span: u64 = 30u64 + cast!(u64)(name.len()) + cast!(u64)(payload.len());
+    if cast!(u64)(self.buf.len()) + entry_span >= 0xFFFFFFFFu64 { return Err(Error.InvalidArchive); }
     let comp_sz = cast!(u32)(payload.len());
     let uncomp_sz = cast!(u32)(data.len());
     let name_len = cast!(u16)(name.len());
@@ -100,7 +122,7 @@ pub func addFile(self: inout Writer, name: in str, data: in [u8], compress_flag:
     // Local file header (0x04034b50)
     pushU32Le(self.buf, 0x04034B50u32);
     pushU16Le(self.buf, 20u16);     // version needed
-    pushU16Le(self.buf, 0u16);      // flags
+    pushU16Le(self.buf, FLAG_UTF8); // flags (bit 11 = UTF-8)
     pushU16Le(self.buf, method);
     pushU16Le(self.buf, 0u16);      // mod time
     pushU16Le(self.buf, 0u16);      // mod date
@@ -125,9 +147,9 @@ pub func addFile(self: inout Writer, name: in str, data: in [u8], compress_flag:
 
 func writeCentralRec(dst: inout List!(u8), r: in CentralRec) {
     pushU32Le(dst, 0x02014B50u32);
-    pushU16Le(dst, 20u16); // version made by
-    pushU16Le(dst, 20u16); // version needed
-    pushU16Le(dst, 0u16);  // flags
+    pushU16Le(dst, 20u16);     // version made by
+    pushU16Le(dst, 20u16);     // version needed
+    pushU16Le(dst, FLAG_UTF8); // flags (bit 11 = UTF-8)
     pushU16Le(dst, r.method);
     pushU16Le(dst, 0u16);
     pushU16Le(dst, 0u16);
@@ -177,14 +199,20 @@ func strEq(a: in str, b: in str) -> bool { return a == b; }
 // Parses, decompresses, and CRC-32 verifies all entries in a ZIP archive buffer.
 pub func Reader.parse(src: in [u8]) -> Result!(Reader, Error) {
     if src.len() < 22usize { return Err(Error.InvalidArchive); }
-    // Locate EOCD signature 0x06054b50 from end
+    // Locate EOCD signature 0x06054b50 from end, requiring comment_len to match remaining bytes
     var eocd_opt: Option!(usize) = None;
     var i = src.len() - 22usize;
     var min_pos: usize = 0usize;
     if src.len() > 65557usize { min_pos = src.len() - 65557usize; }
     while true {
         let sig = binary.readU32Le(src[i..(i + 4usize)]).orPanic("sig");
-        if sig == 0x06054B50u32 { eocd_opt = Some(i); break; }
+        if sig == 0x06054B50u32 {
+            let cmt_len = cast!(usize)(binary.readU16Le(src[(i + 20usize)..(i + 22usize)]).orPanic("ecmt"));
+            if cmt_len == src.len() - i - 22usize {
+                eocd_opt = Some(i);
+                break;
+            }
+        }
         if i == min_pos { break; }
         i -= 1usize;
     }
@@ -193,50 +221,129 @@ pub func Reader.parse(src: in [u8]) -> Result!(Reader, Error) {
         Some(p) => { eocd = p; }
         None => { return Err(Error.InvalidArchive); }
     }
-    let count = cast!(usize)(binary.readU16Le(src[(eocd + 10usize)..(eocd + 12usize)]).orPanic("cnt"));
-    let cd_off = cast!(usize)(binary.readU32Le(src[(eocd + 16usize)..(eocd + 20usize)]).orPanic("cdoff"));
-    if cd_off > src.len() { return Err(Error.InvalidArchive); }
+    let disk_num = binary.readU16Le(src[(eocd + 4usize)..(eocd + 6usize)]).orPanic("dnum");
+    let cd_disk = binary.readU16Le(src[(eocd + 6usize)..(eocd + 8usize)]).orPanic("cddisk");
+    let disk_entries = binary.readU16Le(src[(eocd + 8usize)..(eocd + 10usize)]).orPanic("dent");
+    let total_entries = binary.readU16Le(src[(eocd + 10usize)..(eocd + 12usize)]).orPanic("cnt");
+    let cd_size_u32 = binary.readU32Le(src[(eocd + 12usize)..(eocd + 16usize)]).orPanic("cdsz");
+    let cd_off_u32 = binary.readU32Le(src[(eocd + 16usize)..(eocd + 20usize)]).orPanic("cdoff");
 
-    var entries = List.withCap!(Entry)(count);
+    // Reject multi-disk archives and ZIP64 sentinels (0xFFFF / 0xFFFFFFFF)
+    if disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+        return Err(Error.InvalidArchive);
+    }
+    if total_entries == 0xFFFFu16 || cd_size_u32 == 0xFFFFFFFFu32 || cd_off_u32 == 0xFFFFFFFFu32 {
+        return Err(Error.InvalidArchive);
+    }
+    let count = cast!(usize)(total_entries);
+    let cd_size = cast!(usize)(cd_size_u32);
+    let cd_off = cast!(usize)(cd_off_u32);
+    if !hasRange(eocd, cd_off, cd_size) { return Err(Error.InvalidArchive); }
+    if count > cd_size / 46usize { return Err(Error.InvalidArchive); }
+    let cd_end = cd_off + cd_size;
+
+    var init_cap = count;
+    if init_cap > 1024usize { init_cap = 1024usize; }
+    var entries = List.withCap!(Entry)(init_cap);
     var pos = cd_off;
     for _ in 0usize..count {
-        if pos + 46usize > src.len() { return Err(Error.InvalidArchive); }
+        if !hasRange(cd_end, pos, 46usize) { return Err(Error.InvalidArchive); }
         let sig = binary.readU32Le(src[pos..(pos + 4usize)]).orPanic("cdsig");
         if sig != 0x02014B50u32 { return Err(Error.InvalidArchive); }
+        let cd_flags = binary.readU16Le(src[(pos + 8usize)..(pos + 10usize)]).orPanic("cflg");
         let method = binary.readU16Le(src[(pos + 10usize)..(pos + 12usize)]).orPanic("meth");
         let crc = binary.readU32Le(src[(pos + 16usize)..(pos + 20usize)]).orPanic("crc");
-        let comp_sz = cast!(usize)(binary.readU32Le(src[(pos + 20usize)..(pos + 24usize)]).orPanic("csz"));
+        let comp_sz_u32 = binary.readU32Le(src[(pos + 20usize)..(pos + 24usize)]).orPanic("csz");
+        let uncomp_sz_u32 = binary.readU32Le(src[(pos + 24usize)..(pos + 28usize)]).orPanic("usz");
         let name_len = cast!(usize)(binary.readU16Le(src[(pos + 28usize)..(pos + 30usize)]).orPanic("nlen"));
         let extra_len = cast!(usize)(binary.readU16Le(src[(pos + 30usize)..(pos + 32usize)]).orPanic("elen"));
         let cmt_len = cast!(usize)(binary.readU16Le(src[(pos + 32usize)..(pos + 34usize)]).orPanic("cmlen"));
-        let local_off = cast!(usize)(binary.readU32Le(src[(pos + 42usize)..(pos + 46usize)]).orPanic("loff"));
-        if pos + 46usize + name_len + extra_len + cmt_len > src.len() { return Err(Error.InvalidArchive); }
-        let name = String.fromUtf8(src[(pos + 46usize)..(pos + 46usize + name_len)]).orPanic("zip name");
-        pos += 46usize + name_len + extra_len + cmt_len;
+        let disk_start = binary.readU16Le(src[(pos + 34usize)..(pos + 36usize)]).orPanic("dstart");
+        let local_off_u32 = binary.readU32Le(src[(pos + 42usize)..(pos + 46usize)]).orPanic("loff");
+
+        // Reject encrypted entries and ZIP64 sentinels
+        if (cd_flags & 0x0041u16) != 0u16 { return Err(Error.InvalidArchive); }
+        if comp_sz_u32 == 0xFFFFFFFFu32 || uncomp_sz_u32 == 0xFFFFFFFFu32 ||
+           local_off_u32 == 0xFFFFFFFFu32 || disk_start == 0xFFFFu16 || disk_start != 0u16 {
+            return Err(Error.InvalidArchive);
+        }
+
+        let cd_rem = cd_end - pos - 46usize;
+        if name_len > cd_rem { return Err(Error.InvalidArchive); }
+        if extra_len > cd_rem - name_len { return Err(Error.InvalidArchive); }
+        if cmt_len > cd_rem - name_len - extra_len { return Err(Error.InvalidArchive); }
+
+        let name_start = pos + 46usize;
+        let name_end = name_start + name_len;
+        var name = String.new();
+        match String.fromUtf8(src[name_start..name_end]) {
+            Ok(s) => { name = s; }
+            Err(_) => { return Err(Error.InvalidArchive); }
+        }
+        pos = name_end + extra_len + cmt_len;
 
         if !tar.isSafePath(name) { return Err(Error.UnsafePath); }
-        if local_off + 30usize > src.len() { return Err(Error.InvalidArchive); }
+        if method != METHOD_STORE && method != METHOD_DEFLATE {
+            return Err(Error.UnsupportedMethod);
+        }
+
+        let comp_sz = cast!(usize)(comp_sz_u32);
+        let uncomp_sz = cast!(usize)(uncomp_sz_u32);
+        let local_off = cast!(usize)(local_off_u32);
+        if !hasRange(cd_off, local_off, 30usize) { return Err(Error.InvalidArchive); }
         let lsig = binary.readU32Le(src[local_off..(local_off + 4usize)]).orPanic("lsig");
         if lsig != 0x04034B50u32 { return Err(Error.InvalidArchive); }
+        let lflags = binary.readU16Le(src[(local_off + 6usize)..(local_off + 8usize)]).orPanic("lflg");
+        let lmethod = binary.readU16Le(src[(local_off + 8usize)..(local_off + 10usize)]).orPanic("lmeth");
+        let lcrc = binary.readU32Le(src[(local_off + 14usize)..(local_off + 18usize)]).orPanic("lcrc");
+        let lcomp_sz = binary.readU32Le(src[(local_off + 18usize)..(local_off + 22usize)]).orPanic("lcsz");
+        let luncomp_sz = binary.readU32Le(src[(local_off + 22usize)..(local_off + 26usize)]).orPanic("lusz");
         let lnlen = cast!(usize)(binary.readU16Le(src[(local_off + 26usize)..(local_off + 28usize)]).orPanic("lnlen"));
         let lelen = cast!(usize)(binary.readU16Le(src[(local_off + 28usize)..(local_off + 30usize)]).orPanic("lelen"));
-        let data_off = local_off + 30usize + lnlen + lelen;
-        if data_off + comp_sz > src.len() { return Err(Error.InvalidArchive); }
+
+        // Reject encrypted local headers, ZIP64 sentinels, and local/central polyglot mismatches
+        if (lflags & 0x0041u16) != 0u16 { return Err(Error.InvalidArchive); }
+        if lcomp_sz == 0xFFFFFFFFu32 || luncomp_sz == 0xFFFFFFFFu32 { return Err(Error.InvalidArchive); }
+        if lmethod != method { return Err(Error.InvalidArchive); }
+        if (lflags & 0x0008u16) == 0u16 {
+            if lcrc != crc || lcomp_sz != comp_sz_u32 || luncomp_sz != uncomp_sz_u32 {
+                return Err(Error.InvalidArchive);
+            }
+        } else {
+            if (lcrc != 0u32 && lcrc != crc) ||
+               (lcomp_sz != 0u32 && lcomp_sz != comp_sz_u32) ||
+               (luncomp_sz != 0u32 && luncomp_sz != uncomp_sz_u32) {
+                return Err(Error.InvalidArchive);
+            }
+        }
+
+        let lrem = cd_off - local_off - 30usize;
+        if lnlen > lrem { return Err(Error.InvalidArchive); }
+        if lelen > lrem - lnlen { return Err(Error.InvalidArchive); }
+        let lname_start = local_off + 30usize;
+        if lnlen != name_len || !bytesEq(src[lname_start..(lname_start + lnlen)], src[name_start..name_end]) {
+            return Err(Error.InvalidArchive);
+        }
+        let data_off = lname_start + lnlen + lelen;
+        if !hasRange(cd_off, data_off, comp_sz) { return Err(Error.InvalidArchive); }
 
         var plain = List.new!(u8)();
         if method == METHOD_STORE {
+            if comp_sz != uncomp_sz { return Err(Error.InvalidArchive); }
             pushBytes(plain, src[data_off..(data_off + comp_sz)]);
-        } else if method == METHOD_DEFLATE {
-            match deflate.decompress(src[data_off..(data_off + comp_sz)]) {
+        } else {
+            var max_out = uncomp_sz;
+            if max_out > deflate.DEFAULT_MAX_OUTPUT { max_out = deflate.DEFAULT_MAX_OUTPUT; }
+            match deflate.decompressMax(src[data_off..(data_off + comp_sz)], max_out) {
                 Ok(d) => { plain = d; }
                 Err(_) => { return Err(Error.CorruptStream); }
             }
-        } else {
-            return Err(Error.UnsupportedMethod);
+            if plain.len() != uncomp_sz { return Err(Error.CorruptStream); }
         }
         if crc32Ieee(plain) != crc { return Err(Error.CrcMismatch); }
         entries.push(Entry { name: name, method: method, crc32: crc, data: plain });
     }
+    if pos != cd_end { return Err(Error.InvalidArchive); }
     return Ok(Reader { entries: entries });
 }
 

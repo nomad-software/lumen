@@ -42,6 +42,7 @@ pub func encodeChar(c: char, buf: inout [u8]) -> usize {
 
 // Decodes the first UTF-8 scalar value from `bytes`, returning `(char, byte_len)` on success.
 // Returns `Err` with `UnexpectedEof`, `InvalidByte`, `Overlong`, `Surrogate`, or `OutOfRange` on malformed input.
+// Validates the lead byte and all available continuation bytes before reporting `UnexpectedEof`.
 pub func decodeCharChecked(bytes: in [u8]) -> Result!((char, usize), Error) {
     if bytes.len() == 0usize {
         return Err(Error.UnexpectedEof);
@@ -50,42 +51,59 @@ pub func decodeCharChecked(bytes: in [u8]) -> Result!((char, usize), Error) {
     if b0 < 0x80u8 {
         return Ok((char.fromU32(cast!(u32)(b0)).orPanic("valid ascii"), 1usize));
     }
-    if b0 < 0xC0u8 {
+    if b0 < 0xC0u8 || b0 >= 0xF8u8 {
         return Err(Error.InvalidByte);
     }
     if b0 < 0xE0u8 {
-        if bytes.len() < 2usize { return Err(Error.UnexpectedEof); }
-        let b1 = bytes[1usize];
-        if (b1 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
-        let cp = (cast!(u32)(b0 & 0x1Fu8) << 6u32) | cast!(u32)(b1 & 0x3Fu8);
-        if cp < 0x80u32 { return Err(Error.Overlong); }
-        return Ok((char.fromU32(cp).orPanic("valid scalar"), 2usize));
+        if bytes.len() >= 2usize {
+            let b1 = bytes[1usize];
+            if (b1 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+            let cp = (cast!(u32)(b0 & 0x1Fu8) << 6u32) | cast!(u32)(b1 & 0x3Fu8);
+            if cp < 0x80u32 { return Err(Error.Overlong); }
+            return Ok((char.fromU32(cp).orPanic("valid scalar"), 2usize));
+        }
+        if b0 < 0xC2u8 { return Err(Error.Overlong); }
+        return Err(Error.UnexpectedEof);
     }
     if b0 < 0xF0u8 {
-        if bytes.len() < 3usize { return Err(Error.UnexpectedEof); }
-        let b1 = bytes[1usize];
-        let b2 = bytes[2usize];
-        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
-        let cp = (cast!(u32)(b0 & 0x0Fu8) << 12u32) | (cast!(u32)(b1 & 0x3Fu8) << 6u32) | cast!(u32)(b2 & 0x3Fu8);
-        if cp < 0x800u32 { return Err(Error.Overlong); }
-        if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return Err(Error.Surrogate); }
-        return Ok((char.fromU32(cp).orPanic("valid scalar"), 3usize));
-    }
-    if b0 < 0xF8u8 {
-        if bytes.len() < 4usize { return Err(Error.UnexpectedEof); }
-        let b1 = bytes[1usize];
-        let b2 = bytes[2usize];
-        let b3 = bytes[3usize];
-        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
-            return Err(Error.InvalidByte);
+        if bytes.len() >= 2usize {
+            let b1 = bytes[1usize];
+            if (b1 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+            if bytes.len() >= 3usize {
+                let b2 = bytes[2usize];
+                if (b2 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+                let cp = (cast!(u32)(b0 & 0x0Fu8) << 12u32) | (cast!(u32)(b1 & 0x3Fu8) << 6u32) | cast!(u32)(b2 & 0x3Fu8);
+                if cp < 0x800u32 { return Err(Error.Overlong); }
+                if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return Err(Error.Surrogate); }
+                return Ok((char.fromU32(cp).orPanic("valid scalar"), 3usize));
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return Err(Error.Overlong); }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return Err(Error.Surrogate); }
         }
-        let cp = (cast!(u32)(b0 & 0x07u8) << 18u32) | (cast!(u32)(b1 & 0x3Fu8) << 12u32) |
-                 (cast!(u32)(b2 & 0x3Fu8) << 6u32) | cast!(u32)(b3 & 0x3Fu8);
-        if cp < 0x10000u32 { return Err(Error.Overlong); }
-        if cp > 0x10FFFFu32 { return Err(Error.OutOfRange); }
-        return Ok((char.fromU32(cp).orPanic("valid scalar"), 4usize));
+        return Err(Error.UnexpectedEof);
     }
-    return Err(Error.InvalidByte);
+    // 4-byte lead (0xF0..=0xF7)
+    if bytes.len() >= 2usize {
+        let b1 = bytes[1usize];
+        if (b1 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+        if bytes.len() >= 3usize {
+            let b2 = bytes[2usize];
+            if (b2 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+            if bytes.len() >= 4usize {
+                let b3 = bytes[3usize];
+                if (b3 & 0xC0u8) != 0x80u8 { return Err(Error.InvalidByte); }
+                let cp = (cast!(u32)(b0 & 0x07u8) << 18u32) | (cast!(u32)(b1 & 0x3Fu8) << 12u32) |
+                         (cast!(u32)(b2 & 0x3Fu8) << 6u32) | cast!(u32)(b3 & 0x3Fu8);
+                if cp < 0x10000u32 { return Err(Error.Overlong); }
+                if cp > 0x10FFFFu32 { return Err(Error.OutOfRange); }
+                return Ok((char.fromU32(cp).orPanic("valid scalar"), 4usize));
+            }
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return Err(Error.Overlong); }
+        if b0 > 0xF4u8 || (b0 == 0xF4u8 && b1 >= 0x90u8) { return Err(Error.OutOfRange); }
+    }
+    if b0 > 0xF4u8 { return Err(Error.OutOfRange); }
+    return Err(Error.UnexpectedEof);
 }
 
 // Decodes the first UTF-8 scalar value from `bytes`, substituting U+FFFD on invalid input.

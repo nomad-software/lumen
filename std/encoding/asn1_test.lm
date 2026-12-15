@@ -174,3 +174,52 @@ func testErrors() {
     let cn_oid: [3]u8 = [0x55u8, 0x04u8, 0x03u8];
     assert.isTrue(isBufTooSmall(assert.isErr(decodeOidInto(cn_oid, small), "oid small")), "oid small");
 }
+
+@test
+func testStrictDerLengthsHighTagsAndOidSecurity() {
+    // 1. Non-minimal DER length: short length (< 128) encoded in long form (0x81 0x01)
+    let nonmin_short: [4]u8 = [0x04u8, 0x81u8, 0x01u8, 0xAAu8];
+    assert.isTrue(isInvalidLength(assert.isErr(readTlv(nonmin_short), "long-form < 128")), "long-form < 128");
+    let nonmin_127: [130]u8 = [0x04u8; 130];
+    var nm127 = List.withCap!(u8)(130usize);
+    nm127.push(0x04u8); nm127.push(0x81u8); nm127.push(0x7Fu8);
+    for _ in 0usize..127usize { nm127.push(0x11u8); }
+    assert.isTrue(isInvalidLength(assert.isErr(readTlv(nm127), "long-form 127")), "long-form 127");
+    let _ = nonmin_127;
+
+    // 2. Non-minimal DER length: leading 0x00 octet in long form (0x82 0x00 0x80)
+    var lead_zero = List.withCap!(u8)(132usize);
+    lead_zero.push(0x04u8); lead_zero.push(0x82u8); lead_zero.push(0x00u8); lead_zero.push(0x80u8);
+    for _ in 0usize..128usize { lead_zero.push(0x22u8); }
+    assert.isTrue(isInvalidLength(assert.isErr(readTlv(lead_zero), "leading zero length")), "leading zero length");
+
+    // 3. Huge 4-byte length (0x84 0xFF 0xFF 0xFF 0xFF) triggers overflow-safe UnexpectedEof
+    let huge_vlen: [6]u8 = [0x04u8, 0x84u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8];
+    assert.isTrue(isUnexpectedEof(assert.isErr(readTlv(huge_vlen), "huge vlen eof")), "huge vlen eof");
+
+    // 4. High-tag-number tags (tag & 0x1F == 0x1F) rejected cleanly
+    let high_tag1: [3]u8 = [0x1Fu8, 0x20u8, 0x00u8];
+    let high_tag2: [3]u8 = [0x3Fu8, 0x81u8, 0x00u8];
+    let high_tag3: [3]u8 = [0xBFu8, 0x01u8, 0x00u8];
+    assert.isTrue(isUnexpectedTag(assert.isErr(readTlv(high_tag1), "high tag 0x1F")), "high tag 0x1F");
+    assert.isTrue(isUnexpectedTag(assert.isErr(readTlv(high_tag2), "high tag 0x3F")), "high tag 0x3F");
+    assert.isTrue(isUnexpectedTag(assert.isErr(readTlv(high_tag3), "high tag 0xBF")), "high tag 0xBF");
+
+    var dst: [16]u8 = [0u8; 16];
+    let empty: [0]u8 = [];
+    assert.isTrue(isUnexpectedTag(assert.isErr(writeTlvInto(0x1Fu8, empty, dst), "write high tag")), "write high tag");
+
+    // 5. OID non-minimal leading 0x80 in first or subsequent subidentifier
+    let oid_lead80_first: [2]u8 = [0x80u8, 0x2Au8];
+    assert.isTrue(isInvalidOid(assert.isErr(decodeOid(oid_lead80_first), "oid leading 0x80 first")), "oid leading 0x80 first");
+    let oid_lead80_sub: [3]u8 = [0x2Au8, 0x80u8, 0x01u8];
+    assert.isTrue(isInvalidOid(assert.isErr(decodeOid(oid_lead80_sub), "oid leading 0x80 sub")), "oid leading 0x80 sub");
+
+    // 6. OID u64 overflow in base-128 subidentifier (2 * 2^63)
+    let oid_overflow: [11]u8 = [0x2Au8, 0x82u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8];
+    assert.isTrue(isInvalidOid(assert.isErr(decodeOid(oid_overflow), "oid u64 overflow")), "oid u64 overflow");
+
+    // Max valid u64 subidentifier (0xFFFFFFFFFFFFFFFF = 18446744073709551615) decodes cleanly
+    let oid_max_u64: [11]u8 = [0x2Au8, 0x81u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8];
+    assert.eqStr(assert.isOk(decodeOid(oid_max_u64), "oid max u64"), "1.2.18446744073709551615", "oid max u64 str");
+}

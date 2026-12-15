@@ -36,3 +36,14 @@ func testInvalidSignalReturnsError() {
     let _ = assert.isErr(raiseSelf(-1), "raiseSelf(-1) returns Err");
     let _ = assert.isErr(raiseSelf(9999), "raiseSelf(9999) returns Err");
 }
+
+@test
+func testPortableOsNumberMapping() {
+    assert.isTrue(osNumber(SIGHUP) > 0, "osNumber(SIGHUP) > 0");
+    assert.isTrue(osNumber(SIGINT) > 0, "osNumber(SIGINT) > 0");
+    assert.isTrue(osNumber(SIGTERM) > 0, "osNumber(SIGTERM) > 0");
+    assert.isTrue(osNumber(SIGUSR1) > 0, "osNumber(SIGUSR1) > 0");
+    assert.isTrue(osNumber(SIGUSR2) > 0, "osNumber(SIGUSR2) > 0");
+    assert.isTrue(osNumber(SIGUSR1) != osNumber(SIGUSR2), "SIGUSR1 != SIGUSR2");
+    assert.eqI64(cast!(i64)(osNumber(9999)), 9999i64, "unknown signal passes through");
+}

@@ -4,6 +4,7 @@ import std.net.ip;
 import std.net.url;
 import std.strings;
 import std.parse;
+import std.fmt;
 
 extern "C" {
     func lm_rt_net_resolve(host: in [u8], out_lines: inout String) -> i32;
@@ -16,7 +17,7 @@ extern "C" {
     func lm_rt_udp_send_to(fd: i32, data: in [u8], host: in [u8], port: u16) -> i64;
     func lm_rt_udp_recv_from(fd: i32, buf: inout [u8], out_host: inout String, out_port: inout u16) -> i64;
     func lm_rt_fd_read(fd: i32, buf: inout [u8]) -> i64;
-    func lm_rt_fd_write(fd: i32, data: in [u8]) -> i64;
+    func lm_rt_sock_write(fd: i32, data: in [u8]) -> i64;
     func lm_rt_fd_close(fd: i32) -> i32;
     func lm_rt_errno() -> i32;
     func lm_rt_strerror(err: i32, out: inout String);
@@ -92,10 +93,10 @@ pub func readAll(self: inout TcpStream) -> Result!(List!(u8), String) {
     return Ok(out);
 }
 
-// Writes up to `data.len()` bytes to the stream and returns the number of bytes written.
+// Writes up to `data.len()` bytes to the stream (using `MSG_NOSIGNAL` to avoid `SIGPIPE`) and returns the number of bytes written.
 pub func write(self: inout TcpStream, data: in [u8]) -> Result!(usize, String) {
     if self.fd < 0 { return Err(String.from("socket closed")); }
-    let n = unsafe(lm_rt_fd_write(self.fd, data));
+    let n = unsafe(lm_rt_sock_write(self.fd, data));
     if n < 0i64 { return Err(lastErr("tcp write")); }
     return Ok(cast!(usize)(n));
 }
@@ -250,17 +251,52 @@ pub func close(self: inout UdpSocket) {
 // Basic HTTP/1.1 convenience helpers
 // =========================================================================
 
-// Sends a basic HTTP/1.1 request to `url_str` with `method` and `body`, returning raw response bytes.
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+func hasCrlfBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] == 13u8 || bs[i] == 10u8 { return true; }
+    }
+    return false;
+}
+
+func stripIpv6Brackets(host: in str) -> String {
+    if host.len() >= 2usize && strings.startsWith(host, "[") && strings.endsWith(host, "]") {
+        return String.fromUtf8(host.bytes()[1usize..(host.len() - 1usize)]).orPanic("ipv6 host");
+    }
+    return String.from(host);
+}
+
+// Sends a basic plaintext HTTP/1.1 request to `url_str` with `method` and `body`, returning raw response bytes.
+// Rejects `https://` URLs (to prevent silent plaintext downgrade), validates ports `1..=65535`, strips IPv6 brackets for connect,
+// includes `:port` in the `Host` header when non-default, and sends `Content-Length` for non-empty bodies.
 pub func httpRequest(method: in str, url_str: in str, body: in [u8]) -> Result!(List!(u8), String) {
     let u = url.Url.parse(url_str)?;
+    if strEq(u.scheme, "https") {
+        return Err(String.from("https scheme is not supported by plaintext httpRequest"));
+    }
+    if !strEq(u.scheme, "http") {
+        return Err(String.from("unsupported URL scheme (expected http)"));
+    }
+    if u.host.len() == 0usize {
+        return Err(String.from("missing host in URL"));
+    }
+    if method.len() == 0usize || hasCrlfBytes(method.bytes()) ||
+       hasCrlfBytes(u.host.bytes()) || hasCrlfBytes(u.path.bytes()) || hasCrlfBytes(u.query.bytes()) {
+        return Err(String.from("invalid control character in HTTP request"));
+    }
     var port: u16 = 80u16;
     if u.port.len() > 0usize {
         match parse.toU32(u.port) {
-            Ok(p) => { port = cast!(u16)(p); }
+            Ok(p) => {
+                if p == 0u32 || p > 65535u32 { return Err(String.from("invalid port")); }
+                port = cast!(u16)(p);
+            }
             Err(_) => { return Err(String.from("invalid port")); }
         }
     }
-    var stream = TcpStream.connect(u.host, port)?;
+    let connect_host = stripIpv6Brackets(u.host);
+    var stream = TcpStream.connect(connect_host, port)?;
     stream.setTimeoutMs(10000u64)?;
     var req = String.from(method);
     req.push(' ');
@@ -268,6 +304,14 @@ pub func httpRequest(method: in str, url_str: in str, body: in [u8]) -> Result!(
     if u.query.len() > 0usize { req.push('?'); req.pushStr(u.query); }
     req.pushStr(" HTTP/1.1\r\nHost: ");
     req.pushStr(u.host);
+    if port != 80u16 {
+        req.push(':');
+        req.pushStr(fmt.sprintf("%u", cast!(u64)(port)));
+    }
+    if body.len() > 0usize {
+        req.pushStr("\r\nContent-Length: ");
+        req.pushStr(fmt.sprintf("%u", cast!(u64)(body.len())));
+    }
     req.pushStr("\r\nConnection: close\r\n\r\n");
     stream.writeAll(req.bytes())?;
     if body.len() > 0usize { stream.writeAll(body)?; }

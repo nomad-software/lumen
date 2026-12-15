@@ -363,3 +363,48 @@ func testErrorPropagationAndStandardStreams() {
     print("");
     eprint("");
 }
+
+@test
+func testMemStreamZeroFillSeekOverflowAndChainZeroLen() {
+    // MemStream.write after seeking past EOF zero-fills the gap
+    var ms = MemStream.fromBytes("ab".bytes());
+    let _ = assert.isOk(ms.seek(SeekFrom.Start(5u64)), "seek past EOF to 5");
+    // Empty write past EOF does not extend with zeros
+    let empty: [0]u8 = [];
+    assert.eqUsize(assert.isOk(ms.write(empty), "empty write past EOF"), 0usize, "empty write returns 0");
+    assert.eqUsize(ms.data.len(), 2usize, "empty write did not allocate gap");
+    // Non-empty write zero-fills gap [2..5)
+    assert.eqUsize(assert.isOk(ms.write("XY".bytes()), "write XY at 5"), 2usize, "wrote 2 bytes");
+    assert.eqUsize(ms.data.len(), 7usize, "data len is 7");
+    assert.eqUsize(ms.pos, 7usize, "pos is 7");
+    let expected: [7]u8 = [97u8, 98u8, 0u8, 0u8, 0u8, 88u8, 89u8];
+    assert.eqBytes(ms.data[0usize..ms.data.len()], expected, "gap zero-filled");
+
+    // MemStream.seek overflow guards
+    match ms.seek(SeekFrom.Start(18446744073709551615u64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on Start(u64::MAX)"); }
+    }
+    match ms.seek(SeekFrom.Current(9223372036854775807i64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on Current(i64::MAX) overflow"); }
+    }
+    match ms.seek(SeekFrom.Current(-9223372036854775807i64 - 1i64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on Current(i64::MIN)"); }
+    }
+    match ms.seek(SeekFrom.End(9223372036854775807i64)) {
+        Err(Error.InvalidInput) => {}
+        _ => { assert.fail("expected InvalidInput on End(i64::MAX) overflow"); }
+    }
+
+    // ChainReader.read with 0-len dst must NOT mark first reader exhausted!
+    var ch = ChainReader.new!(MemStream, MemStream)(
+        MemStream.fromBytes("first-".bytes()),
+        MemStream.fromBytes("second".bytes())
+    );
+    var zero_buf: [0]u8 = [];
+    assert.eqUsize(assert.isOk(ch.read(zero_buf), "chain 0-len read"), 0usize, "0-len read returns 0");
+    let all = assert.isOk(readAll!(ChainReader!(MemStream, MemStream))(ch), "chain readAll after 0-len read");
+    assert.eqBytes(all[0usize..all.len()], "first-second".bytes(), "first reader preserved after 0-len read");
+}

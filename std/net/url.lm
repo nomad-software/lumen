@@ -9,6 +9,8 @@ import std.ascii;
 pub struct Url {
     // Lowercased scheme without `://` (empty for relative references).
     pub scheme: String,
+    // Optional userinfo component (`user` or `user:pass`) without trailing `@`.
+    pub userinfo: String,
     // Host name, IPv4 address, or bracketed IPv6 literal such as `[::1]`.
     pub host: String,
     // Port number string without leading `:` (empty if omitted).
@@ -25,11 +27,70 @@ func sliceStr(bs: in [u8], lo: usize, hi: usize) -> String {
     return String.fromUtf8(bs[lo..hi]).orPanic("url utf8");
 }
 
-// Parses a full URL (`scheme://host[:port][/path][?query][#fragment]`) or relative reference.
-// The scheme is normalized to ASCII lowercase. Returns `Err` if an IPv6 host literal is unclosed.
+func isValidSchemeBytes(bs: in [u8]) -> bool {
+    // RFC 3986 §3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    if bs.len() == 0usize { return false; }
+    if !ascii.isAlpha(bs[0usize]) { return false; }
+    for i in 1usize..bs.len() {
+        let b = bs[i];
+        if !ascii.isAlphaNum(b) && b != 43u8 && b != 45u8 && b != 46u8 {
+            return false;
+        }
+    }
+    return true;
+}
+
+func isAllDigitsBytes(bs: in [u8]) -> bool {
+    for i in 0usize..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return false; }
+    }
+    return true;
+}
+
+func parseAuthority(auth: in str, userinfo: inout String, host: inout String, port: inout String) -> Result!(void, String) {
+    var hostport = String.from(auth);
+    match strings.findLast(auth, "@") {
+        Some(at) => {
+            userinfo = sliceStr(auth.bytes(), 0usize, at);
+            hostport = sliceStr(auth.bytes(), at + 1usize, auth.len());
+        }
+        None => {}
+    }
+    if strings.startsWith(hostport, "[") {
+        match strings.find(hostport, "]") {
+            Some(rb) => {
+                host = sliceStr(hostport.bytes(), 0usize, rb + 1usize);
+                if rb + 1usize < hostport.len() {
+                    let tail = sliceStr(hostport.bytes(), rb + 1usize, hostport.len());
+                    if !strings.startsWith(tail, ":") {
+                        return Err(String.from("invalid trailing characters after IPv6 literal"));
+                    }
+                    port = sliceStr(tail.bytes(), 1usize, tail.len());
+                    if !isAllDigitsBytes(port.bytes()) {
+                        return Err(String.from("invalid port after IPv6 literal"));
+                    }
+                }
+            }
+            None => { return Err(String.from("unclosed IPv6 literal in URL")); }
+        }
+    } else {
+        match strings.findLast(hostport, ":") {
+            Some(col) => {
+                host = sliceStr(hostport.bytes(), 0usize, col);
+                port = sliceStr(hostport.bytes(), col + 1usize, hostport.len());
+            }
+            None => { host = hostport; }
+        }
+    }
+    return Ok(());
+}
+
+// Parses a full URL (`scheme://[userinfo@]host[:port][/path][?query][#fragment]`), protocol-relative reference (`//host/path`), or relative reference.
+// Validates scheme syntax per RFC 3986, parses userinfo, and rejects unclosed or malformed IPv6 host literals.
 pub func Url.parse(raw: in str) -> Result!(Url, String) {
     var rest = String.from(raw);
     var scheme = String.new();
+    var userinfo = String.new();
     var host = String.new();
     var port = String.new();
     var path = String.new();
@@ -52,49 +113,45 @@ pub func Url.parse(raw: in str) -> Result!(Url, String) {
         }
         None => {}
     }
-    // Scheme (scheme://...)
+    // Scheme (valid RFC 3986 scheme followed by "://")
+    var parsed_auth = false;
     match strings.find(rest, "://") {
         Some(idx) => {
-            scheme = strings.toAsciiLower(sliceStr(rest.bytes(), 0usize, idx));
-            rest = sliceStr(rest.bytes(), idx + 3usize, rest.len());
-            var auth = String.new();
-            match strings.find(rest, "/") {
-                Some(sl) => {
-                    auth = sliceStr(rest.bytes(), 0usize, sl);
-                    path = sliceStr(rest.bytes(), sl, rest.len());
-                }
-                None => {
-                    auth = rest;
-                    path = String.new();
-                }
-            }
-            // Host[:port] (handle IPv6 [::1]:8080)
-            if strings.startsWith(auth, "[") {
-                match strings.find(auth, "]") {
-                    Some(rb) => {
-                        host = sliceStr(auth.bytes(), 0usize, rb + 1usize);
-                        if rb + 2usize <= auth.len() && strings.startsWith(sliceStr(auth.bytes(), rb + 1usize, auth.len()), ":") {
-                            port = sliceStr(auth.bytes(), rb + 2usize, auth.len());
-                        }
-                    }
-                    None => { return Err(String.from("unclosed IPv6 literal in URL")); }
-                }
-            } else {
-                match strings.findLast(auth, ":") {
-                    Some(col) => {
-                        host = sliceStr(auth.bytes(), 0usize, col);
-                        port = sliceStr(auth.bytes(), col + 1usize, auth.len());
-                    }
-                    None => { host = auth; }
-                }
+            let cand = sliceStr(rest.bytes(), 0usize, idx);
+            if isValidSchemeBytes(cand.bytes()) {
+                scheme = strings.toAsciiLower(cand);
+                rest = sliceStr(rest.bytes(), idx + 3usize, rest.len());
+                parsed_auth = true;
             }
         }
-        None => {
-            path = rest;
-        }
+        None => {}
     }
+    // Protocol-relative ("//authority[/path]")
+    if !parsed_auth && strings.startsWith(rest, "//") {
+        rest = sliceStr(rest.bytes(), 2usize, rest.len());
+        parsed_auth = true;
+    }
+
+    if parsed_auth {
+        var auth = String.new();
+        match strings.find(rest, "/") {
+            Some(sl) => {
+                auth = sliceStr(rest.bytes(), 0usize, sl);
+                path = sliceStr(rest.bytes(), sl, rest.len());
+            }
+            None => {
+                auth = rest;
+                path = String.new();
+            }
+        }
+        parseAuthority(auth, userinfo, host, port)?;
+    } else {
+        path = rest;
+    }
+
     return Ok(Url {
         scheme: scheme,
+        userinfo: userinfo,
         host: host,
         port: port,
         path: path,
@@ -109,6 +166,21 @@ pub func format(self: in Url) -> String {
     if self.scheme.len() > 0usize {
         out.pushStr(self.scheme);
         out.pushStr("://");
+        if self.userinfo.len() > 0usize {
+            out.pushStr(self.userinfo);
+            out.push('@');
+        }
+        out.pushStr(self.host);
+        if self.port.len() > 0usize {
+            out.push(':');
+            out.pushStr(self.port);
+        }
+    } else if self.host.len() > 0usize {
+        out.pushStr("//");
+        if self.userinfo.len() > 0usize {
+            out.pushStr(self.userinfo);
+            out.push('@');
+        }
         out.pushStr(self.host);
         if self.port.len() > 0usize {
             out.push(':');
@@ -227,36 +299,109 @@ pub func parseQuery(q: in str) -> Result!(List!(QueryPair), String) {
     return Ok(out);
 }
 
-// Resolves a relative or absolute reference `rel_str` against `base`.
-// If `rel_str` includes a scheme, it is returned directly; otherwise it inherits `base`'s
-// scheme, host, and port, resolving rooted, relative, query-only, and fragment-only references.
-// Returns `Err` if `rel_str` fails to parse.
-pub func resolve(base: in Url, rel_str: in str) -> Result!(Url, String) {
-    let rel = Url.parse(rel_str)?;
-    if rel.scheme.len() > 0usize { return Ok(rel); }
-    var out_path = String.new();
-    if strings.startsWith(rel.path, "/") {
-        out_path = String.from(rel.path);
-    } else if rel.path.len() == 0usize {
-        out_path = String.from(base.path);
-    } else {
-        match strings.findLast(base.path, "/") {
-            Some(sl) => {
-                out_path = sliceStr(base.path.bytes(), 0usize, sl + 1usize);
-                out_path.pushStr(rel.path);
-            }
-            None => {
-                out_path.push('/');
-                out_path.pushStr(rel.path);
+func strEq(a: in str, b: in str) -> bool { return a == b; }
+
+// RFC 3986 §5.2.4 remove_dot_segments.
+func removeDotSegments(path_in: in str) -> String {
+    var inp = String.from(path_in);
+    var segs = List.new!(String)();
+    while inp.len() > 0usize {
+        if strings.startsWith(inp, "../") {
+            inp = sliceStr(inp.bytes(), 3usize, inp.len());
+        } else if strings.startsWith(inp, "./") {
+            inp = sliceStr(inp.bytes(), 2usize, inp.len());
+        } else if strings.startsWith(inp, "/./") {
+            inp = sliceStr(inp.bytes(), 2usize, inp.len());
+        } else if strEq(inp, "/.") {
+            inp = String.from("/");
+        } else if strings.startsWith(inp, "/../") {
+            inp = sliceStr(inp.bytes(), 3usize, inp.len());
+            let _ = segs.pop();
+        } else if strEq(inp, "/..") {
+            inp = String.from("/");
+            let _ = segs.pop();
+        } else if strEq(inp, ".") || strEq(inp, "..") {
+            inp = String.new();
+        } else {
+            var search_start: usize = 0usize;
+            if strings.startsWith(inp, "/") { search_start = 1usize; }
+            let tail = sliceStr(inp.bytes(), search_start, inp.len());
+            match strings.find(tail, "/") {
+                Some(rel_sl) => {
+                    let cut = search_start + rel_sl;
+                    segs.push(sliceStr(inp.bytes(), 0usize, cut));
+                    inp = sliceStr(inp.bytes(), cut, inp.len());
+                }
+                None => {
+                    segs.push(inp);
+                    inp = String.new();
+                }
             }
         }
     }
+    var out = String.new();
+    for i in 0usize..segs.len() {
+        out.pushStr(segs[i]);
+    }
+    return out;
+}
+
+// Resolves a relative, protocol-relative (`//host/path`), or absolute reference `rel_str` against `base` per RFC 3986 §5.2,
+// including dot-segment normalization (`remove_dot_segments`).
+// Returns `Err` if `rel_str` fails to parse.
+pub func resolve(base: in Url, rel_str: in str) -> Result!(Url, String) {
+    let rel = Url.parse(rel_str)?;
+    if rel.scheme.len() > 0usize {
+        return Ok(Url {
+            scheme: String.from(rel.scheme),
+            userinfo: String.from(rel.userinfo),
+            host: String.from(rel.host),
+            port: String.from(rel.port),
+            path: removeDotSegments(rel.path),
+            query: String.from(rel.query),
+            fragment: String.from(rel.fragment),
+        });
+    }
+    // Protocol-relative reference ("//authority/path") inherits only base.scheme
+    if strings.startsWith(rel_str, "//") {
+        return Ok(Url {
+            scheme: String.from(base.scheme),
+            userinfo: String.from(rel.userinfo),
+            host: String.from(rel.host),
+            port: String.from(rel.port),
+            path: removeDotSegments(rel.path),
+            query: String.from(rel.query),
+            fragment: String.from(rel.fragment),
+        });
+    }
+    var out_path = String.new();
     var out_query = String.from(rel.query);
-    if rel.path.len() == 0usize && rel.query.len() == 0usize {
-        out_query = String.from(base.query);
+    if rel.path.len() == 0usize {
+        out_path = String.from(base.path);
+        if rel.query.len() == 0usize {
+            out_query = String.from(base.query);
+        }
+    } else {
+        if strings.startsWith(rel.path, "/") {
+            out_path = removeDotSegments(rel.path);
+        } else {
+            var merged = String.new();
+            match strings.findLast(base.path, "/") {
+                Some(sl) => {
+                    merged = sliceStr(base.path.bytes(), 0usize, sl + 1usize);
+                    merged.pushStr(rel.path);
+                }
+                None => {
+                    merged.push('/');
+                    merged.pushStr(rel.path);
+                }
+            }
+            out_path = removeDotSegments(merged);
+        }
     }
     return Ok(Url {
         scheme: String.from(base.scheme),
+        userinfo: String.from(base.userinfo),
         host: String.from(base.host),
         port: String.from(base.port),
         path: out_path,
